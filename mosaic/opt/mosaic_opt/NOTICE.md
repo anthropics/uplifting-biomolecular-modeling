@@ -1,7 +1,7 @@
 # NOTICE — third-party components used (none redistributed except as noted)
 
-The kit's own code under opt/ is new add-on source (the `mosaic.fast` sub-package in mosaic_fast/, the drivers, tests and documents); licenses/
-holds verbatim copies of the upstream licence texts. stock/ redistributes the three upstream projects verbatim at their pins as `git archive`
+The kit's own code under opt/ is add-on source (the `mosaic.fast` sub-package in mosaic_fast/, the drivers, tests and documents); licenses/
+holds verbatim copies of the upstream licence texts. stock/ redistributes parts of the three upstream projects verbatim at their pins as `git archive`
 tarballs (stock/mosaic-70fec525.tar.gz, stock/joltz-ed0f0425.tar.gz, stock/boltz-1acc397b.tar.gz) plus an unpacked excerpt under stock/src/,
 each with its upstream LICENSE/NOTICE files inside; no upstream source file is modified. The mosaic archive carries, exactly as committed
 upstream, the ProteinMPNN and AbMPNN weight files, a UniRef50-derived data table and an AlphaFold code sub-tree, each under its own terms with
@@ -12,7 +12,7 @@ The kit-level notices file is `THIRD_PARTY_NOTICES.md` in the kit's top director
 
 | component | how the kit uses it | pinned version | licence | licence text |
 |---|---|---|---|---|
-| mosaic (escalante-bio/mosaic) | installed from GitHub at the pinned commit; the kit adds `src/mosaic/fast/*.py` (new files only); archived verbatim in stock/mosaic-70fec525.tar.gz | 70fec525423f5f87156a1a957b4a4048f9f8e676 | MIT (Copyright (c) 2025 Escalante); the archive's third-party members keep their own terms (next five rows; smaller embedded portions — esm2quinox code in `losses/esm.py`, Apache-2.0, and the BSD-3-Clause simplex-projection routine in `optimizers.py` that `simplex_APGM` uses — are listed in the kit-level `THIRD_PARTY_NOTICES.md` §3) | licenses/LICENSE.mosaic-70fec525.MIT.txt |
+| mosaic (escalante-bio/mosaic) | installed from GitHub at the pinned commit; the kit adds `src/mosaic/fast/__init__.py` (a new file); archived verbatim in stock/mosaic-70fec525.tar.gz | 70fec525423f5f87156a1a957b4a4048f9f8e676 | MIT (Copyright (c) 2025 Escalante); the archive's third-party members keep their own terms (next five rows; smaller embedded portions — esm2quinox code in `losses/esm.py`, Apache-2.0, and the BSD-3-Clause simplex-projection routine in `optimizers.py` that `simplex_APGM` uses — are listed in the kit-level `THIRD_PARTY_NOTICES.md` §3) | licenses/LICENSE.mosaic-70fec525.MIT.txt |
 | AlphaFold code sub-tree inside mosaic (`src/mosaic/alphafold/`) | committed upstream; inside the archive and the installed package; not imported by the Boltz-2 design recipe this kit runs | as in mosaic@70fec525 | Apache-2.0 (DeepMind Technologies Limited; `alphafold/LICENSE` + `alphafold/NOTICE` inside the archive) | upstream (inside the archive) |
 | ProteinMPNN weights (`v_48_020.pt`, `soluble_v_48_020.pt`) and model code inside mosaic (`src/mosaic/proteinmpnn/`) | committed upstream; inside the archive (6.7 MB each) and installed with the package; `v_48_020.pt` is the one read on this kit's path | as in mosaic@70fec525 | MIT (Copyright (c) 2022 Justas Dauparas; upstream's `proteinmpnn/NOTICE` with the MIT text inside the archive) | upstream (inside the archive) |
 | AbMPNN weights (`src/mosaic/proteinmpnn/weights/abmpnn.pt`) | committed upstream; inside the archive (20 MB) and installed with the package; not read on this kit's path | Zenodo record 8164693, re-serialised by upstream (weights otherwise unmodified, per upstream's NOTICE) | CC BY 4.0 (attribution + change statement in upstream's `proteinmpnn/NOTICE` inside the archive) | https://creativecommons.org/licenses/by/4.0/ |
@@ -28,4 +28,4 @@ The kit-level notices file is `THIRD_PARTY_NOTICES.md` in the kit's top director
 | RDKit, gemmi, numpy, scipy, ... | PyPI wheels, unmodified | see environment/requirements.lock (the kit's top directory) | BSD-3 / MPL-2.0 (gemmi) / BSD / BSD | upstream |
 | PDB entry 1BRS (public example input) | downloaded from files.rcsb.org by tools/fetch_public_inputs.py only, never carried in the tree; the 89-aa barstar (chain D) SEQRES string, the design target, and the 110-aa barnase (chain A) SEQRES string, provenance only, are inlined in that file | sha256 0076aae5... | wwPDB data are free of all copyright restrictions (CC0 1.0) | https://www.wwpdb.org/about/usage-policies |
 
-No Rosetta / PyRosetta code or dependency anywhere in this kit.
+No Rosetta / PyRosetta dependency anywhere in this kit.

@@ -1,8 +1,12 @@
-"""python -m enformer_deepmind_opt check [--json] — the dry run: resolve the kit on this machine (CUDA device by TensorFlow, the op library's build for it, kit files, stack pins), print the one line
-(``[enformer-deepmind-opt] DRY ...`` and exit 0, or ``[enformer-deepmind-opt] NOT ACTIVE ...`` and exit 3), apply nothing."""
+"""Check whether the Enformer kit can run on this machine.
+
+    python -m enformer_deepmind_opt check [--json]
+"""
+
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from . import _runtime
@@ -25,4 +29,11 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    try:
+        # Don't import dependencies from the working directory, unless PYTHONPATH includes it.
+        listed = [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        if sys.path[0] == os.getcwd() and sys.path[0] not in listed:
+            del sys.path[0]
+    except FileNotFoundError:
+        pass  # The working directory was deleted.
     sys.exit(main())

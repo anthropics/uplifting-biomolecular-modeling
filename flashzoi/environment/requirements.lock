@@ -1,13 +1,9 @@
-# Flashzoi optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.11.12 (/usr/local/bin/python, the
-# CPython build of the official python:3.11.12-slim-bookworm image) on Debian 12 with gcc 12.2 — every line as printed, nothing left out; this kit
-# (flashzoi/opt) is not part of it: it installs editable on top (README.md 'Setup'). torch 2.5.1 is
-# PyPI's CUDA 12.4 build (torch.__version__ 2.5.1+cu124): it loads the CUDA 12.4 runtime, cuBLAS, cuDNN 9.1 and NCCL 2.21 from the nvidia-*-cu12
-# wheels below and the stack has no other CUDA libraries; triton 3.1.0 builds the kit's kernels at first use with its own ptxas and the system C
-# compiler; flash-attn 2.7.0.post2 is upstream's prebuilt wheel for this torch (the release file named on its line, checked by sha256), so nothing
-# is compiled at install. The GPU driver is the host's and must run CUDA 12.4 (driver 550 or newer). borzoi-pytorch 0.5.1 is the wheel in
-# flashzoi/stock/ (the PyPI file); environment/Dockerfile installs pip, wheel and uv from this file first, then the rest with --no-deps.
+# Pinned packages for the Flashzoi kit, from `pip freeze` under Python 3.11.12. The kit itself is
+# installed separately in editable mode.
+# `torch` is the CUDA 12.4 build and needs GPU driver 550 or newer.
+# The Dockerfile installs these with --no-deps, so every dependency must be listed here.
 borzoi-pytorch==0.5.1
-certifi==2026.7.22
+certifi==2026.10.18
 charset-normalizer==3.5.1
 einops==0.8.2
 filelock==3.32.4

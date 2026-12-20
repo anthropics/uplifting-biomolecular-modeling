@@ -1,6 +1,6 @@
 # Third-party notices — kit `mosaic`
 
-This file lists every third-party component that this kit's own files adapt, restate, wrap, or that the kit's tree carries in source or binary
+This file lists third-party components that this kit's own files adapt, restate, wrap, or that the kit's tree carries in source or binary
 form, with the upstream URL, the licence, the upstream copyright line exactly as printed, the kit files concerned, and where the verbatim licence
 text travels (`third_party_licenses/` beside this file; copies are byte-identical to the upstream files named). Attribution is carried here, beside
 the code, and never as headers inside the source files. The component table of the add-on package is `opt/mosaic_opt/NOTICE.md`
@@ -22,8 +22,8 @@ directory and at the top of the tree); this file concerns the third-party portio
 | JAX / jaxlib / jax-cuda12-plugin | https://github.com/jax-ml/jax | Apache-2.0 | (as in the wheel metadata) | PyPI wheels, unmodified (`environment/requirements.lock`) | `opt/mosaic_opt/licenses/LICENSE.jax.Apache-2.0.txt` |
 
 Other installed wheels (equinox, jaxtyping, optax, dm-haiku, esm2quinox, PyTorch CPU, NVIDIA CUDA runtime wheels, RDKit, gemmi, …) are unmodified
-PyPI / wheel-index installs listed with their licences in `opt/mosaic_opt/NOTICE.md`; none of their code is restated in this kit and none of them is
-carried in the tree.
+PyPI / wheel-index installs, some listed with their licences in `opt/mosaic_opt/NOTICE.md`; none of them is
+carried in this kit.
 
 ## 1. Kit files that restate, adapt or wrap upstream code
 
@@ -36,13 +36,13 @@ Restating portions of **joltz** (`src/joltz/__init__.py` at the pin), MIT, `Copy
 - `opt/mosaic_opt/mosaic_fast/memlevers.py` — the `TriangleAttention.__call__` preamble and the `Pairformer2` scan body (row-chunked attention, grouped rematerialisation).
 - `opt/mosaic_opt/mosaic_fast/layer_unroll.py` — `DiffusionTransformer2.__call__` (its bias handling verbatim; the layer stack applied as a static loop).
 - `opt/mosaic_opt/mosaic_fast/trimul_layout.py` — `TriangleMultiplicationOutgoing.__call__` / `TriangleMultiplicationIncoming.__call__` and their LayerNorm arithmetic (one channel-major layout).
-- `opt/mosaic_opt/mosaic_fast/dead_template.py` — quotes the template-module lines of `Joltz2.trunk_iteration` / `TemplateV2Module.__call__` that it short-circuits when no template is staged.
-- `opt/mosaic_opt/tests/test_levers_numerics.py` — restates the `Pairformer2` scan `body_fn` as the numerical reference the levers are tested against.
+- `opt/mosaic_opt/mosaic_fast/dead_template.py` — is based on the template-module lines of `Joltz2.trunk_iteration` / `TemplateV2Module.__call__` that it short-circuits when no template is staged.
+- `opt/mosaic_opt/tests/test_levers_numerics.py` — restates parts of `DiffusionTransformer2`, `TriangleAttention` and `TemplateV2Module` as the numerical reference the levers are tested against.
 
-Rebinding or configuring **joltz** modules without restating their bodies: `opt/mosaic_opt/mosaic_fast/flashattn.py` (`TriangleAttention`, served
-by a fused kernel of the shared core), `transition_fused.py` (`Transition`), `trimul_fused.py` / `trimul_provider.py` (the triangle multiplications,
-through `trimul_layout.py`'s call), `precision.py` (matmul precision by region of the joltz model); `frozen.py`, `repro_cache.py` and `numstate.py`
-reference no upstream code. joltz's modules are JAX translations of the boltz fork's torch modules (joltz's NOTICE); the boltz files behind the
+Rebinding or configuring **joltz** modules: `opt/mosaic_opt/mosaic_fast/flashattn.py` (`TriangleAttention`, served
+by a fused kernel of the shared core; it restates the lines around that call), `transition_fused.py` (`Transition`), `trimul_fused.py` / `trimul_provider.py` (the triangle multiplications,
+through `trimul_layout.py`'s call), `precision.py` (matmul precision by region of the joltz model).
+joltz's modules are JAX translations of the boltz fork's torch modules (joltz's NOTICE); the boltz files behind the
 triangle attention that `memlevers.py` restates in part and `flashattn.py` rebinds (`src/boltz/model/layers/triangular_attention/`) carry the
 OpenFold / DeepMind Apache-2.0 headers quoted in §3.
 
@@ -50,25 +50,25 @@ Re-expressing the design recipe of **mosaic** (`examples/boltz_notebook.py` and 
 `Copyright (c) 2025 Escalante`:
 - `opt/mosaic_opt/tools/recipe.py` — the notebook's recipe (its literals, each with its upstream source line, and its calls through mosaic's public API) as the one module every caller imports; `opt/mosaic_opt/recipe.py` is the package's accessor to it.
 - `opt/mosaic_opt/tools/public_design_run.py` — the same recipe as a one-design-per-process script.
-- both call mosaic's `simplex_APGM` (`src/mosaic/optimizers.py`), whose `projection_simplex` helper is the BSD-3-Clause routine named in §3; the kit files do not restate it.
-- `opt/mosaic_opt/leverfiles.py` — copies the kit's `mosaic_fast/*.py` add-only into the installed mosaic package as `mosaic/fast/` (no upstream file is overwritten or removed).
+- both call mosaic's `simplex_APGM` (`src/mosaic/optimizers.py`), whose `projection_simplex` helper is the BSD-3-Clause routine named in §3.
+- `opt/mosaic_opt/leverfiles.py` — copies the kit's `mosaic_fast/__init__.py` add-only into the installed mosaic package as `mosaic/fast/` (no upstream file is overwritten or removed).
 
 Wrapping **boltz** (escalante-bio fork), MIT, `Copyright (c) 2024 Jeremy Wohlwend, Gabriele Corso, Saro Passaro`:
-- `opt/mosaic_opt/mosaic_fast/fastload.py` — builds the torch `Boltz2` module with its random initialisers disabled before the strict checkpoint load (temporarily rebinding the initialiser functions during construction; the module code is upstream's, unmodified). The functions rebound are the `*_init_` functions of `src/boltz/model/layers/initialize.py` — the OpenFold-derived Apache-2.0 member named in §3 — and the names other boltz modules imported from it; none of their code is restated.
+- `opt/mosaic_opt/mosaic_fast/fastload.py` — builds the torch `Boltz2` module with its random initialisers disabled before the strict checkpoint load (temporarily rebinding the initialiser functions during construction; the module code is upstream's, unmodified). The functions rebound are the `*_init_` functions of `src/boltz/model/layers/initialize.py` — the OpenFold-derived Apache-2.0 member named in §3 — and the names other boltz modules imported from it.
 - `opt/mosaic_opt/weights.py`, `opt/mosaic_opt/tools/fetch_public_inputs.py` — call boltz's own `download_boltz2()` and check the checkpoint digest.
 
-The template copies `opt/_build_backend.py` and `opt/mosaic_opt/_core_gate.py` come from this release's shared core (`common/opt_core/kit_template/`), not from a third party.
+The template copies `opt/_build_backend.py` and `opt/mosaic_opt/_core_gate.py` come from this release's shared core (`common/opt_core/kit_template/`).
 
 ## 2. Model weights and data
 
-- **Boltz-2** — `boltz2_conf.ckpt` (the checkpoint the recipe loads; sha256 pinned in `stock/PINS.json` "weights" and asserted at install and load), the CCD molecule library `mols.tar` (boltz's processed form of the wwPDB Chemical Component Dictionary, "the CCD data" in boltz's `main.py`; sha256 pinned in `stock/PINS.json` "weights".ccd and checked whenever it is fetched at install; wwPDB usage policy: https://www.wwpdb.org/about/usage-policies), and the affinity checkpoint `boltz2_aff.ckpt` (fetched by the same upstream call, never read by this kit, no digest recorded) are downloaded by boltz's own `download_boltz2()` from the public Boltz hosts (`model-gateway.boltz.bio`, then `huggingface.co/boltz-community/boltz-2`) into `$MOSAIC_CACHE_DIR/boltz/` at `./run.sh install --weights DIR` or first use. Terms: MIT per the Boltz README ("All the code and weights are provided under MIT license"); text `third_party_licenses/boltz.MIT.txt`. None of these files is in the release tree, the source archives or the container recipes.
+- **Boltz-2** — `boltz2_conf.ckpt` (the checkpoint the recipe loads; sha256 pinned in `stock/PINS.json` "weights" and checked at install), the CCD molecule library `mols.tar` (boltz's processed form of the wwPDB Chemical Component Dictionary, "the CCD data" in boltz's `main.py`; sha256 pinned in `stock/PINS.json` "weights".ccd and checked whenever it is fetched at install; wwPDB usage policy: https://www.wwpdb.org/about/usage-policies), and the affinity checkpoint `boltz2_aff.ckpt` (fetched by the same upstream call, never read by this kit, no digest recorded) are downloaded by boltz's own `download_boltz2()` from the public Boltz hosts (`model-gateway.boltz.bio`, then `huggingface.co/boltz-community/boltz-2`) into `$MOSAIC_CACHE_DIR/boltz/` at `./run.sh install --weights DIR` or first use. Terms: MIT per the Boltz README ("All the code and weights are provided under MIT license"); text `third_party_licenses/boltz.MIT.txt`. None of these files is in the release tree, the source archives or the container recipes.
 - **ProteinMPNN** `v_48_020.pt` / `soluble_v_48_020.pt` (MIT) and **AbMPNN** `abmpnn.pt` (CC BY 4.0), and the **UniRef50-derived** `trigram_seg.pkl` (CC BY 4.0): carried exactly as committed upstream inside `stock/mosaic-70fec525.tar.gz` and installed with the mosaic package; terms and attribution as in the table above and in `third_party_licenses/ProteinMPNN-AbMPNN.NOTICE.txt` / `UniRef50-trigram-table.NOTICE.txt`.
 - **Example input** — PDB entry 1BRS (barnase–barstar complex): the barstar chain D SEQRES (89 residues, the design target) and the barnase chain A SEQRES (110 residues, kept for provenance only) are inlined as sequence strings in `opt/mosaic_opt/tools/fetch_public_inputs.py`; the entry file itself is fetched from `files.rcsb.org` only by the input-fetch tool and is not carried in the tree. wwPDB archive data are free of copyright restrictions (CC0 1.0); usage policy: https://www.wwpdb.org/about/usage-policies.
 - **No other data.** No alignment or MSA-database excerpt, structure file, trained test model or expected-output fixture is carried under this directory or inside the three archives (their only non-code members are the four files above, the licence / notice files and the packaging files); the package tests write their own short synthetic FASTA and a3m strings at run time.
 
 ## 3. Third-party portions inside the carried archives
 
-The three archives are upstream's trees at the pins, unmodified. Besides the components in the table, their members embed the portions below,
+The three archives hold parts of upstream's trees at the pins, unmodified. Besides the components in the table, their members embed further portions, including those below,
 each listed with its member path, the attribution exactly as the member prints it, the upstream project, the licence, and where the licence text
 travels. Paths under `src/boltz/` are members of `stock/boltz-1acc397b.tar.gz` (prefix `boltz-1acc397b/`), paths under `src/mosaic/` members of
 `stock/mosaic-70fec525.tar.gz` (prefix `mosaic-70fec525/`); the installed packages carry the same files. Where a member prints no licence or
@@ -79,7 +79,7 @@ Inside the **boltz** fork:
 - alphafold3-pytorch (https://github.com/lucidrains/alphafold3-pytorch), MIT — `src/boltz/model/modules/encoders.py`, `encodersv2.py`, `transformers.py`, `transformersv2.py`, `diffusion.py`, `diffusionv2.py`, `utils.py` and `src/boltz/model/loss/diffusion.py`, `diffusionv2.py` each open with `# started from code from https://github.com/lucidrains/alphafold3-pytorch, MIT License, Copyright (c) 2024 Phil Wang`. The `v2` modules are imported by the torch `Boltz2` module on this kit's load path. Licence text: `third_party_licenses/alphafold3-pytorch.MIT.txt` (the repository's `LICENSE`, `Copyright (c) 2024 Phil Wang`).
 - score_sde_pytorch (https://github.com/yang-song/score_sde_pytorch), Apache-2.0 — class `ExponentialMovingAverage` in `src/boltz/model/modules/utils.py`, docstring "from https://github.com/yang-song/score_sde_pytorch/blob/main/models/ema.py, Apache-2.0 license"; no copyright line is printed. Licence text: the Apache License 2.0, as in `third_party_licenses/OpenFold.Apache-2.0.txt`.
 - PyTorch3D (https://github.com/facebookresearch/pytorch3d), BSD-3-Clause — `_copysign`, `quaternion_to_matrix`, `random_quaternions` and `random_rotations` in `src/boltz/model/modules/utils.py`, after the marker `# the following is copied from Torch3D, BSD License, Copyright (c) Meta Platforms, Inc. and affiliates.`. Licence text: `third_party_licenses/PyTorch3D.BSD-3-Clause.txt` (the repository's `LICENSE`: `Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.`).
-- ColabFold (https://github.com/sokrypton/ColabFold), MIT — `src/boltz/data/msa/mmseqs2.py` opens with `# From https://github.com/sokrypton/ColabFold/blob/main/colabfold/colabfold.py` and prints no licence or copyright line; the ColabFold repository's `LICENSE` is the MIT licence, `Copyright (c) 2021 Sergey Ovchinnikov`. It is boltz's MSA-server client; no route of this kit calls it (the target's alignment is a staged file or absent). Licence text: `third_party_licenses/ColabFold.MIT.txt`.
+- ColabFold (https://github.com/sokrypton/ColabFold), MIT — `src/boltz/data/msa/mmseqs2.py` opens with `# From https://github.com/sokrypton/ColabFold/blob/main/colabfold/colabfold.py` and prints no licence or copyright line; the ColabFold repository's `LICENSE` is the MIT licence, `Copyright (c) 2021 Sergey Ovchinnikov`. It is boltz's MSA-server client; the kit's own recipe doesn't call it (the target's alignment is a staged file or absent). Licence text: `third_party_licenses/ColabFold.MIT.txt`.
 - Bio-Diffusion (https://github.com/BioinfoMachineLearning/bio-diffusion), MIT, and NVIDIA NeMo (https://github.com/NVIDIA/NeMo), Apache-2.0 — the `EMA` callback in `src/boltz/model/optim/ema.py` prints "Modified from Bio-Diffusion (https://github.com/BioinfoMachineLearning/bio-diffusion)" and "Adapted from: https://github.com/NVIDIA/NeMo/blob/main/nemo/collections/common/callbacks/ema.py" and no licence or copyright line; the Bio-Diffusion repository's `LICENSE` is the MIT licence, `Copyright (c) 2023 BioinfoMachineLearning` (`third_party_licenses/Bio-Diffusion.MIT.txt`), NeMo's is the Apache License 2.0 (text as in `third_party_licenses/OpenFold.Apache-2.0.txt`). A training callback, imported by the torch `Boltz2` module and inert on this kit's path.
 - pdbeccdutils (https://github.com/PDBeurope/ccdutils), Apache-2.0 — `compute_3d_conformer` in `src/boltz/data/parse/schema.py`, docstring "Taken from `pdbeccdutils.core.component.Component`"; no licence or copyright line is printed; the repository's `LICENSE` is the Apache License 2.0 (text as in `third_party_licenses/OpenFold.Apache-2.0.txt`).
 

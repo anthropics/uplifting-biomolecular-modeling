@@ -1,15 +1,11 @@
-"""Length-keyed caches that hold ONE length at a time (no torch): the vortex-kernels route's spectrum caches are keyed (layer, L, device); an entry
-written for a new L — or hold(L) before the first write — evicts every registered store's entries of the previous length, so scoring many distinct
-lengths keeps one length's spectra resident (one refill per change of length; a change of batch keeps them)."""
+"""Caches keyed by sequence length that keep entries for one length at a time."""
 
 _REGISTRY: list = []
 
 
 class OneLength(dict):
-    """A dict whose keys are tuples carrying the length at ``l_index``; all registered stores share one resident length."""
-
-    resident = None            # the length every registered store currently holds (class-wide)
-    evictions = 0              # changes of length that released entries (class-wide count)
+    resident = None
+    evictions = 0
 
     def __init__(self, name: str, l_index: int = 1):
         super().__init__()
@@ -22,7 +18,7 @@ class OneLength(dict):
 
 
 def hold(L: int) -> bool:
-    """Make L the resident length: True iff entries of another length were released."""
+    """Make L the resident length, clearing all caches if it changed."""
     L = int(L)
     if OneLength.resident == L:
         return False

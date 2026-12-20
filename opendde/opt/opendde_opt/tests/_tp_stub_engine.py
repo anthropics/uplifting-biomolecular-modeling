@@ -1,9 +1,12 @@
-"""A miniature torch engine with OpenDDE 1.0.0's ATTRIBUTE NAMES and DENSE statements (the ones opendde_opt.tp re-states on row shards), for
-the CPU seam tests: `install_modules()` registers stub modules under the stock's module paths (`opendde.model.opendde`,
-`opendde.model.modules.pairformer`, `opendde.model.modules.confidence`, `opendde.model.utils`, `opendde.model.sample_confidence`) so tp's
-import-time patches and lazy imports resolve to them; `build(seed)` returns a deterministic (model, feats, coords). The dense forwards here
-are the reference the sharded run is compared against (same weights, same statements, whole tensors). Nothing of the real stock is imported.
-Dims are tiny (N=40, c_z=8): the point is the statement algebra and the seam census, not speed."""
+"""Stub OpenDDE model for CPU tests of `opendde_opt.tp`.
+
+A miniature torch model with OpenDDE 1.0.0's and 1.1.1's attribute names and dense code (the code
+that `tp` restates on row shards) acts as the unsharded reference. `install_modules()` registers the
+stubs under names including `opendde.model.opendde`, `opendde.model.modules.pairformer`,
+`opendde.model.modules.confidence`, `opendde.model.utils`, `opendde.model.sample_confidence` so that
+the `tp` patches resolve to them.
+"""
+
 from __future__ import annotations
 
 import math
@@ -13,7 +16,10 @@ import types
 import torch
 from torch import nn
 
-N, C_Z, C_S, C_SIN, C_M, S_MSA, T_TEMPL, C_T, N_CLS, DBINS, CBINS, PBINS, ATOMS_PER_TOK, C_RELP = 40, 8, 6, 5, 4, 6, 2, 7, 5, 7, 5, 4, 2, 3   # C_T != C_Z: template-track tensors are distinguishable from the pair track by shape
+# C_T differs from C_Z so template tensors are distinguishable by shape.
+N, C_Z, C_S, C_SIN, C_M, S_MSA, T_TEMPL, C_T, N_CLS, DBINS, CBINS, PBINS, ATOMS_PER_TOK, C_RELP = (
+    40, 8, 6, 5, 4, 6, 2, 7, 5, 7, 5, 4, 2, 3,
+)
 STD_RESIDUES_WITH_GAP = tuple(range(N_CLS))
 
 
@@ -24,7 +30,7 @@ def permute_final_dims(tensor, inds):
 
 
 def one_hot(x, lower_bins, upper_bins):
-    """== opendde.model.utils.one_hot: membership of x in [lower, upper) bins as float one-hots."""
+    """Return float one-hots over the bins, as in opendde.model.utils.one_hot."""
     m = (x.unsqueeze(-1) >= lower_bins) & (x.unsqueeze(-1) < upper_bins)
     return m.to(x.dtype)
 
@@ -52,13 +58,12 @@ def Lin(i, o):
 
 
 class MHA(nn.Module):
-    """Attention along the second-to-last axis with additive biases broadcast to [..., H, Nq, Nk]."""
     def __init__(self, c, H, d):
         super().__init__()
         self.H, self.d = H, d
         self.q, self.k, self.v, self.o = Lin(c, H * d), Lin(c, H * d), Lin(c, H * d), Lin(H * d, c)
 
-    def _prep_qkv(self, q_x, kv_x, apply_scale=True):                  # == layers.Attention._prep_qkv: heads split, q pre-scaled by 1/sqrt(d)
+    def _prep_qkv(self, q_x, kv_x, apply_scale=True):  # Follows layers.Attention._prep_qkv.
         H, d = self.H, self.d
         q = self.q(q_x).view(*q_x.shape[:-1], H, d).transpose(-2, -3)
         k = self.k(kv_x).view(*kv_x.shape[:-1], H, d).transpose(-2, -3)
@@ -67,7 +72,7 @@ class MHA(nn.Module):
             q = q / math.sqrt(d)
         return q, k, v
 
-    def _wrap_up(self, o, q_x):                                          # == layers.Attention._wrap_up without the gate: [.., Q, H, d] -> linear_o
+    def _wrap_up(self, o, q_x):  # Follows layers.Attention._wrap_up, without the gate.
         return self.o(o.reshape(*q_x.shape[:-1], self.H * self.d))
 
     def forward(self, q_x, kv_x, biases, **_kw):
@@ -75,7 +80,7 @@ class MHA(nn.Module):
         return self._wrap_up(_attention(q, k, v, biases).transpose(-2, -3), q_x)
 
 
-def _attention(query, key, value, biases):                                # == layers._attention: logits = q·kᵀ + Σ biases, softmax, · v
+def _attention(query, key, value, biases):  # Follows layers._attention.
     a = torch.matmul(query, key.transpose(-1, -2))
     for b in biases:
         a = a + b
@@ -92,16 +97,20 @@ class Transition(nn.Module):
 
 
 class TriangleMultiplication(nn.Module):
-    """== TriangleMultiplicationOutgoing/Incoming (triangular.py): LN_in, gated a/b projections under the mask, the contraction, LN_out, linear_z, gate."""
+    """Triangle multiplication, as in TriangleMultiplicationOutgoing/Incoming (triangular.py)."""
+
     def __init__(self, c, outgoing):
         super().__init__()
         self.outgoing = outgoing
         self.layer_norm_in, self.layer_norm_out = LN(c), LN(c)
-        self.linear_a_g, self.linear_a_p, self.linear_b_g, self.linear_b_p, self.linear_z, self.linear_g = (Lin(c, c) for _ in range(6))
+        self.linear_a_g, self.linear_a_p, self.linear_b_g, self.linear_b_p, self.linear_z, self.linear_g = (
+            Lin(c, c) for _ in range(6)
+        )
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, z, mask):
         from opt_core.mem.rowpair.trimul import trimul_dense
+
         zl = self.layer_norm_in(z)
         mk = mask.unsqueeze(-1).to(zl.dtype)
         a = mk * self.sigmoid(self.linear_a_g(zl)) * self.linear_a_p(zl)
@@ -111,7 +120,8 @@ class TriangleMultiplication(nn.Module):
 
 
 class TriangleAttention(nn.Module):
-    """== TriangleAttention (starting form; the block transposes z for the ending node): LN, mask bias of the rows, triangle bias, mha."""
+    """Starting-node triangle attention, as in TriangleAttention."""
+
     def __init__(self, c, H=2, d=4):
         super().__init__()
         self.inf = 1e9
@@ -125,7 +135,8 @@ class TriangleAttention(nn.Module):
 
 
 class AttentionPairBias(nn.Module):
-    """== AttentionPairBias (transformer.py, has_s=False): queries/keys/values from LN(s), bias from LN(z) rows."""
+    """Pair-biased attention, as in AttentionPairBias (transformer.py, has_s=False)."""
+
     def __init__(self, c_s, c_z, H=2, d=3):
         super().__init__()
         self.layernorm_a, self.layernorm_z, self.linear_nobias_z = LN(c_s), LN(c_z), Lin(c_z, H)
@@ -155,12 +166,40 @@ class PairformerBlock(nn.Module):
         if c_s > 0:
             self.attention_pair_bias, self.single_transition = AttentionPairBias(c_s, c_z), Transition(c_s)
 
-    def forward(self, s, z, pair_mask, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None, extra_attn_bias=None):
-        """== the pin's PairformerBlock.forward (pairformer.py:273-323): the Fold-CP hook (nothing at 1 GPU) then the source block."""
-        return self.forward_source(s, z, pair_mask, triangle_multiplicative=triangle_multiplicative, triangle_attention=triangle_attention,
-                                   inplace_safe=inplace_safe, chunk_size=chunk_size, extra_attn_bias=extra_attn_bias)
+    def forward(
+        self,
+        s,
+        z,
+        pair_mask,
+        triangle_multiplicative="torch",
+        triangle_attention="torch",
+        inplace_safe=False,
+        chunk_size=None,
+        extra_attn_bias=None,
+    ):
+        """Run the block, as in the pin's PairformerBlock.forward (pairformer.py:273-323)."""
+        return self.forward_source(
+            s,
+            z,
+            pair_mask,
+            triangle_multiplicative=triangle_multiplicative,
+            triangle_attention=triangle_attention,
+            inplace_safe=inplace_safe,
+            chunk_size=chunk_size,
+            extra_attn_bias=extra_attn_bias,
+        )
 
-    def forward_source(self, s, z, pair_mask, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None, extra_attn_bias=None):
+    def forward_source(
+        self,
+        s,
+        z,
+        pair_mask,
+        triangle_multiplicative="torch",
+        triangle_attention="torch",
+        inplace_safe=False,
+        chunk_size=None,
+        extra_attn_bias=None,
+    ):
         if pair_mask is None:
             pair_mask = z.new_ones(z.shape[:-1])
         z = z + self.tri_mul_out(z, pair_mask)
@@ -179,17 +218,30 @@ class PairformerStack(nn.Module):
         super().__init__()
         self.blocks = nn.ModuleList([PairformerBlock(c_z, c_s) for _ in range(n)])
 
-    def forward(self, s, z, pair_mask, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None, extra_attn_bias=None):
-        """== the pin's PairformerStack.forward -> forward_source -> _prep_source_blocks: the blocks are reached through ``b.forward_source``
-        (pairformer.py:591-632), never through ``b.__call__``."""
+    def forward(
+        self,
+        s,
+        z,
+        pair_mask,
+        triangle_multiplicative="torch",
+        triangle_attention="torch",
+        inplace_safe=False,
+        chunk_size=None,
+        extra_attn_bias=None,
+    ):
+        """Run the blocks through `forward_source`, not `__call__`.
+
+        Follows the pin's PairformerStack.forward -> forward_source -> _prep_source_blocks
+        (pairformer.py:591-632).
+        """
         for b in self.blocks:
             s, z = b.forward_source(s, z, pair_mask, extra_attn_bias=extra_attn_bias)
         return s, z
 
 
 class TemplateEmbedder(nn.Module):
-    """== TemplateEmbedder.forward (pairformer.py:1563): per template v = linear_z(LN(z)) + linear_a(features under the multichain mask), its
-    pair stack (c_s=0), u += LN_v(v); u / (T + 1e-7); linear_u(relu(u))."""
+    """Follows TemplateEmbedder.forward (pairformer.py:2135 in 1.1.1)."""
+
     def __init__(self, n_blocks=1):
         super().__init__()
         self.n_blocks = n_blocks
@@ -198,7 +250,9 @@ class TemplateEmbedder(nn.Module):
         self.pairformer_stack = PairformerStack(n_blocks, C_T, 0)
         self.layernorm_v, self.relu, self.linear_no_bias_u = LN(C_T), nn.ReLU(), Lin(C_T, C_Z)
 
-    def forward(self, feats, z, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None):
+    def forward(
+        self, feats, z, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None
+    ):
         asym = feats["asym_id"]
         mc = (asym[:, None] == asym[None, :]).to(z.dtype)
         zl = self.layernorm_z(z)
@@ -206,9 +260,17 @@ class TemplateEmbedder(nn.Module):
         u = 0
         for t in range(T):
             aat = torch.nn.functional.one_hot(feats["template_aatype"][t], num_classes=N_CLS).to(z.dtype)
-            at = torch.cat([feats["template_distogram"][t] * mc[..., None], (feats["template_pseudo_beta_mask"][t] * mc)[..., None],
-                            aat[None, :, :].expand(asym.shape[0], asym.shape[0], N_CLS), aat[:, None, :].expand(asym.shape[0], asym.shape[0], N_CLS),
-                            feats["template_unit_vector"][t] * mc[..., None], (feats["template_backbone_frame_mask"][t] * mc)[..., None]], dim=-1)
+            at = torch.cat(
+                [
+                    feats["template_distogram"][t] * mc[..., None],
+                    (feats["template_pseudo_beta_mask"][t] * mc)[..., None],
+                    aat[None, :, :].expand(asym.shape[0], asym.shape[0], N_CLS),
+                    aat[:, None, :].expand(asym.shape[0], asym.shape[0], N_CLS),
+                    feats["template_unit_vector"][t] * mc[..., None],
+                    (feats["template_backbone_frame_mask"][t] * mc)[..., None],
+                ],
+                dim=-1,
+            )
             v = self.linear_no_bias_z(zl) + self.linear_no_bias_a(at)
             _, v = self.pairformer_stack(None, v, None)
             u = u + self.layernorm_v(v)
@@ -221,7 +283,12 @@ class MSAPairWeightedAveraging(nn.Module):
         super().__init__()
         self.n_heads, self.c = H, c
         self.layernorm_m, self.layernorm_z = LN(C_M), LN(C_Z)
-        self.linear_no_bias_mv, self.linear_no_bias_mg, self.linear_no_bias_z, self.linear_no_bias_out = Lin(C_M, H * c), Lin(C_M, H * c), Lin(C_Z, H), Lin(H * c, C_M)
+        self.linear_no_bias_mv, self.linear_no_bias_mg, self.linear_no_bias_z, self.linear_no_bias_out = (
+            Lin(C_M, H * c),
+            Lin(C_M, H * c),
+            Lin(C_Z, H),
+            Lin(H * c, C_M),
+        )
         self.softmax_w = nn.Softmax(dim=-2)
 
     def forward(self, m, z):
@@ -253,7 +320,12 @@ class OuterProductMean(nn.Module):
     def __init__(self, c=3):
         super().__init__()
         self.eps = 1e-3
-        self.layer_norm, self.linear_1, self.linear_2, self.linear_out = LN(C_M), Lin(C_M, c), Lin(C_M, c), Lin(c * c, C_Z)
+        self.layer_norm, self.linear_1, self.linear_2, self.linear_out = (
+            LN(C_M),
+            Lin(C_M, c),
+            Lin(C_M, c),
+            Lin(c * c, C_Z),
+        )
 
     def forward(self, m, inplace_safe=False, chunk_size=None):
         ln = self.layer_norm(m)
@@ -265,7 +337,11 @@ class OuterProductMean(nn.Module):
 class MSABlock(nn.Module):
     def __init__(self):
         super().__init__()
-        self.msa_stack, self.outer_product_mean_msa, self.pair_stack = MSAStack(), OuterProductMean(), PairformerBlock(C_Z, 0)
+        self.msa_stack, self.outer_product_mean_msa, self.pair_stack = (
+            MSAStack(),
+            OuterProductMean(),
+            PairformerBlock(C_Z, 0),
+        )
 
     def forward(self, m, z):
         m = self.msa_stack(m, z)
@@ -283,7 +359,17 @@ class MSAModule(nn.Module):
     def _prepare_msa_sample(self, input_feature_dict, s_inputs, z_token_dim):
         return self.linear_no_bias_m(input_feature_dict["msa_feat"]) + self.linear_no_bias_s(s_inputs)
 
-    def forward(self, feats, z, s_inputs, pair_mask=None, triangle_multiplicative="torch", triangle_attention="torch", inplace_safe=False, chunk_size=None):
+    def forward(
+        self,
+        feats,
+        z,
+        s_inputs,
+        pair_mask=None,
+        triangle_multiplicative="torch",
+        triangle_attention="torch",
+        inplace_safe=False,
+        chunk_size=None,
+    ):
         m = self._prepare_msa_sample(feats, s_inputs, z.shape[-2])
         for b in self.blocks:
             m, z = b(m, z)
@@ -291,8 +377,6 @@ class MSAModule(nn.Module):
 
 
 class LazyRelativePositionEncodingFeatures(object):
-    """Stub of the stock's lazy relative-position features: rows materialized on demand from a dense table kept aside (the adapter forces the lazy
-    form under n_gpu>1 and materializes ITS rows)."""
     def __init__(self, table):
         self._table = table
 
@@ -301,8 +385,8 @@ class LazyRelativePositionEncodingFeatures(object):
 
 
 class RelPos(nn.Module):
-    """Stub RelativePositionEncoding: ``generate_relp(feats, lazy)`` like the stock (eager ``[N, N, C_RELP]`` or the lazy object over the same
-    values), ``forward`` materializes a lazy argument whole like the stock (the adapter refuses that by name under n_gpu>1)."""
+    """Stub RelativePositionEncoding that accepts eager or lazy relp."""
+
     def __init__(self):
         super().__init__()
         self.linear_no_bias = Lin(C_RELP, C_Z)
@@ -329,7 +413,8 @@ class DistogramHead(nn.Module):
 
 
 class ConfidenceHead(nn.Module):
-    """== ConfidenceHead.forward (confidence.py:204-384, non-foldcp path + memory_efficient_forward)."""
+    """Follows ConfidenceHead.forward (confidence.py:204-384, non-foldcp path + memory_efficient_forward)."""
+
     def __init__(self):
         super().__init__()
         self.input_strunk_ln = LN(C_S)
@@ -338,7 +423,12 @@ class ConfidenceHead(nn.Module):
         self.upper_bins = torch.cat([self.lower_bins[1:], torch.tensor([1e6])])
         self.linear_no_bias_d, self.linear_no_bias_d_wo_onehot = Lin(PBINS, C_Z), Lin(1, C_Z)
         self.pairformer_stack = PairformerStack(2, C_Z, C_S)
-        self.pae_ln, self.pde_ln, self.linear_no_bias_pae, self.linear_no_bias_pde = LN(C_Z), LN(C_Z), Lin(C_Z, PBINS), Lin(C_Z, PBINS)
+        self.pae_ln, self.pde_ln, self.linear_no_bias_pae, self.linear_no_bias_pde = (
+            LN(C_Z),
+            LN(C_Z),
+            Lin(C_Z, PBINS),
+            Lin(C_Z, PBINS),
+        )
         self.plddt_ln, self.resolved_ln = LN(C_S), LN(C_S)
         self.plddt_weight = nn.Parameter(torch.randn(ATOMS_PER_TOK, C_S, 3))
         self.resolved_weight = nn.Parameter(torch.randn(ATOMS_PER_TOK, C_S, 2))
@@ -346,8 +436,24 @@ class ConfidenceHead(nn.Module):
     def _select_distogram_rep_atom_mask(self, input_feature_dict, n_token):
         return input_feature_dict["distogram_rep_atom_mask"].bool()
 
-    def forward(self, input_feature_dict, s_inputs, s_trunk, z_trunk, pair_mask, x_pred_coords, z_trunk_spec=None, triangle_multiplicative="torch",
-                triangle_attention="torch", inplace_safe=False, chunk_size=None, compute_plddt=True, compute_pae=True, compute_pde=True, compute_resolved=True):
+    def forward(
+        self,
+        input_feature_dict,
+        s_inputs,
+        s_trunk,
+        z_trunk,
+        pair_mask,
+        x_pred_coords,
+        z_trunk_spec=None,
+        triangle_multiplicative="torch",
+        triangle_attention="torch",
+        inplace_safe=False,
+        chunk_size=None,
+        compute_plddt=True,
+        compute_pae=True,
+        compute_pde=True,
+        compute_resolved=True,
+    ):
         s_trunk = self.input_strunk_ln(torch.clamp(s_trunk, min=-512, max=512))
         x_rep = x_pred_coords[..., self._select_distogram_rep_atom_mask(input_feature_dict, s_trunk.shape[-2]), :]
         z = z_trunk + self.linear_no_bias_s1(s_inputs)[None, :, :] + self.linear_no_bias_s2(s_inputs)[:, None, :]
@@ -355,26 +461,50 @@ class ConfidenceHead(nn.Module):
         for i in range(x_rep.size(-3)):
             zc, sc = z.clone(), s_trunk.clone()
             d = torch.cdist(x_rep[i], x_rep[i])
-            zc = zc + self.linear_no_bias_d(one_hot(d, self.lower_bins, self.upper_bins)) + self.linear_no_bias_d_wo_onehot(d.unsqueeze(-1))
-            sc, zc = self.pairformer_stack(sc, zc, pair_mask, extra_attn_bias=input_feature_dict.get("structural_pair_attn_bias"))
+            zc = (
+                zc
+                + self.linear_no_bias_d(one_hot(d, self.lower_bins, self.upper_bins))
+                + self.linear_no_bias_d_wo_onehot(d.unsqueeze(-1))
+            )
+            sc, zc = self.pairformer_stack(
+                sc, zc, pair_mask, extra_attn_bias=input_feature_dict.get("structural_pair_attn_bias")
+            )
             a = broadcast_token_to_atom(sc, input_feature_dict["atom_to_token_idx"])
-            outs[0].append(torch.einsum("nc,ncb->nb", self.plddt_ln(a), self.plddt_weight[input_feature_dict["atom_to_tokatom_idx"]]))
+            outs[0].append(
+                torch.einsum(
+                    "nc,ncb->nb", self.plddt_ln(a), self.plddt_weight[input_feature_dict["atom_to_tokatom_idx"]]
+                )
+            )
             outs[1].append(self.linear_no_bias_pae(self.pae_ln(zc)))
             outs[2].append(self.linear_no_bias_pde(self.pde_ln(zc + zc.transpose(-2, -3))))
-            outs[3].append(torch.einsum("nc,ncb->nb", self.resolved_ln(a), self.resolved_weight[input_feature_dict["atom_to_tokatom_idx"]]))
+            outs[3].append(
+                torch.einsum(
+                    "nc,ncb->nb", self.resolved_ln(a), self.resolved_weight[input_feature_dict["atom_to_tokatom_idx"]]
+                )
+            )
         return torch.stack(outs[0], -3), torch.stack(outs[1], -4), torch.stack(outs[2], -4), torch.stack(outs[3], -3)
 
 
 class OpenDDE(nn.Module):
-    """== OpenDDE (opendde.py): get_pairformer_output :777-888 (non-foldcp), expand_to_structural_tokens (expansion DISABLED here: the structural
-    stage is not part of the residue-track seams), compute_distogram_contact_probs :1113-1139, the confidence head call."""
+    """Stub OpenDDE (opendde.py) model.
+
+    Follows get_pairformer_output :952-1062, expand_to_structural_tokens,
+    compute_distogram_contact_probs :1456-1481 (lines in 1.1.1) and the confidence head call.
+    Structural token expansion is disabled.
+    """
+
     def __init__(self, n_cycle=2):
         super().__init__()
         self.N_cycle = n_cycle
-        self.configs = types.SimpleNamespace(triangle_multiplicative="torch", triangle_attention="torch",
-                                             confidence=types.SimpleNamespace(distogram={"min_bin": 2.0, "max_bin": 22.0, "no_bins": CBINS},
-                                                                              pae={"min_bin": 0.0, "max_bin": 32.0, "no_bins": PBINS},
-                                                                              pde={"min_bin": 0.0, "max_bin": 32.0, "no_bins": PBINS}))
+        self.configs = types.SimpleNamespace(
+            triangle_multiplicative="torch",
+            triangle_attention="torch",
+            confidence=types.SimpleNamespace(
+                distogram={"min_bin": 2.0, "max_bin": 22.0, "no_bins": CBINS},
+                pae={"min_bin": 0.0, "max_bin": 32.0, "no_bins": PBINS},
+                pde={"min_bin": 0.0, "max_bin": 32.0, "no_bins": PBINS},
+            ),
+        )
         self.enable_structural_token_expansion = False
         self.input_embedder_w = Lin(7, C_SIN)
         self.linear_no_bias_sinit = Lin(C_SIN, C_S)
@@ -393,7 +523,7 @@ class OpenDDE(nn.Module):
         return self.input_embedder_w(feats["s_raw"])
 
     def input_features(self, input_feature_dict):
-        """The stock forward's feature step before the trunk: ``generate_relp(lazy=True)`` — the pin's inference relp is lazy (opendde.py:1906)."""
+        """Build lazy relp features, as upstream inference does (opendde.py:1906)."""
         return self.relative_position_encoding.generate_relp(input_feature_dict, lazy=True)
 
     def get_pairformer_output(self, input_feature_dict, N_cycle, inplace_safe=False, chunk_size=None):
@@ -412,58 +542,97 @@ class OpenDDE(nn.Module):
             s, z = self.pairformer_stack(s, z, pair_mask=None)
         return s_inputs, s, z
 
-    def expand_to_structural_tokens(self, input_feature_dict, s_inputs, s, z, inplace_safe=False, chunk_size=None, lazy_relp=False):   # the pin's signature (opendde.py:422-431)
+    def expand_to_structural_tokens(
+        self, input_feature_dict, s_inputs, s, z, inplace_safe=False, chunk_size=None, lazy_relp=False
+    ):
+        # Signature as in opendde.py:422-431.
         return input_feature_dict, s_inputs, s, z
 
     def compute_distogram_contact_probs(self, pair_z, pair_z_spec=None):
         return compute_contact_prob(self.distogram_head(pair_z), **get_bin_params(self.configs.confidence.distogram))
 
     def pipeline(self, feats, coords):
-        """The residue-track stages of _main_inference_loop in order: trunk -> (structural stage: equality here) -> distogram -> confidence."""
+        """Run the stubbed stages of _main_inference_loop in order."""
         feats = self.input_features(feats)
         s_inputs, s, z = self.get_pairformer_output(feats, self.N_cycle)
         _fd, _si, _s, _z = self.expand_to_structural_tokens(input_feature_dict=feats, s_inputs=s_inputs, s=s, z=z)
         contact = self.compute_distogram_contact_probs(z)
-        plddt, pae, pde, resolved = self.confidence_head(input_feature_dict=feats, s_inputs=s_inputs, s_trunk=s, z_trunk=z, pair_mask=None, x_pred_coords=coords)
-        return {"s_inputs": s_inputs, "s": s, "z": z, "contact": contact, "plddt": plddt, "pae": pae, "pde": pde, "resolved": resolved}
+        plddt, pae, pde, resolved = self.confidence_head(
+            input_feature_dict=feats, s_inputs=s_inputs, s_trunk=s, z_trunk=z, pair_mask=None, x_pred_coords=coords
+        )
+        return {
+            "s_inputs": s_inputs,
+            "s": s,
+            "z": z,
+            "contact": contact,
+            "plddt": plddt,
+            "pae": pae,
+            "pde": pde,
+            "resolved": resolved,
+        }
 
 
 def build(seed=0, n=N):
     g = torch.Generator().manual_seed(seed)
     torch.manual_seed(seed)
     model = OpenDDE().eval()
-    for p in model.parameters():                       # LayerNorm affine included: nothing is an equality by luck
+    for p in model.parameters():
         with torch.no_grad():
             p.copy_(torch.randn(p.shape, generator=g) * 0.3)
-    feats = {"s_raw": torch.randn(n, 7, generator=g), "relp_table": torch.randn(n, n, C_RELP, generator=g), "token_bonds": (torch.rand(n, n, generator=g) > 0.8).float(),
-             "asym_id": (torch.arange(n) >= n // 2).long(), "msa_feat": torch.randn(S_MSA, n, 3, generator=g),
-             "template_aatype": torch.randint(0, N_CLS, (T_TEMPL, n), generator=g), "template_distogram": torch.rand(T_TEMPL, n, n, DBINS, generator=g),
-             "template_unit_vector": torch.randn(T_TEMPL, n, n, 3, generator=g), "template_pseudo_beta_mask": (torch.rand(T_TEMPL, n, n, generator=g) > 0.3).float(),
-             "template_backbone_frame_mask": (torch.rand(T_TEMPL, n, n, generator=g) > 0.3).float(),
-             "distogram_rep_atom_mask": torch.tensor(([1] + [0] * (ATOMS_PER_TOK - 1)) * n), "atom_to_token_idx": torch.arange(n).repeat_interleave(ATOMS_PER_TOK),
-             "atom_to_tokatom_idx": torch.arange(ATOMS_PER_TOK).repeat(n), "is_ligand": torch.zeros(n * ATOMS_PER_TOK, dtype=torch.long),
-             "has_frame": (torch.rand(n, generator=g) > 0.2)}
-    coords = torch.randn(2, n * ATOMS_PER_TOK, 3, generator=g) * 3.0          # 2 samples
+    feats = {
+        "s_raw": torch.randn(n, 7, generator=g),
+        "relp_table": torch.randn(n, n, C_RELP, generator=g),
+        "token_bonds": (torch.rand(n, n, generator=g) > 0.8).float(),
+        "asym_id": (torch.arange(n) >= n // 2).long(),
+        "msa_feat": torch.randn(S_MSA, n, 3, generator=g),
+        "template_aatype": torch.randint(0, N_CLS, (T_TEMPL, n), generator=g),
+        "template_distogram": torch.rand(T_TEMPL, n, n, DBINS, generator=g),
+        "template_unit_vector": torch.randn(T_TEMPL, n, n, 3, generator=g),
+        "template_pseudo_beta_mask": (torch.rand(T_TEMPL, n, n, generator=g) > 0.3).float(),
+        "template_backbone_frame_mask": (torch.rand(T_TEMPL, n, n, generator=g) > 0.3).float(),
+        "distogram_rep_atom_mask": torch.tensor(([1] + [0] * (ATOMS_PER_TOK - 1)) * n),
+        "atom_to_token_idx": torch.arange(n).repeat_interleave(ATOMS_PER_TOK),
+        "atom_to_tokatom_idx": torch.arange(ATOMS_PER_TOK).repeat(n),
+        "is_ligand": torch.zeros(n * ATOMS_PER_TOK, dtype=torch.long),
+        "has_frame": (torch.rand(n, generator=g) > 0.2),
+    }
+    coords = torch.randn(2, n * ATOMS_PER_TOK, 3, generator=g) * 3.0
     return model, feats, coords
 
 
 def install_modules():
-    """Register the stub modules under the stock's module paths (idempotent). Returns the `opendde.model.opendde` stub module."""
+    """Register the stubs in `sys.modules` and return the `opendde.model.opendde` stub."""
     if "opendde.model.opendde" in sys.modules and getattr(sys.modules["opendde.model.opendde"], "_tp_stub", False):
         return sys.modules["opendde.model.opendde"]
     mods = {}
-    for name in ("opendde", "opendde.model", "opendde.model.modules", "opendde.model.opendde", "opendde.model.modules.pairformer",
-                 "opendde.model.modules.confidence", "opendde.model.modules.embedders", "opendde.model.utils", "opendde.model.sample_confidence"):
+    for name in (
+        "opendde",
+        "opendde.model",
+        "opendde.model.modules",
+        "opendde.model.opendde",
+        "opendde.model.modules.pairformer",
+        "opendde.model.modules.confidence",
+        "opendde.model.modules.embedders",
+        "opendde.model.utils",
+        "opendde.model.sample_confidence",
+    ):
         m = types.ModuleType(name)
-        m.__path__ = []                                # package-like: sub-imports resolve through sys.modules
+        m.__path__ = []
         m._tp_stub = True
         mods[name] = m
     mods["opendde.model.opendde"].OpenDDE = OpenDDE
     pf = mods["opendde.model.modules.pairformer"]
-    pf.PairformerStack, pf.PairformerBlock, pf.STD_RESIDUES_WITH_GAP = PairformerStack, PairformerBlock, STD_RESIDUES_WITH_GAP
+    pf.PairformerStack, pf.PairformerBlock, pf.STD_RESIDUES_WITH_GAP = (
+        PairformerStack,
+        PairformerBlock,
+        STD_RESIDUES_WITH_GAP,
+    )
     mods["opendde.model.modules.confidence"].ConfidenceHead = ConfidenceHead
     emb = mods["opendde.model.modules.embedders"]
-    emb.RelativePositionEncoding, emb.LazyRelativePositionEncodingFeatures = RelPos, LazyRelativePositionEncodingFeatures
+    emb.RelativePositionEncoding, emb.LazyRelativePositionEncodingFeatures = (
+        RelPos,
+        LazyRelativePositionEncodingFeatures,
+    )
     ut = mods["opendde.model.utils"]
     ut.permute_final_dims, ut.one_hot, ut.broadcast_token_to_atom = permute_final_dims, one_hot, broadcast_token_to_atom
     sc = mods["opendde.model.sample_confidence"]

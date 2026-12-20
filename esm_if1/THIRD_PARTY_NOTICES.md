@@ -1,6 +1,6 @@
 # Third-party notices — `esm_if1/`
 
-This kit wraps and restates code of the third-party component below; the files concerned are listed. The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file
+This kit wraps and restates code of the third-party component below. The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file
 concerns the third-party portions only. The licence text that must travel with the restated code is
 reproduced verbatim under `third_party_licenses/`; the vendored upstream sources under `stock/` are unmodified and keep their own licence file. The
 data and example files that travel inside the carried upstream archive, with their sources and terms, are listed in their own section below.
@@ -18,15 +18,15 @@ data and example files that travel inside the carried upstream archive, with the
 
 | Kit file | Relation to the upstream code |
 |---|---|
-| `opt/esm_if1_opt/batched.py` | imports the unmodified upstream modules and re-issues the statement sequence of `GVPTransformerModel.sample()` (`esm/inverse_folding/gvp_transformer.py`) and `sample_sequence_in_complex` (`esm/inverse_folding/multichain_util.py`) over a batch of rows; the statement ranges are cited in its docstring |
+| `opt/esm_if1_opt/batched.py` | imports the unmodified upstream modules and re-issues the statement sequence of `GVPTransformerModel.sample()` (`esm/inverse_folding/gvp_transformer.py`) and `sample_sequence_in_complex` (`esm/inverse_folding/multichain_util.py`) over a batch of rows; the statement ranges are cited in its docstring. It also restates the sequence-recovery lines of `examples/inverse_folding/sample_sequences.py` |
 | `opt/esm_if1_opt/` (the other modules), `run.sh` | drive the installed upstream package and its example script unchanged; no upstream file is modified on disk |
 
 ## Data and example files carried inside `stock/fair-esm-2b369911.tar.gz`
 
 The archive is the whole upstream repository at the pin, so besides the `esm` package it carries upstream's `examples/`, `scripts/`
-and `tests/` trees, which hold the data files below. `pip install` of the archive installs the `esm` package only; the kit reads none of
+and `tests/` trees, which hold the data files below. `pip install` of the archive installs the `esm` package only; apart from the README's example, the kit reads none of
 these files (its ESM-IF1 routes take the user's own structure files and, under `--mode off`, upstream's
-`examples/inverse_folding/sample_sequences.py`). They are redistributed exactly as released by upstream under the repository's MIT licence.
+`examples/inverse_folding/sample_sequences.py`). They are redistributed exactly as released by upstream.
 Several of them reproduce records of public databases or published datasets; those sources and their terms are named per row.
 
 | Archive members | What they hold (upstream's own description where one exists) | Source and terms |
@@ -52,7 +52,7 @@ No model weights are inside the archive: `scripts/download_weights.sh` and `esm/
 
 ## Shared support library
 
-`esm_if1_opt` imports only the gate, manifest, report and mode helpers of the release's support library (`common/opt_core/`) and binds none
+`esm_if1_opt` imports only helpers of the release's support library (`common/opt_core/`) and binds none
 of its kernels. The third-party licence and notice files of the kernels that library carries stay beside those kernels under
 `common/opt_core/` and are listed in `common/opt_core/THIRD_PARTY_NOTICES.md`; none of them concerns a file of this kit.
 

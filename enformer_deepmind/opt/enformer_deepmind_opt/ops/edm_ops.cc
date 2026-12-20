@@ -1,20 +1,18 @@
-// edm_ops.cc — TensorFlow side of the edm ops: op registration, shape functions and the GPU OpKernels (built by build.sh with g++ against
-// the TensorFlow headers of the installed wheel). The ops have GPU kernels only: placing one on the CPU fails with TensorFlow's own
-// "no registered kernel" error. All tensors are float32, channels-last and contiguous; the kernels run on the op's own CUDA stream.
+// TensorFlow op registrations, shape functions and GPU kernels for the fused Enformer ops.
 //
-//   EdmScaleShiftGelu(x, scale, shift) -> y      x: (..., C), scale: (C), shift: (C); y = gelu(x * scale + shift), Enformer's gelu
-//   EdmSoftmaxPool2(x, logits) -> y              x, logits: (B, L, C) with L even -> y: (B, L/2, C); or (B, P, 2, C) -> (B, P, C)
-//   EdmPoolLogits(x, w, tail) -> logits          x: (M, K), w: (K, N) -> (M, N): the pooling logits GEMM (edm_pool_logits.cu.cc); tail: the rows the
-//                                                stock library computes apart, passed through
-//   EdmBiasResidual(y, bias, res; assoc) -> out  res + (y + bias) (assoc 0) or (res + y) + bias (assoc 1)
-//   EdmLayerNorm(x, gamma, beta; epsilon) -> y  x: (..., N), gamma, beta: (N); Sonnet LayerNorm over the last axis, 1024 <= N < 4096 (edm_layernorm.cu.cc)
-//   EdmBiasScaleShiftGelu(x, bias, scale, shift) -> y   gelu((x + bias) * scale + shift): a convolution's bias add taken into the pass
-//   EdmBiasGelu(x, bias) -> y                           gelu(x + bias)
-//   EdmSoftmaxPool2Gelu(x, logits, scale, shift) -> y   gelu(EdmSoftmaxPool2(x, logits) * scale + shift), the pooled tensor never stored
-//   EdmBias2Residual(y, bias, res, res_bias) -> out      (res + res_bias) + (y + bias)
-//   EdmRelShiftSoftmax lives in edm_softmax.cc / edm_softmax.cu.cc.
-//   EdmScaleShiftGelu, EdmSoftmaxPool2: attr arith_variant (int, default 0): which arithmetic ordering of edm_ops.cu.cc runs; 0 reproduces
-//   TensorFlow 2.17.1's kernels; the fused ops compute ordering 0 only (ops/README.md).
+// Tensors are float32, channels-last and contiguous. The ops have GPU kernels only.
+//
+// EdmPoolLogits(x, w, tail) is the pooling logits GEMM (edm_pool_logits.cu.cc). It passes through
+// `tail`, the rows upstream's library computes separately.
+
+
+
+
+
+
+
+
+
 #define EIGEN_USE_GPU
 #include <cuda_runtime.h>
 
@@ -81,7 +79,7 @@ Status SoftmaxPool2Shape(InferenceContext* c) {
   return errors::InvalidArgument("EdmSoftmaxPool2: x must be (B, L, C) or (B, P, 2, C); got rank ", rank);
 }
 
-// x (..., C) with `n` per-channel vectors (C) as inputs first .. first+n-1 -> x's shape (the fused elementwise ops).
+// Shape function for elementwise ops that take `n` per-channel vectors, starting at input `first`.
 Status ChannelwiseShape(InferenceContext* c, int first, int n) {
   ShapeHandle x;
   TF_RETURN_IF_ERROR(c->WithRankAtLeast(c->input(0), 1, &x));
@@ -101,18 +99,14 @@ Status ChannelwiseShape(InferenceContext* c, int first, int n) {
   return absl::OkStatus();
 }
 
-// The checks every per-channel vector input gets in Compute (name = the op's, what = the input's).
+// Check that a per-channel input has shape (C).
 #define EDM_REQUIRE_VECTOR(ctx, t, C, name, what)                                                                                  \
   OP_REQUIRES(ctx, (t).dims() == 1 && (t).dim_size(0) == (C),                                                                      \
               errors::InvalidArgument(name ": " what " must be (C) with C = the activation's last dimension ", (C), "; got ", (t).shape().DebugString()))
 
 class EdmScaleShiftGeluOp : public OpKernel {
  public:
-  explicit EdmScaleShiftGeluOp(OpKernelConstruction* c) : OpKernel(c) {
-    OP_REQUIRES_OK(c, c->GetAttr("arith_variant", &variant_));
-    OP_REQUIRES(c, variant_ >= 0 && variant_ < kScaleShiftGeluVariants,
-                errors::InvalidArgument("EdmScaleShiftGelu: arith_variant must be in [0, ", kScaleShiftGeluVariants, "); got ", variant_));
-  }
+  explicit EdmScaleShiftGeluOp(OpKernelConstruction* c) : OpKernel(c) {}
 
   void Compute(OpKernelContext* ctx) override {
     const Tensor& x = ctx->input(0);
@@ -133,21 +127,14 @@ class EdmScaleShiftGeluOp : public OpKernel {
     const int64_t rows = x.NumElements() / C;
     const cudaError_t err = LaunchScaleShiftGelu(ctx->eigen_device<Eigen::GpuDevice>().stream(), x.flat<float>().data(),
                                                  scale.flat<float>().data(), shift.flat<float>().data(), y->flat<float>().data(),
-                                                 rows, static_cast<int>(C), variant_);
+                                                 rows, static_cast<int>(C));
     OP_REQUIRES(ctx, err == cudaSuccess, errors::Internal("EdmScaleShiftGelu: kernel launch failed: ", cudaGetErrorString(err)));
   }
-
- private:
-  int variant_ = 0;
 };
 
 class EdmSoftmaxPool2Op : public OpKernel {
  public:
-  explicit EdmSoftmaxPool2Op(OpKernelConstruction* c) : OpKernel(c) {
-    OP_REQUIRES_OK(c, c->GetAttr("arith_variant", &variant_));
-    OP_REQUIRES(c, variant_ >= 0 && variant_ < kSoftmaxPool2Variants,
-                errors::InvalidArgument("EdmSoftmaxPool2: arith_variant must be in [0, ", kSoftmaxPool2Variants, "); got ", variant_));
-  }
+  explicit EdmSoftmaxPool2Op(OpKernelConstruction* c) : OpKernel(c) {}
 
   void Compute(OpKernelContext* ctx) override {
     const Tensor& x = ctx->input(0);
@@ -177,12 +164,9 @@ class EdmSoftmaxPool2Op : public OpKernel {
     OP_REQUIRES_OK(ctx, ctx->allocate_output(0, out, &y));
     if (y->NumElements() == 0) return;
     const cudaError_t err = LaunchSoftmaxPool2(ctx->eigen_device<Eigen::GpuDevice>().stream(), x.flat<float>().data(),
-                                               logits.flat<float>().data(), y->flat<float>().data(), P, static_cast<int>(C), variant_);
+                                               logits.flat<float>().data(), y->flat<float>().data(), P, static_cast<int>(C));
     OP_REQUIRES(ctx, err == cudaSuccess, errors::Internal("EdmSoftmaxPool2: kernel launch failed: ", cudaGetErrorString(err)));
   }
-
- private:
-  int variant_ = 0;
 };
 
 }  // namespace
@@ -250,7 +234,7 @@ class EdmLayerNormOp : public OpKernel {
   float epsilon_ = 0.f;
 };
 
-// ---- the fused elementwise ops (ordering 0 only) ------------------------------------------------------------------------------------
+
 class EdmBiasScaleShiftGeluOp : public OpKernel {
  public:
   explicit EdmBiasScaleShiftGeluOp(OpKernelConstruction* c) : OpKernel(c) {}
@@ -331,7 +315,6 @@ REGISTER_OP("EdmScaleShiftGelu")
     .Input("scale: float")
     .Input("shift: float")
     .Output("y: float")
-    .Attr("arith_variant: int = 0")
     .SetShapeFn(ScaleShiftGeluShape)
     .Doc(R"doc(
 gelu(x * scale + shift) with Enformer's gelu (sigmoid(1.702 v) v), computed with TensorFlow 2.17.1's own GPU float32 arithmetic:
@@ -342,7 +325,6 @@ REGISTER_OP("EdmSoftmaxPool2")
     .Input("x: float")
     .Input("logits: float")
     .Output("y: float")
-    .Attr("arith_variant: int = 0")
     .SetShapeFn(SoftmaxPool2Shape)
     .Doc(R"doc(
 Enformer's SoftmaxPooling1D with pool size 2 given its logits: y[b, j, c] = sum over the pair i in {2j, 2j+1} of
@@ -353,7 +335,7 @@ x[b, i, c] * softmax over that pair of logits[b, i, c], computed with TensorFlow
 REGISTER_OP("EdmPoolLogits")
     .Input("x: float")      // [M, K]
     .Input("w: float")      // [K, N]
-    .Input("tail: float")   // [T, N]: the last T rows of the result, computed by the caller and copied into place; T may be 0
+    .Input("tail: float")  // [T, N]: last T rows of the result, precomputed by the caller. T may be 0.
     .Output("y: float")     // [M, N]: rows [0, M-T) = X[0:M-T].W in the stock kernel's accumulation order, rows [M-T, M) = tail
     .SetShapeFn([](InferenceContext* c) {
         ShapeHandle x, w, t;
@@ -363,7 +345,7 @@ REGISTER_OP("EdmPoolLogits")
 REGISTER_OP("EdmBiasResidual")
     .Input("y: float")         // [..., C]
     .Input("bias: float")      // [C]
-    .Input("res: float")       // [..., C]
+    .Input("res: float")
     .Output("out: float")      // assoc 0: res + (y + bias); assoc 1: (res + y) + bias
     .Attr("assoc: int = 0")
     .SetShapeFn([](InferenceContext* c) { c->set_output(0, c->input(0)); return ::tensorflow::OkStatus(); })
@@ -371,9 +353,9 @@ REGISTER_OP("EdmBiasResidual")
 
 REGISTER_OP("EdmLayerNorm")
     .Input("x: float")         // [..., N]
-    .Input("gamma: float")     // [N]
-    .Input("beta: float")      // [N]
-    .Output("y: float")        // [..., N]: (x - mean) normalized by rsqrt(var + epsilon), scaled by gamma, shifted by beta, in TensorFlow's LayerNorm arithmetic
+    .Input("gamma: float")
+    .Input("beta: float")
+    .Output("y: float")  // [..., N]
     .Attr("epsilon: float")
     .SetShapeFn([](InferenceContext* c) { c->set_output(0, c->input(0)); return ::tensorflow::OkStatus(); })
     .Doc("Sonnet LayerNorm over the last axis (tf.nn.moments + tf.nn.batch_normalization) with TensorFlow 2.17.1's GPU float32 arithmetic, its row reductions in their kernel's summation order (ops/README.md).");
@@ -386,27 +368,27 @@ REGISTER_KERNEL_BUILDER(Name("EdmBiasResidual").Device(DEVICE_GPU), EdmBiasResid
 REGISTER_KERNEL_BUILDER(Name("EdmLayerNorm").Device(DEVICE_GPU), EdmLayerNormOp);
 
 REGISTER_OP("EdmBiasScaleShiftGelu")
-    .Input("x: float")         // (..., C): a convolution's output before its bias
-    .Input("bias: float")      // (C)
-    .Input("scale: float")     // (C)
-    .Input("shift: float")     // (C)
-    .Output("y: float")        // gelu((x + bias) * scale + shift)
+    .Input("x: float")  // (..., C): convolution output before its bias.
+    .Input("bias: float")
+    .Input("scale: float")
+    .Input("shift: float")
+    .Output("y: float")
     .SetShapeFn([](InferenceContext* c) { return ChannelwiseShape(c, 1, 3); })
     .Doc("BiasAdd then EdmScaleShiftGelu in one pass: TensorFlow's float32 add, then the BatchNorm -> GELU chain's operations (ops/README.md). GPU only.");
 
 REGISTER_OP("EdmBiasGelu")
-    .Input("x: float")         // (..., C)
-    .Input("bias: float")      // (C)
-    .Output("y: float")        // gelu(x + bias)
+    .Input("x: float")
+    .Input("bias: float")
+    .Output("y: float")
     .SetShapeFn([](InferenceContext* c) { return ChannelwiseShape(c, 1, 1); })
     .Doc("BiasAdd then Enformer's gelu (sigmoid(1.702 h) h) in one pass, TensorFlow's float32 operations in order (ops/README.md). GPU only.");
 
 REGISTER_OP("EdmSoftmaxPool2Gelu")
     .Input("x: float")         // (B, L, C) with L even, or (B, P, 2, C)
-    .Input("logits: float")    // x's shape
-    .Input("scale: float")     // (C)
-    .Input("shift: float")     // (C)
-    .Output("y: float")        // (B, L/2, C) / (B, P, C): gelu(EdmSoftmaxPool2(x, logits) * scale + shift)
+    .Input("logits: float")
+    .Input("scale: float")
+    .Input("shift: float")
+    .Output("y: float")  // (B, L/2, C) or (B, P, C)
     .SetShapeFn([](InferenceContext* c) {
         TF_RETURN_IF_ERROR(SoftmaxPool2Shape(c));
         ShapeHandle y = c->output(0), v; DimensionHandle ch = c->RankKnown(y) ? c->Dim(y, -1) : c->UnknownDim();
@@ -416,10 +398,10 @@ REGISTER_OP("EdmSoftmaxPool2Gelu")
     .Doc("EdmSoftmaxPool2 followed by EdmScaleShiftGelu in one pass; the pooled tensor is not materialised (ops/README.md). GPU only.");
 
 REGISTER_OP("EdmBias2Residual")
-    .Input("y: float")         // [..., C]
-    .Input("bias: float")      // [C]
-    .Input("res: float")       // [..., C]
-    .Input("res_bias: float")  // [C]
+    .Input("y: float")
+    .Input("bias: float")
+    .Input("res: float")
+    .Input("res_bias: float")
     .Output("out: float")      // (res + res_bias) + (y + bias)
     .SetShapeFn([](InferenceContext* c) { c->set_output(0, c->input(0)); return ::tensorflow::OkStatus(); })
     .Doc("Two bias adds and the residual add in one pass: (res + res_bias) + (y + bias), each TensorFlow's float32 add (ops/README.md). GPU only.");

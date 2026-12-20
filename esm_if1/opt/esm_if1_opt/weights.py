@@ -1,20 +1,13 @@
-"""``run.sh install --weights DIR``: fetch the ESM-IF1 checkpoint into DIR and check it against the pin — ``python -m esm_if1_opt.weights DIR``.
+"""Download the ESM-IF1 checkpoint into a directory and verify its size and SHA-256.
 
-Upstream's loader (``esm.pretrained.esm_if1_gvp4_t16_142M_UR50`` → ``load_model_and_alphabet_hub`` → ``torch.hub.load_state_dict_from_url``)
-downloads ``https://dl.fbaipublicfiles.com/fair-esm/models/<name>.pt`` into torch.hub's cache and deserializes it in the same call; it exposes no
-transfer-only entry point. This module runs the transfer routine that loader itself uses — ``torch.hub.download_url_to_file`` (a temporary file
-beside the target, moved into place once complete) — on the URL the pin card lists (``stock/PINS.json`` ``weights.source_url``, upstream's URL for
-this model), straight into ``DIR/<file>``; a file already in DIR is never fetched again. Then the digest gate: the file's byte count and sha256 must
-equal the pin card's ``weights.bytes`` / ``weights.sha256`` (the values ``stack.WEIGHTS_BYTES`` / ``stack.WEIGHTS_SHA256`` carry and ``run.sh check``
-prints beside the file's own) — ``WEIGHTS OK: 1/1 files in DIR (<file>: <bytes> bytes, sha256 = the pin)`` plus the ``export ESM_IF1_WEIGHTS=DIR/<file>`` line
-and 0, or ``WEIGHTS FAILED: …`` naming the file and 1, the file left in place for inspection (nothing is deleted here). DIR is then what
-``ESM_IF1_WEIGHTS`` points into (configs/*.env, README.md 'Setup'); a DIR that is ``$TORCH_HOME/hub/checkpoints`` serves upstream's own cache
-lookup equally. Exit 2 on a usage error.
+    python -m esm_if1_opt.weights DIR
 """
+
 import os
+import shlex
 import sys
 
-from opt_core import gates
+from opt_core import gates, weights_folder
 
 from . import stack
 from .lines import PREFIX
@@ -23,50 +16,68 @@ PINS_REL = os.path.join("stock", "PINS.json")
 
 
 def pin(tree=None):
-    """The pin card's ``weights`` entry {file, source_url, bytes, sha256} (``stock/PINS.json`` of the tree ``stack.tree_home()`` names)."""
     return gates.load_pins(os.path.join(tree or stack.tree_home(), PINS_REL))["weights"]
 
 
 def hub_transfer(url, dst):
-    """The transfer upstream's loader performs (``torch.hub``), without the deserialization: ``url`` → ``dst`` through a temporary file beside it."""
     from torch import hub
-    hub.download_url_to_file(url, dst, hash_prefix=None, progress=sys.stderr.isatty())
+
+    hub.download_url_to_file(url, dst, hash_prefix=pin()["sha256"], progress=sys.stderr.isatty())
 
 
 def digest_check(path, want):
-    """(ok, sentence): the file at ``path`` against the pin's byte count and sha256 — the count first (cheap), then the digest."""
+    """Return (ok, message) from checking a file's size and SHA-256 against `want`."""
     if not os.path.isfile(path):
-        return False, f"{path} is absent"
+        return False, f"{path} is missing or is not a file"
     n = os.path.getsize(path)
     if n != int(want["bytes"]):
-        return False, f"{path} is {n} bytes; the pin (stock/PINS.json weights.bytes) is {want['bytes']}"
+        return False, f"{path} has the wrong size ({n} bytes, expected {want['bytes']})"
     digest = gates.sha256_file(path)
     if digest != want["sha256"]:
-        return False, f"{path} sha256 {digest[:16]}… is not the pin {want['sha256'][:16]}… (stock/PINS.json weights.sha256)"
-    return True, f"{n} bytes, sha256 = the pin"
+        return False, f"{path} has the wrong SHA-256 checksum ({digest[:16]}..., expected {want['sha256'][:16]}...)"
+    return True, f"{n} bytes, SHA-256 checksum matches"
 
 
 def fetch(directory, want=None, transfer=hub_transfer):
-    """Fetch (when absent) and digest-check the checkpoint in ``directory``; returns the exit code and prints the WEIGHTS OK / WEIGHTS FAILED line."""
+    """Download the checkpoint into `directory` if missing, verify it, and return an exit code."""
     want = want or pin()
-    directory = os.path.abspath(directory)
+    directory = stack.absolute(directory)
     dst = os.path.join(directory, want["file"])
+    if detour := stack.detour(dst):
+        print(f"{PREFIX} WEIGHTS FAILED: {detour}", file=sys.stderr)
+        return 1
     os.makedirs(directory, exist_ok=True)
     if os.path.isfile(dst):
-        print(f"{PREFIX} weights: {want['file']} is already in {directory} — not fetched again", file=sys.stderr)
+        print(f"{PREFIX} weights: {want['file']} is already in {directory}. Skipping the download.", file=sys.stderr)
+    elif os.path.islink(dst):
+        print(
+            f"{PREFIX} WEIGHTS FAILED: {dst} is a link to {os.readlink(dst)}, which is not a file. Make that file "
+            "available, or delete the link",
+            file=sys.stderr,
+        )
+        return 1
     else:
-        print(f"{PREFIX} weights: fetching {want['source_url']} -> {dst}", file=sys.stderr)
+        print(f"{PREFIX} weights: downloading {want['source_url']} to {dst}", file=sys.stderr)
         try:
             transfer(want["source_url"], dst)
-        except BaseException as e:                                            # noqa: BLE001 — a partial transfer is named, whatever interrupted it
-            print(f"{PREFIX} WEIGHTS FAILED: the download of {want['file']} into {directory} did not complete ({type(e).__name__}: {e}); run the step again", file=sys.stderr)
+        except BaseException as e:  # noqa: BLE001
+            print(
+                f"{PREFIX} WEIGHTS FAILED: could not download {want['file']} to {directory} ({type(e).__name__}: "
+                f"{e}). Run the command again to retry.",
+                file=sys.stderr,
+            )
             return 1
     ok, sentence = digest_check(dst, want)
+    weights_folder.record_check(dst, ok)
     if not ok:
-        print(f"{PREFIX} WEIGHTS FAILED: {want['file']}: {sentence} — the file is left in place; remove it and run the step again to refetch", file=sys.stderr)
+        print(
+            f"{PREFIX} WEIGHTS FAILED: {sentence}. Move or delete it, then run the command "
+            "again to download a new copy.",
+            file=sys.stderr,
+        )
         return 1
-    print(f"{PREFIX} WEIGHTS OK: 1/1 files in {directory} ({want['file']}: {sentence})")
-    print(f"{PREFIX} weights: export ESM_IF1_WEIGHTS={dst}  (configs/*.env read it; or make {directory} your $TORCH_HOME/hub/checkpoints)")
+    print(f"{PREFIX} WEIGHTS OK: {dst} ({sentence})")
+    print(f"{PREFIX} weights: to use this checkpoint, run: export ESM_IF1_WEIGHTS={shlex.quote(dst)}")
     return 0
 
 

@@ -1,13 +1,20 @@
-"""The kit's install recipes never pipe a downloaded installer straight into a shell: the one installer they fetch (uv's) comes from
-a version-pinned URL, is written to a file, is checked against its SHA-256 with `sha256sum -c`, and runs only when the check passes
-(README.md / STOCK.md route C, and environment/Dockerfile where the image recipe fetches it)."""
+"""Check that installer downloads are pinned, checksum-verified and never piped to a shell."""
+
 import os
 import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
-RECIPES = [p for p in (os.path.join(KIT, "README.md"), os.path.join(KIT, "STOCK.md"),
-                       os.path.join(KIT, "environment", "Dockerfile")) if os.path.isfile(p)]
+RECIPES = [
+    p
+    for p in (
+        os.path.join(KIT, "README.md"),
+        os.path.join(KIT, "STOCK.md"),
+        os.path.join(KIT, "..", "INSTALL.md"),
+        os.path.join(KIT, "environment", "Dockerfile"),
+    )
+    if os.path.isfile(p)
+]
 
 _FETCH = re.compile(r"\b(curl|wget)\b[^\n]*?(astral\.sh/|/install\.sh\b|micro\.mamba\.pm)")
 _PINNED = re.compile(r"https://astral\.sh/uv/\d+\.\d+\.\d+/install\.sh")
@@ -16,7 +23,7 @@ _CHECK = re.compile(r'echo "[0-9a-f]{64}  [^"]+" \| sha256sum -c -')
 
 
 def _logical_lines(path):
-    """(first line number, text) of every logical line: backslash-newline continuations joined."""
+    """Return (first line number, text) for each line, joining backslash continuations."""
     out, buf, start = [], [], None
     with open(path, encoding="utf-8") as fh:
         for n, raw in enumerate(fh, 1):
@@ -44,7 +51,6 @@ def _installer_lines():
 
 
 def test_recipes_fetch_an_installer_at_all():
-    # the recipes this test guards do fetch uv's installer; if that ever changes, this test should change with it
     assert _installer_lines(), RECIPES
 
 

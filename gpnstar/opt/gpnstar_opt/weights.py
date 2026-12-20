@@ -1,31 +1,27 @@
-"""`run.sh install --weights DIR [--model KEY|REPO]` — stage the checkpoint snapshot stock GPN-Star reads from the Hugging Face cache into
-DIR (an ``HF_HOME``) with the hub library's own downloader, then check every staged file against the tree's pins (``stock/PINS.json``
-``weights.<key>.files``: sha256 and size per file). DIR is then the ``HF_HOME`` every route reads; nothing is fetched at run time.
+"""Download a pinned GPN-Star snapshot into an HF_HOME and verify its checksums.
 
-The transfer is ``huggingface_hub.snapshot_download(repo, revision=<pinned>, allow_patterns=None: the whole snapshot, so every pinned file is present)`` into
-``DIR/hub`` — the library's own cache layout (``models--songlab--<name>/snapshots/<rev>/…``), which is what ``from_pretrained(<repo id>)``
-resolves offline under ``HF_HOME=DIR`` once ``refs/main`` names the commit — the step writes it (a download by commit leaves no ref). A
-snapshot that is already complete is kept and only checked. A file whose digest is not the pin's is
-named and the step fails (exit 1) — the file is left in place for inspection, never deleted. A checkpoint whose digests the pins do not carry
-yet is staged and its digests are PRINTED (`DIGEST` lines) with exit 1 and the sentence saying the pins lack them: an unchecked snapshot is
-never reported as checked. For this process DIR is bound as ``HF_HOME`` / ``HF_HUB_CACHE`` and the offline switches are lifted.
-
-    python -m gpnstar_opt.weights DIR                       # the primary model
-    python -m gpnstar_opt.weights DIR --model ce11-25m      # another pinned model, by key or repository id
+    python -m gpnstar_opt.weights DIR [--model KEY|REPO]
 """
+
 from __future__ import annotations
 
 import argparse
 import os
+import re
+import shlex
 import sys
+import tempfile
+from pathlib import Path
 from typing import Optional
 
 from . import registry
+from .report import verbose
 from .stack import sha256_of
 
 PREFIX = "[gpnstar-opt install]"
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 OFFLINE_SWITCHES = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+NO_TOKEN = "/proc/no-token"  # A path that nobody can create.
 
 
 def say(msg: str) -> None:
@@ -34,31 +30,51 @@ def say(msg: str) -> None:
 
 
 def stage(hf_home: str, key: str, download=None) -> str:
-    """Download (or find) the pinned snapshot of `key` under hf_home/hub; returns the snapshot directory."""
-    ck = registry.checkpoint(key)
+    """Return the snapshot directory of `key`, downloading missing pinned files."""
+    ck, snap = registry.checkpoint(key), registry.snapshot_dir(key, hf_home)
+    missing = [rel for rel in ck["files"] if not os.path.isfile(os.path.join(snap, rel))]
+    if missing or not ck["files"]:
+        say(f"Downloading {ck['repo']} (revision {ck['rev'][:12]}) to {hf_home}/hub")
+        fetch(os.path.realpath(hf_home), ck, missing or None, download)
+    write_ref(Path(snap).parents[1], ck)
+    return snap
+
+
+def fetch(hf_home: str, ck: dict, files: Optional[list], download=None) -> None:
     os.makedirs(os.path.join(hf_home, "hub"), exist_ok=True)
     for k in OFFLINE_SWITCHES:
         os.environ.pop(k, None)
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    # The kit's setup steps point HF_TOKEN_PATH at the default login, which isn't meant for a mirror.
+    default = Path(os.path.expanduser("~/.cache/huggingface/token"))
+    if os.environ.get("HF_ENDPOINT") and Path(os.path.expanduser(os.environ.get("HF_TOKEN_PATH", ""))) == default:
+        os.environ["HF_TOKEN_PATH"] = NO_TOKEN
+        if os.path.exists(default):
+            say("NOTE: this download doesn't use your saved Hugging Face login. If you need a login, set HF_TOKEN.")
+    os.environ.setdefault("HF_TOKEN_PATH", NO_TOKEN)  # Don't read a login from the weights folder.
     os.environ["HF_HOME"] = hf_home
     os.environ["HF_HUB_CACHE"] = os.path.join(hf_home, "hub")
     if download is None:
         from huggingface_hub import snapshot_download as download
-    say(f"staging {ck['repo']} @ {ck['rev'][:12]} into {hf_home}/hub (the whole snapshot)")
-    path = download(ck["repo"], revision=ck["rev"], allow_patterns=registry.ALLOW_PATTERNS, cache_dir=os.path.join(hf_home, "hub"))
-    write_ref(hf_home, ck)
-    return str(path)
+    download(ck["repo"], revision=ck["rev"], allow_patterns=files, cache_dir=os.path.join(hf_home, "hub"))
 
 
-def write_ref(hf_home: str, ck: dict, name: str = "main") -> str:
-    """Write `refs/<name>` = the pinned commit in the repository's cache directory: a download by commit writes no ref, and without one the
-    bare repository id does not resolve offline (`from_pretrained("songlab/...")` under HF_HUB_OFFLINE=1 reads refs/main). Returns the path."""
-    repo_dir = os.path.join(hf_home, "hub", f"models--{ck['repo'].replace('/', '--')}")
-    os.makedirs(os.path.join(repo_dir, "refs"), exist_ok=True)
-    p = os.path.join(repo_dir, "refs", name)
-    with open(p, "w", encoding="utf-8") as fh:
-        fh.write(ck["rev"])
-    say(f"refs/{name} -> {ck['rev']} ({p})")
-    return p
+def write_ref(repo_dir: Path, ck: dict) -> None:
+    p = repo_dir / "refs" / "main"
+    try:
+        if p.is_file() and p.read_bytes() == ck["rev"].encode():
+            return
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=p.parent) as new:  # Never leave the ref half written.
+            with open(os.path.join(new, "main"), "w", encoding="utf-8") as fh:
+                fh.write(ck["rev"])
+            os.replace(fh.name, p)
+        say(f"Set the default revision to {ck['rev']} in {p}")
+    except OSError as e:
+        say(
+            f"WARNING model={ck['key']}: could not write refs/main ({e.strerror or e}), so the repository ID may not "
+            "load this revision. Load the model by its snapshot path instead."
+        )
 
 
 def listing(snap: str) -> dict:
@@ -74,42 +90,63 @@ def listing(snap: str) -> dict:
 def check(snap: str, key: str) -> int:
     ck = registry.checkpoint(key)
     have = listing(snap)
-    for rel, ent in have.items():
-        say(f"DIGEST model={key} file={rel} sha256={ent['sha256']} bytes={ent['bytes']}")
+    if verbose() or not ck["files"]:
+        for rel, ent in have.items():
+            say(f"CHECKSUM model={key} file={rel} sha256={ent['sha256']} bytes={ent['bytes']}")
     if not ck["files"]:
-        say(f"FAIL model={key}: stock/PINS.json weights.{key}.files carries no digests for revision {ck['rev'][:12]} — the snapshot is staged but UNCHECKED "
-            f"(record the DIGEST lines above in the pins, then re-run)")
+        say(
+            f"FAIL model={key}: the files were downloaded but not verified, because stock/PINS.json has no checksums "
+            f"for {key} at revision {ck['rev'][:12]}. To accept these files, add the checksums above to its weights "
+            "section and run this command again."
+        )
         return EXIT_FAIL
-    bad = []
+    bad = (
+        ["the directory contains a JSON file other than config.json, or cannot be read"]
+        if registry.has_other_settings(snap)
+        else []
+    )
     for rel, ent in ck["files"].items():
         h = have.get(rel)
         if h is None:
-            bad.append(f"{rel}: absent")
+            bad.append(f"{rel}: not found")
         elif ent.get("sha256") and h["sha256"] != ent["sha256"]:
-            bad.append(f"{rel}: sha256 {h['sha256'][:12]} != pinned {ent['sha256'][:12]}")
+            bad.append(f"{rel}: sha256 is {h['sha256'][:12]}, expected {ent['sha256'][:12]}")
         elif ent.get("bytes") is not None and int(ent["bytes"]) != h["bytes"]:
-            bad.append(f"{rel}: {h['bytes']} bytes != pinned {ent['bytes']}")
+            bad.append(f"{rel}: {h['bytes']} bytes, expected {ent['bytes']}")
     if bad:
-        say(f"FAIL model={key} snapshot={snap}: " + "; ".join(bad) + " (the files are left in place)")
+        say(f"FAIL model={key} snapshot={snap}: " + "; ".join(bad) + " (no files were deleted; try an empty folder)")
         return EXIT_FAIL
-    say(f"OK model={key} files={len(ck['files'])} snapshot={snap} — set HF_HOME={os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(snap))))} for the runs")
+    if registry.has_other_default(snap):
+        say(
+            f"WARNING model={key}: in this cache, the repository ID may refer to a different revision than the one "
+            f"verified. Load the model from {snap} instead."
+        )
+    say(
+        f"OK model={key} files={len(ck['files'])} snapshot={snap} (set "
+        f"HF_HOME={shlex.quote(str(Path(snap).parents[3]))} to use these weights)"
+    )
     return EXIT_OK
 
 
 def main(argv=None, download=None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m gpnstar_opt.weights", description="stage the pinned checkpoint snapshot into DIR (an HF_HOME) and check it against stock/PINS.json")
-    ap.add_argument("dir", help="the HF_HOME to stage into")
-    ap.add_argument("--model", default=None, help=f"model key or repository id (default: {registry.PRIMARY})")
+    ap = argparse.ArgumentParser(
+        prog="python -m gpnstar_opt.weights", description="Download GPN-Star weights and verify their checksums."
+    )
+    ap.add_argument("dir", help="directory to download to (use it as HF_HOME afterward)")
+    ap.add_argument("--model", default=None, help=f"model name or repository ID (default: {registry.PRIMARY})")
     a = ap.parse_args(argv)
     key = registry.resolve(a.model)
     if key is None:
-        say(f"--model {a.model!r} is not one of the pinned checkpoints ({' | '.join(registry.keys())})")
+        say(f"Unknown model {a.model!r}. Choose from: {', '.join(registry.keys())}")
         return EXIT_USAGE
-    hf_home = os.path.abspath(a.dir)
+    hf_home = str(Path(a.dir).absolute())  # os.path.abspath would wrongly collapse '..' after a symlink.
+    if re.search(r"\$[\w{]", hf_home):  # huggingface_hub expands environment variables in HF_HOME.
+        say(f"FAIL model={key}: {ascii(hf_home)} contains '$', which is not supported. Choose another directory.")
+        return EXIT_FAIL
     try:
         snap = stage(hf_home, key, download=download)
-    except Exception as e:  # noqa: BLE001 — the library's own failure, relayed by name
-        say(f"FAIL model={key}: the download did not complete: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001
+        say(f"FAIL model={key}: could not download or save the weights: {type(e).__name__}: {e}")
         return EXIT_FAIL
     return check(snap, key)
 

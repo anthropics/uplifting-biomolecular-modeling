@@ -1,46 +1,86 @@
-"""enformer_deepmind_opt._graph — rewriting the Enformer SavedModel's prediction graph.
+"""Rewrite the Enformer SavedModel's prediction graph.
 
-``hub.load(...).model.predict_on_batch`` is a restored ``tf.function`` with one concrete function: a single flat graph (no nested function
-calls, no control flow) whose inputs are the sequence tensor and the model's variables as captured resource handles. The kit edits that
-graph's ``GraphDef`` — a lever replaces a group of nodes with nodes computing the same values — and builds a new concrete function from the
-edited ``GraphDef`` bound to the SAME captured variables (no weight is copied; TensorFlow's own optimizer passes then run on the new function
-exactly as they run on the restored one). Everything outside the replaced groups is the stock graph node for node.
+Optimizations replace groups of nodes, and the rebuilt function reuses the original captured variables.
 """
+
 from __future__ import annotations
 
+import functools
+import hashlib
 from typing import Callable, Dict, List
 
+from . import _runtime
 
-# ----------------------------------------------------------------------------------------------------------------- GraphDef helpers
+MOST_WINDOWS = 14  # Above this, stem tensors exceed 2**31 elements and upstream aborts.
+ORIGINAL_DIGEST = "394075459a7a7935"  # Expected hash of DeepMind's Enformer graph.
+# TensorFlow adds these private attributes itself. Any other could change how the graph runs.
+ROUTINE_ATTRS = {"_construction_context", "_user_specified_name"}
+
+
 class Graph:
-    """A mutable view of a GraphDef: nodes by name, consumers, node construction, output rewiring."""
+    """Mutable view of a GraphDef for node-level rewrites."""
 
     def __init__(self, graph_def, cf=None):
         self.gd = graph_def
-        self.cf = cf                                                   # the stock concrete function (for evaluate(): its inputs and captured variables)
+        self.cf = cf
         self.nodes = {n.name: n for n in graph_def.node}
         self.removed = set()
-        self.alias = {}                                                # rewired producers: old node name -> the node now feeding its consumers
-        self.input_crop = None                                         # (lo, hi): the positions of each window the graph reads, once a lever moves the input crop to the host
+        self.checks = []  # Boolean tensors that must all be true to use the outputs.
+        self.alias = {}
+        self.input_crop = None  # Input positions (lo, hi) to crop before calling the graph, or None.
+
+    @property
+    def device(self) -> str:
+        device = next((t.device for t in self.cf.captured_inputs if t.dtype.name == "resource"), "")
+        return "/GPU:0" if "CPU" in device else device
 
     def evaluate(self, names: List[str]) -> list:
-        """Run the CURRENT graph once for the tensors ``names`` (input-independent ones: the sequence input is fed zeros of batch 1) with the
-        stock function's captured variables, on the device the model runs on; returns numpy arrays."""
+        """Evaluate input-independent tensors `names` in the current graph as numpy arrays."""
         import numpy as np
         import tensorflow as tf
+
         if self.cf is None:
             raise RuntimeError("Graph.evaluate needs the concrete function")
-        fn = rebuild_outputs(self.cf, self.sub_graph(names), [n + ":0" for n in names])   # import only what feeds `names`
+        fn = rebuild_outputs(self.cf, self.sub_graph(names), [n + ":0" for n in names])
         spec = self.cf.structured_input_signature[0][0]
-        dims = self.node(self.producer(self.cf.inputs[0].name)).attr["shape"].shape.dim   # the input placeholder's shape as the graph now declares it
+        dims = self.node(self.producer(self.cf.inputs[0].name)).attr["shape"].shape.dim
         x = tf.zeros([1] + [int(d.size) for d in dims][1:], spec.dtype)
-        out = fn._call_flat([x], fn.captured_inputs)                    # noqa: SLF001
+        out = fn._call_flat([x], fn.captured_inputs)  # noqa: SLF001
         out = out if isinstance(out, (list, tuple)) else [out]
         return [np.asarray(t.numpy()) for t in out]
 
+    def watch(self, variables: List[str], values: list) -> None:
+        """Add a check that `variables` still hold `values` bitwise."""
+        import numpy as np
+        from tensorflow.core.framework.types_pb2 import DT_BOOL, DT_INT64
+
+        # Run after the first convolution has started, so that the check doesn't delay it.
+        after = "^" + next(n.name for n in self.gd.node if n.op == "Conv2D")
+        pairs, axis = self.const_i32("kit/watch/pairs", [-1, 2]), self.const_i32("kit/watch/axis", 0)
+        reads = [
+            self.add(f"kit/watch/read{i}", "ReadVariableOp", [v, after], dtype=True) for i, v in enumerate(variables)
+        ]
+        parts = [self.add(f"{r}/pairs", "Reshape", [r, pairs], T=True, Tshape_i32=True) for r in reads]
+        now = self.add("kit/watch/now", "ConcatV2", parts + [axis], T=True, N=len(parts), Tidx_i32=True)
+        then = self.const_f32("kit/watch/then", np.concatenate([v.reshape(-1, 2) for v in values]))
+        bits = [self.add(f"{t}/bits", "Bitcast", [t], T=True) for t in (now, then)]
+        equal = self.add("kit/watch/equal", "Equal", bits)
+        result = self.add(
+            "kit/watch/result", "Identity", [self.add("kit/watch/all", "All", [equal, axis], Tidx_i32=True)]
+        )
+        for name, attr, dtype in (
+            (bits[0], "type", DT_INT64),
+            (bits[1], "type", DT_INT64),
+            (equal, "T", DT_INT64),
+            (result, "T", DT_BOOL),
+        ):
+            self.node(name).attr[attr].type = dtype
+        self.node(result).device = "/device:CPU:0"
+        self.checks.append(result + ":0")
+
     def sub_graph(self, names: List[str]):
-        """The current GraphDef cut down to the nodes feeding ``names`` plus every Placeholder (the inputs ``rebuild_outputs`` binds)."""
         from tensorflow.core.framework import graph_pb2
+
         gd = self.finish()
         nodes = {n.name: n for n in gd.node}
         keep, stack = set(), list(names) + [n.name for n in gd.node if n.op == "Placeholder"]
@@ -48,28 +88,70 @@ class Graph:
             nm = stack.pop()
             if nm not in keep:
                 keep.add(nm)
-                stack.extend(self.producer(i) for i in nodes[nm].input)      # KeyError: a name not in the graph
+                stack.extend(self.producer(i) for i in nodes[nm].input)
         out = graph_pb2.GraphDef()
         out.CopyFrom(gd)
         del out.node[:]
         out.node.extend(n for n in gd.node if n.name in keep)
         return out
 
+    def digest(self) -> str:
+        """Hash the graph's inputs and the nodes that feed outputs or stateful ops, ignoring weights.
+
+        Attributes at their default values are skipped because newer TensorFlow versions add attributes.
+        """
+        from tensorflow.python.framework import op_def_registry
+
+        outputs = output_names(self.cf)
+        stateful = [
+            n.name
+            for n in self.gd.node
+            if (op := op_def_registry.get(n.op)).is_stateful or any("func" in a.type for a in op.attr)
+        ]
+        nodes = [
+            (
+                n.name + n.device,
+                n.op,
+                [*n.input],
+                sorted(
+                    (a.name, n.attr[a.name].SerializeToString())
+                    for a in op_def_registry.get(n.op).attr
+                    if a.name in n.attr and n.attr[a.name] != a.default_value
+                ),
+            )
+            for n in self.sub_graph([self.producer(t) for t in outputs] + stateful).node
+        ]
+        return hashlib.sha256(repr(([t.name for t in self.cf.inputs], outputs, sorted(nodes))).encode()).hexdigest()[
+            :16
+        ]
+
+    def is_original(self) -> bool:
+        private = {name for part in (self.cf.function_def, *self.gd.node) for name in part.attr if name.startswith("_")}
+        return private <= ROUTINE_ATTRS and self.digest() == ORIGINAL_DIGEST
+
+    def require_original(self) -> None:
+        if not self.is_original():
+            raise RuntimeError("the model's graph differs from the original Enformer's")
+
     def resolve(self, name: str) -> str:
-        """The node now standing in for ``name`` after rewires (``name`` itself when it was never rewired)."""
         seen = set()
         while name in self.alias and name not in seen:
-            seen.add(name); name = self.alias[name]
+            seen.add(name)
+            name = self.alias[name]
         return name
 
     def const_f32(self, name: str, value):
-        """A float32 Const node holding ``value`` (numpy array)."""
         import numpy as np
         from tensorflow.core.framework import attr_value_pb2, node_def_pb2, types_pb2
         from tensorflow.python.framework import tensor_util
+
         n = node_def_pb2.NodeDef(name=name, op="Const")
         n.attr["dtype"].CopyFrom(attr_value_pb2.AttrValue(type=types_pb2.DT_FLOAT))
-        n.attr["value"].CopyFrom(attr_value_pb2.AttrValue(tensor=tensor_util.make_tensor_proto(np.ascontiguousarray(value, dtype=np.float32))))
+        n.attr["value"].CopyFrom(
+            attr_value_pb2.AttrValue(
+                tensor=tensor_util.make_tensor_proto(np.ascontiguousarray(value, dtype=np.float32))
+            )
+        )
         self.gd.node.append(n)
         self.nodes[name] = self.gd.node[-1]
         return name
@@ -89,12 +171,13 @@ class Graph:
         return input_name.lstrip("^").split(":")[0]
 
     def consumers(self, name: str) -> List:
-        return [n for n in self.gd.node if n.name not in self.removed and any(self.producer(i) == name for i in n.input)]
+        return [
+            n for n in self.gd.node if n.name not in self.removed and any(self.producer(i) == name for i in n.input)
+        ]
 
     def add(self, name: str, op: str, inputs: List[str], **attrs):
-        """Append a node; attrs: T=True / dtype=True set that attr to float32, ``<attr>_i32=True`` sets ``<attr>`` to int32 (T_i32, Index_i32,
-        Tshape_i32, out_type_i32), ints / floats / strings / lists of ints / bools by value."""
         from tensorflow.core.framework import attr_value_pb2, node_def_pb2, types_pb2
+
         if name in self.nodes and name not in self.removed:
             raise ValueError(f"node {name!r} already exists")
         n = node_def_pb2.NodeDef(name=name, op=op)
@@ -115,25 +198,26 @@ class Graph:
             elif isinstance(v, (list, tuple)):
                 n.attr[k].CopyFrom(attr_value_pb2.AttrValue(list=attr_value_pb2.AttrValue.ListValue(i=list(v))))
             else:
-                raise TypeError(f"attr {k}={v!r}")
+                raise TypeError(f"unsupported node attribute {k}={v!r}")
         self.gd.node.append(n)
         self.nodes[name] = self.gd.node[-1]
         return name
 
     def const_i32(self, name: str, value):
-        """An int32 Const node (scalar or list)."""
         import numpy as np
         from tensorflow.core.framework import attr_value_pb2, node_def_pb2, types_pb2
         from tensorflow.python.framework import tensor_util
+
         n = node_def_pb2.NodeDef(name=name, op="Const")
         n.attr["dtype"].CopyFrom(attr_value_pb2.AttrValue(type=types_pb2.DT_INT32))
-        n.attr["value"].CopyFrom(attr_value_pb2.AttrValue(tensor=tensor_util.make_tensor_proto(np.asarray(value, dtype=np.int32))))
+        n.attr["value"].CopyFrom(
+            attr_value_pb2.AttrValue(tensor=tensor_util.make_tensor_proto(np.asarray(value, dtype=np.int32)))
+        )
         self.gd.node.append(n)
         self.nodes[name] = self.gd.node[-1]
         return name
 
     def rewire(self, old: str, new: str) -> int:
-        """Point every consumer of tensor ``old`` (``node`` or ``node:k``) at ``new``; returns the number of inputs rewired."""
         old_full = old if ":" in old else old + ":0"
         count = 0
         for n in self.gd.node:
@@ -151,14 +235,17 @@ class Graph:
         self.removed.update(names)
 
     def finish(self):
-        """The edited GraphDef: removed nodes dropped (a removed node still consumed is an error, by name)."""
+        """Return the edited GraphDef with removed nodes dropped."""
         from tensorflow.core.framework import graph_pb2
+
         for n in self.gd.node:
             if n.name in self.removed:
                 continue
             for inp in n.input:
                 if self.producer(inp) in self.removed:
-                    raise RuntimeError(f"graph rewrite: {n.name} ({n.op}) still consumes removed node {self.producer(inp)}")
+                    raise RuntimeError(
+                        f"cannot optimize the graph: {n.name} ({n.op}) still uses removed node {self.producer(inp)}"
+                    )
         out = graph_pb2.GraphDef()
         out.CopyFrom(self.gd)
         del out.node[:]
@@ -166,9 +253,7 @@ class Graph:
         return out
 
 
-# ----------------------------------------------------------------------------------------------------------------- rebuild
 def concrete_function(model):
-    """The SavedModel's prediction function: exactly one concrete function taking one float32 (None, L, 4) tensor."""
     fns = list(model.predict_on_batch.concrete_functions)
     if len(fns) != 1:
         raise RuntimeError(f"predict_on_batch has {len(fns)} concrete functions (expected 1)")
@@ -176,66 +261,126 @@ def concrete_function(model):
 
 
 def rebuild_outputs(cf, graph_def, outputs):
-    """A ConcreteFunction over ``graph_def`` with ``cf``'s inputs and captured variables, returning the tensors named by ``outputs`` (a list,
-    or any structure of tensor names: the function returns that structure)."""
     from tensorflow.python.eager import wrap_function
+
     captures = {internal.name.split(":")[0]: external for external, internal in cf.graph.captures}
     return wrap_function.function_from_graph_def(graph_def, [t.name for t in cf.inputs], outputs, captures)
 
 
-def rebuild(cf, graph_def):
-    """A new ConcreteFunction over ``graph_def`` with ``cf``'s inputs, outputs, output structure and captured variables."""
+def output_names(cf) -> List[str]:
+    """Return output tensor names, without the extra outputs that tracing a gradient appends."""
     from tensorflow.python.util import nest
-    return rebuild_outputs(cf, graph_def, nest.pack_sequence_as(cf.graph.structured_outputs, [t.name for t in cf.outputs]))
+
+    return [t.name for t in cf.outputs[: len(nest.flatten(cf.structured_outputs))]]
+
+
+def rebuild(cf, graph_def, checks):
+    from tensorflow.python.util import nest
+
+    return rebuild_outputs(
+        cf, graph_def, (nest.pack_sequence_as(cf.graph.structured_outputs, output_names(cf)), checks)
+    )
+
+
+def check_batch_size(size: int, error=ValueError) -> None:
+    if size > MOST_WINDOWS:
+        raise error(
+            f"predict_on_batch takes at most {MOST_WINDOWS} sequences per call on a GPU, but got "
+            f"{size}. Use a smaller batch"
+        )
 
 
 def rewrite(cf, levers: Dict[str, Callable[[Graph], dict]]):
-    """Apply each lever's rewrite to ``cf``'s GraphDef; returns (predict callable taking the stock call's argument and returning the stock
-    output structure, {lever: stats}). ``predict`` hands the argument to the rebuilt function's flat call — one positional tensor plus the
-    captured variables, structured outputs back — without the per-call signature binding of ``ConcreteFunction.__call__``."""
+    """Apply the given rewrites to the graph of `cf` and return `(predict, stats)`."""
     g = Graph(cf.graph.as_graph_def(), cf)
+    device = g.device
+    if "GPU" not in device:
+        raise RuntimeError(
+            "the model's variables are not on a single device, for example because of a tf.distribute strategy"
+        )
+    g.require_original()
     stats = {}
     for name, fn in levers.items():
         stats[name] = fn(g)
-    new = rebuild(cf, g.finish())
-    call, captured = new._call_flat, new.captured_inputs               # noqa: SLF001
+    new = rebuild(cf, g.finish(), g.checks)
+    call, captured = new._call_flat, new.captured_inputs  # noqa: SLF001
     crop = g.input_crop
-    device = next((t.device for t in captured if t.dtype.name == "resource"), None)   # where the model's variables — and so the graph's kernels — are
+    without_constants = None
 
     def predict(x):
-        return call([as_tensor(x) if crop is None else as_cropped_tensor(x, crop[0], crop[1], device)], captured)
-    predict.concrete_function = new                                     # takes the cropped window when input_crop is set
+        nonlocal without_constants
+        check_batch_size(x.shape[0])
+        if without_constants is None:
+            outputs, checks = call(
+                [as_tensor(x) if crop is None else as_cropped_tensor(x, crop[0], crop[1], device)], captured
+            )
+            if all(checks):
+                return outputs
+            with _runtime._LOCK:
+                if without_constants is None:
+                    _runtime.log(
+                        f"{_runtime.PREFIX} NOTE: the model's weights have changed, so its "
+                        "graph is rewritten once more."
+                    )
+                    without_constants = rewrite_without_constants(cf, levers)
+        return without_constants(x)
+
+    # With `input_crop` set, `concrete_function` takes the cropped window, not the full input.
+    predict.concrete_function = new
     predict.input_crop = crop
     return predict, stats
 
 
+def rewrite_without_constants(cf, levers):
+    """Return a predictor that reads current weights, or the original model if rewriting fails."""
+    import tensorflow as tf
+
+    try:
+        return rewrite(cf, {name: fn for name, fn in levers.items() if name != "bnconst"})[0]
+    except Exception as e:  # noqa: BLE001
+        _runtime.log(
+            f"{_runtime.PREFIX} WARNING: running the original model, with no speed-up: its graph could not be "
+            f"rewritten ({type(e).__name__}: {e})"
+        )
+        return lambda x: cf(tf.convert_to_tensor(x, tf.float32))
+
+
 def as_tensor(x):
-    """The call's argument as a float32 tensor. ``tf.constant`` — what calling the stock function with an array amounts to — first copies the
-    array into a fresh host buffer (a pageable host copy the call waits on) and uploads that. In an eager, synchronous
-    call, a C-contiguous, writeable, native float32 numpy array is instead handed to TensorFlow through DLPack: the tensor IS the array's memory,
-    and the function's own host-to-device copy — the tensor's only consumer, so no host kernel ever reads the (16-byte-aligned) buffer — uploads it
-    and completes before the first kernel runs, hence before the call returns. The graph reads the same values either way. Anything else (another
-    dtype or layout, a read-only array, a tensor, a call being traced into a graph or dispatched asynchronously — where TensorFlow may read the
-    argument after the call returns, and stock's copy is what the caller relies on) converts as stock converts it."""
+    """Convert the argument to a float32 tensor, zero-copy via DLPack when possible.
+
+    DLPack is used only in synchronous eager calls, where the upload finishes before the call returns.
+    """
     import numpy as np
     import tensorflow as tf
-    if isinstance(x, np.ndarray) and x.dtype == np.dtype(np.float32) and x.flags.c_contiguous and x.flags.writeable and hasattr(x, "__dlpack__") \
-            and tf.executing_eagerly() and tf.config.experimental.get_synchronous_execution():
+
+    if (
+        isinstance(x, np.ndarray)
+        and x.dtype == np.dtype(np.float32)
+        and x.flags.c_contiguous
+        and x.flags.writeable
+        and hasattr(x, "__dlpack__")
+        and tf.executing_eagerly()
+        and tf.config.experimental.get_synchronous_execution()
+    ):
         return tf.experimental.dlpack.from_dlpack(x.__dlpack__())
     return tf.convert_to_tensor(x, tf.float32)
 
 
+@functools.cache
+def crop_function(lo: int, hi: int):
+    import tensorflow as tf
+
+    return tf.function(lambda x: x[:, lo:hi, :], autograph=False).get_concrete_function(tf.TensorSpec([None] * 3))
+
+
 def as_cropped_tensor(x, lo: int, hi: int, device):
-    """Positions ``[lo, hi)`` of every window of the batch ``x`` (B, L, 4) as the call's argument — the crop the stock graph applies on the
-    device, applied before the upload instead, so only the positions the network reads cross the bus. One window: the cropped view of a
-    C-contiguous array is itself contiguous and is handed over exactly as ``as_tensor`` hands over a whole array (no host copy). Several windows:
-    each window's cropped view is handed over on its own and the B uploads (together half the window bytes) are stacked on ``device``. A tensor,
-    or anything else TensorFlow converts, is sliced by TensorFlow itself, as the stock graph slices it."""
+    """Return `x[:, lo:hi, :]` as a tensor, slicing numpy arrays on the host."""
     import numpy as np
     import tensorflow as tf
-    if not isinstance(x, (np.ndarray, tf.Tensor)):
-        x = tf.convert_to_tensor(x, tf.float32)
-    if not isinstance(x, np.ndarray) or x.shape[0] <= 1:
+
+    if not isinstance(x, np.ndarray):
+        return crop_function(lo, hi)(tf.convert_to_tensor(x, tf.float32))
+    if x.shape[0] <= 1:
         return as_tensor(x[:, lo:hi, :])
     with tf.device(device):
         return tf.stack([as_tensor(x[i, lo:hi, :]) for i in range(x.shape[0])])

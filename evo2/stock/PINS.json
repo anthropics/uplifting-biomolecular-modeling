@@ -1,6 +1,5 @@
 {
  "model": "evo2",
- "what": "The stock this kit is exact against, pinned: the upstream packages (the PyPI archives carried in stock/, byte-identical to the published files; an install is checked file by file against the wheel), the checkpoints (Hugging Face repository, revision, sha256), the two library stacks the kit was measured on (img_full: with Transformer Engine \u2014 the FP8 routes; img_a100: without \u2014 upstream's bf16 projections), and the GPU classes the kit's bit-identity with the stock was measured on (gpus). Read by stock/check_pins.py (run.sh install), opt/evo2_opt/pins.py (the ACTIVE line), opt/evo2_opt/weights.py (run.sh install --weights).",
  "upstream": {
   "evo2": {
    "version": "0.6.0",
@@ -93,8 +92,7 @@
    "serves": [
     "evo2_7b",
     "evo2_40b"
-   ],
-   "what": "upstream's Full install (Transformer Engine 2.3.0 + flash-attn): FP8 input projections on both models \u2014 the vortex-kernels / torch-conv routes"
+   ]
   },
   "img_a100": {
    "pins": {
@@ -113,15 +111,13 @@
    },
    "serves": [
     "evo2_7b"
-   ],
-   "what": "the same stack without Transformer Engine (upstream's Light install, for cards where FP8 cannot execute, e.g. A100): bf16 input projections \u2014 the bf16 route; the 40b needs FP8 and is not served"
+   ]
   }
  },
  "stock_environment": {
   "must_be_absent_names": [
    "EVO2_OPT"
-  ],
-  "what": "a stock process (run.sh score --mode off) has EVO2_OPT unset: the autoload hook then imports nothing of the kit and route/evo2_route.py prints ENV-CLEAN"
+  ]
  },
  "gpus": {
   "h100": {

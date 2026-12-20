@@ -1,3 +1,5 @@
+# From paired_msa.py in Biohub's esm.
+# Modified by Anthropic PBC (first published 2026-09-17): vectorises msa_to_res_type_and_deletions.
 --- a/esm/models/esmfold2/paired_msa.py
 +++ b/esm/models/esmfold2/paired_msa.py
 @@ -39,7 +39,68 @@

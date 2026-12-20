@@ -1,4 +1,5 @@
-"""Re-creates the model forward's gate with the hook rule first."""
+"""Extend `compact_apply` with a check for forward hooks on the model."""
+
 from __future__ import annotations
 
 from evo2_opt.kit import gate as GT
@@ -7,7 +8,7 @@ from evo2_opt.kit import hooks as HK
 
 M2, MF, LG, K7 = M3.M2, M3.MF, M3.LG, M3.K7
 CTR = M3.CTR
-VERSIONS = {"v0": list(M3.VERSIONS["v0"]) + ["HOOKS_PT"]}   # HOOKS_PT = the forward-hook passthrough / refusal (hooks.py)
+VERSIONS = {"v0": list(M3.VERSIONS["v0"]) + ["HOOKS_PT"]}
 BASE_KIT = "v40_full_3c"
 GATE = M3.GATE
 _applied = {"version": None}
@@ -20,16 +21,17 @@ _stores, _model_stores = M3._stores, M3._model_stores
 
 
 def apply(model, version="v0"):
-    """kit.compact_apply's apply (the composed chain, the gate, the compact chains), then the model forward's gate re-created with the
-    hook rule first (hooks.forward_gate: registered forward hooks pass through or are refused by name), then the gate's own rule."""
+    """Call `compact_apply.apply`, then wrap the model forward with the hook check."""
     global SHAPES
-    assert _applied["version"] is None, f"kit already applied ({_applied['version']})"
+    assert _applied["version"] is None, "The optimizations were already applied in this process. Start a new process."
     assert version in VERSIONS, version
     info = M3.apply(model, "v0")
     SHAPES = M3.SHAPES
-    _vmm.StripedHyena.forward = HK.forward_gate(_ORIG_MODEL_FORWARD, GATE, SHAPES)   # hooks passthrough / refusal first, then the route table
+    _vmm.StripedHyena.forward = HK.forward_gate(_ORIG_MODEL_FORWARD, GATE, SHAPES)
     _applied["version"] = version
-    info["gate"]["hooks"] = "forward hooks registered on the model (Evo2.forward(return_embeddings=True)) -> passthrough counted passthrough:hooks; a hook on a folded projection -> KitRefusedHooks (stock-only)"
+    info["gate"]["hooks"] = (
+        "a model with forward hooks uses the original forward pass; a hook on a Hyena projection raises KitRefusedHooks"
+    )
     return info
 
 
@@ -42,5 +44,3 @@ PROCESS_WIDE_PATCHES = M3.PROCESS_WIDE_PATCHES
 
 def is_unpatched(model=None):
     return M3.is_unpatched(model) and _applied["version"] is None
-
-

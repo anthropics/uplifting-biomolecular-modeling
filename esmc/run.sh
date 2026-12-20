@@ -1,23 +1,33 @@
 #!/bin/bash
-# ESM C optimized — the kit's install and dry-run commands: a thin wrapper over `python -m esmc_opt` (the installed esmc_opt package:
-# `pip install -e opt`). There is no inference command: ESM C is a Python API and the kit is a drop-in beside it — set ESMC_OPT=exact and
-# run your own ESM C code (README.md Run).
-#   run.sh install [--weights DIR --variant V]              the install step: this kit's package installed editable into the python on PATH (it imports nothing else of the bundle), the pin check (stock/check_pins.py),
-#                                                          then the fused residual+LayerNorm CUDA extension built once for the visible GPU (esmc_opt.kits.residual_ln.build: needs the CUDA toolkit's nvcc + ninja; cached under ~/.cache/esmc_sdkfused);
-#                                                          --weights DIR --variant V also fetches the variant's weights snapshot into DIR with upstream's own downloader and checks it against
-#                                                          stock/PINS.json (sha256) — DIR is the weights root of STOCK.md 'Weights' (the HF cache is DIR/hf: export HF_HOME=DIR/hf afterwards)
-#   run.sh check  --variant V [--mode M]                     dry run: resolves the mode against the package's mode table on this GPU; nothing is applied, no model is loaded
-# --variant 300m|600m|6b, or the SDK's model names esmc_300m|esmc_600m|esmc_6b (modes.VARIANTS; stock/PINS.json "variants"). Mode = --mode when given,
-# else ESMC_OPT from the environment, else the package default (exact); a --mode that disagrees with a set ESMC_OPT is refused. Modes (exact|off;
-# there is no fast mode for this model) are resolved by the package (opt/esmc_opt/modes.py); this script validates none of them.
-# Weights: the HF cache under HF_HOME (upstream's own location). Caches: the extension's build under ~/.cache/esmc_sdkfused; set TRITON_CACHE_DIR to a
-# persistent path to keep the Triton JIT across processes (Triton's own variable; unset = its own default, ~/.triton).
-# `check` refuses (rc 3) unless the pinned upstream packages are installed at their pinned COMMITS (stock/check_pins.py: a different commit changes
-# what "stock" means) and the package is installed. Exit codes: 0 ok, 1 the install failed (pip, the extension build, a weight file off its
-# pin), 2 usage, 3 not active (unknown mode, stock absent or off its commit, no GPU).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-usage() { sed -n '2,17p' "$0" >&2; exit 2; }
+export PYTHONSAFEPATH=1  # Keep the working directory off the import path.
+# An empty entry in PYTHONPATH also means the working directory.
+[ -z "${PYTHONPATH-}" ] || PYTHONPATH=$(printf %s "$PYTHONPATH" | sed -E 's/:+/:/g; s/^:|:$//g')
+usage() {
+  echo "Usage:
+  run.sh install [--weights DIR --variant V]
+      Install esmc_opt into the current Python environment, check its dependencies
+      and build its CUDA extension (needs nvcc and ninja). With --weights, also
+      download and verify the weights. To use them, set HF_HOME=DIR/hf.
+  run.sh check --variant V [--mode M]
+      Check whether a mode can run on this machine, without loading a model.
+
+To speed up your own ESM C code, run it with ESMC_OPT=exact.
+
+Variants: 300m, 600m or 6b (or esmc_300m, esmc_600m or esmc_6b).
+
+Modes (default: ESMC_OPT, or exact if that is unset; --mode must not conflict with it):
+  exact  Faster, with the same outputs as the original.
+  off    The original ESM C.
+
+The CUDA extension is cached in ~/.cache/esmc_sdkfused, and Triton kernels in
+TRITON_CACHE_DIR (default: ~/.triton).
+
+Exit codes: 0 success, 1 installation failed, 2 invalid arguments, 3 cannot run
+(such as an unknown mode, a missing or unsupported dependency, or no GPU)." >&2
+  exit 2
+}
 CMD=""; MODE=""; VARIANT=""; ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,66 +39,87 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$CMD" in check|install) ;; *) usage ;; esac
-case "${VARIANT,,}" in esmc_300m) VARIANT=300m ;; esmc_600m) VARIANT=600m ;; esmc_6b) VARIANT=6b ;; esac   # the SDK's model names (stock/PINS.json variants[].model_name) name the same sizes
-KIT=esmc   # the log tag of the [install]-jitcache seed block below
-# [install]-jitcache v4.3 — seed the compile caches shipped in the image, or this stack's key dir of a read-only preset root; with no preset root and no image cache, a private per-user root (identical in every kit; KIT = the kit's log tag)
+case "${VARIANT,,}" in esmc_300m) VARIANT=300m ;; esmc_600m) VARIANT=600m ;; esmc_6b) VARIANT=6b ;; esac
+KIT=esmc  # Log tag for the JIT cache messages.
+# [install]-jitcache v4.3: seed the compile caches
 J="${MODEL_OPT_JIT_ROOT:-}"; I="${MODEL_OPT_JIT_IMAGE:-/opt/jit_cache}"; W=""; N="${MODEL_OPT_JIT_SEED_MAX_FILES:-5000}"; U=$(id -u); T="${TMPDIR:-/tmp}/model_opt_jit-uid$U"
-case "$N" in ''|*[!0-9]*) echo "run.sh: MODEL_OPT_JIT_SEED_MAX_FILES is a file count in digits, not '$N'" >&2; exit 2 ;; esac
-seedroot() {   # the writable copy's root, per user (the uid ends its name): made here with mode 0700, or made so by an earlier run of this user; a path another user owns or can write, or a symbolic link, is neither written through nor read
+# Avoid noexec or world-writable, non-sticky temp directories.
+case "$(stat -Lc %A "${TMPDIR:-/tmp}" 2>/dev/null) $(findmnt -no OPTIONS -T "${TMPDIR:-/tmp}" 2>/dev/null)" in ????????w[!tT]*|*noexec*) [ ! -O "${HOME:-}" ] || [ ! -w "$HOME" ] || T="${XDG_CACHE_HOME:-$HOME/.cache}/model_opt_jit-uid$U" ;; esac
+case "$N" in ''|*[!0-9]*) echo "run.sh: MODEL_OPT_JIT_SEED_MAX_FILES must be a number, got '$N'" >&2; exit 2 ;; esac
+# Create the per-user cache root. Reject it if it is a symlink, owned by another user, or writable by group or others.
+seedroot() {
   mkdir -p "${T%/*}" 2>/dev/null || :; mkdir -m 700 "$T" 2>/dev/null || :
-  if [ -d "$T" ] && [ ! -L "$T" ] && [ -O "$T" ]; then case $(stat -c %a "$T" 2>/dev/null) in ''|*[2367]|*[2367]?) ;; *) return 0 ;; esac; fi   # group / other write bits in the mode's last two digits refuse it too
-  echo "[${KIT:-kit}-kit] jit cache: $T refused (another owner, open to group or others, a symbolic link, or not creatable): nothing is seeded there" >&2; return 1
+  if [ -d "$T" ] && [ ! -L "$T" ] && [ -O "$T" ]; then case $(stat -c %a "$T" 2>/dev/null) in ''|*[2367]|*[2367]?) ;; *) touch -c "$T" 2>/dev/null; return 0 ;; esac; fi
+  echo "[${KIT:-kit}-kit] jit cache: $T cannot be used. It must be a directory that only you can write to, and not a symbolic link. Remove it, or set MODEL_OPT_JIT_ROOT to a new private directory." >&2; return 1
 }
-if [ -n "$J" ] && ! { mkdir -p "$J" && [ -w "$J" ]; } 2>/dev/null; then   # a preset root this process cannot write: this stack's key dir (≤ MODEL_OPT_JIT_SEED_MAX_FILES files, default 5000) seeds a writable copy; larger / no key: the root is left as is
+# Copy the cache $1 (or its subdirectory $2) into $J. A .seeding file marks an unfinished copy.
+seedcopy() {
+  # Copy anyway if flock times out or fails.
+  mkdir -p "$J$2" && {
+    flock -w 600 9 2>/dev/null || :
+    # cp -a keeps source modes, so restore 0700 on the private root. The first chmod lets a retry
+    # overwrite read-only files from an interrupted copy.
+    [ -e "$J/.seeded" ] || { chmod -R u+w "$J$2" 2>/dev/null; cp -a --remove-destination "$1$2/." "$J$2/" && chmod -R u+w "$J" && { [ "$J" != "$T" ] || chmod 700 "$T"; } && find "$J" -name '__grp__*.json' -exec sed -i "s#$1/#$J/#g" {} + && touch "$J/.seeded"; } ||
+      # Remove a failed subdirectory copy while still holding the lock.
+      { [ -z "$2" ] || { chmod -R u+w "$J$2"; rm -rf "$J$2"; } 2>/dev/null; false; }
+  } 9>>"$J/.seeding" && rm -f "$J/.seeding"  # Open in append mode so an existing file is not truncated.
+}
+# If the preset root is read-only, copy its cache for MODEL_OPT_STACK_KEY into a writable per-user
+# root when small enough.
+if [ -n "$J" ] && ! { mkdir -p "$J" && [ -w "$J" ]; } 2>/dev/null; then
   R="$J"; J="$T"; K="${MODEL_OPT_STACK_KEY:-}"; W=""
   if ! seedroot; then :
   elif [ -e "$J/.seeded" ]; then W="seeded from read-only root"
   elif [ -n "$K" ] && [ -d "$R/$K" ] && [ "$(find "$R/$K" -type f 2>/dev/null | head -n $((N+1)) | wc -l)" -le "$N" ]; then
-    { mkdir -p "$J/$K" && cp -a "$R/$K/." "$J/$K/" && chmod -R u+w "$J" && find "$J" -name '__grp__*.json' -exec sed -i "s#$R/#$J/#g" {} + && touch "$J/.seeded" && W="seeded from read-only root"; } || rm -rf "$J/$K"
-  fi; if [ -n "$W" ]; then mkdir -p "$J"; else J="$R"; fi   # nothing seeded: the root stays where the caller put it (readers still hit it; the writers step aside by name)
+    if seedcopy "$R" "/$K"; then W="seeded from read-only root"; fi
+  fi; if [ -n "$W" ]; then mkdir -p "$J"; else J="$R"; fi  # If nothing was seeded, keep the caller's read-only root.
 fi
 if [ -d "$I" ] && [ -n "$(ls -A "$I" 2>/dev/null)" ]; then
   if [ -z "$J" ]; then if [ -w "$I" ]; then J="$I"; W="in-image"; elif seedroot; then J="$T"; W="seeded from image"; fi
-  elif [ -z "$(ls -A "$J" 2>/dev/null)" ]; then W="seeded from image"; elif [ -z "$W" ]; then W="user"; fi
-  if [ "$W" = "seeded from image" ]; then [ -e "$J/.seeded" ] || { mkdir -p "$J" && cp -a "$I/." "$J/" && chmod -R u+w "$J" && { [ "$J" != "$T" ] || chmod 700 "$T"; } && find "$J" -name '__grp__*.json' -exec sed -i "s#$I/#$J/#g" {} + && touch "$J/.seeded"; } || W="unseeded"; fi   # cp -a gives the copy the image directory's mode: the per-user root keeps 0700
-elif [ -z "$J" ] && seedroot; then J="$T"; export MODEL_OPT_JIT_ROOT="$J"; fi   # no preset root and no image cache: the private per-user root seedroot made or checked is this run's cache root, exported without a printed line; a refused one is named by seedroot and the run has no cache root
+  elif [ -z "$(ls -A "$J" 2>/dev/null)" ] || { [ -O "$J" ] && [ -w "$J" ] && [ -f "$J/.seeding" ] && [ ! -L "$J/.seeding" ] && [ -O "$J/.seeding" ] && [ ! -e "$J/.seeded" ]; }; then W="seeded from image"; elif [ -z "$W" ]; then W="user"; fi
+  if [ "$W" = "seeded from image" ]; then [ -e "$J/.seeded" ] || seedcopy "$I" "" || W="unseeded"; fi
+# With no image cache and no root set, use the per-user root.
+elif [ -z "$J" ] && seedroot; then J="$T"; export MODEL_OPT_JIT_ROOT="$J"; fi
 [ -z "$W" ] || { export MODEL_OPT_JIT_ROOT="$J"; echo "[${KIT:-kit}-kit] jit cache: $J ($W)"; }
-if [ "$CMD" = install ]; then                                       # the install step: everything below it presupposes the installed package
+if [ "$CMD" = install ]; then
   WEIGHTS=""
-  [ -z "$MODE" ] || { echo "run.sh: install takes no --mode (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }
+  [ -z "$MODE" ] || { echo "run.sh: install does not accept --mode (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }
   set -- ${ARGS[@]+"${ARGS[@]}"}
   while [ $# -gt 0 ]; do
     case "$1" in
-      --weights) [ $# -ge 2 ] && [ -n "$2" ] && [ "${2#--}" = "$2" ] || { echo "run.sh: install --weights takes a directory (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }; WEIGHTS=$2; shift 2 ;;
-      --weights=*) WEIGHTS=${1#*=}; [ -n "$WEIGHTS" ] || { echo "run.sh: install --weights= takes a directory" >&2; exit 2; }; shift ;;
-      *) echo "run.sh: install takes no argument '$1' (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2 ;;
+      --weights) [ $# -ge 2 ] && [ -n "$2" ] && [ "${2#--}" = "$2" ] || { echo "run.sh: --weights needs a directory (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }; WEIGHTS=$2; shift 2 ;;
+      --weights=*) WEIGHTS=${1#*=}; [ -n "$WEIGHTS" ] || { echo "run.sh: --weights needs a directory" >&2; exit 2; }; shift ;;
+      *) echo "run.sh: unknown argument '$1' (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2 ;;
     esac
   done
   if [ -n "$WEIGHTS" ]; then
-    [ -n "$VARIANT" ] || { echo "run.sh: install --weights DIR takes --variant (300m|600m|6b): the variant whose weights are fetched into DIR" >&2; exit 2; }
-    case "$VARIANT" in 300m|600m|6b) ;; *) echo "run.sh: '$VARIANT' is not a variant (300m|600m|6b, stock/PINS.json)" >&2; exit 2 ;; esac
+    [ -n "$VARIANT" ] || { echo "run.sh: --weights also needs --variant (300m, 600m or 6b)" >&2; exit 2; }
+    case "$VARIANT" in 300m|600m|6b) ;; *) echo "run.sh: unknown variant '$VARIANT'. Choose 300m, 600m or 6b." >&2; exit 2 ;; esac
   else
-    [ -z "$VARIANT" ] || { echo "run.sh: install takes --variant only together with --weights DIR (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }
+    [ -z "$VARIANT" ] || { echo "run.sh: install accepts --variant only with --weights DIR (usage: run.sh install [--weights DIR --variant V])" >&2; exit 2; }
   fi
-  command -v python >/dev/null || { echo "run.sh: no python on PATH — activate the environment this kit installs into (README.md Setup)" >&2; exit 3; }
+  command -v python >/dev/null || { echo "run.sh: python was not found on PATH. Activate the environment you want to install into." >&2; exit 3; }
   if python -I -c "import os,sys,importlib.util as u; d=os.path.realpath(sys.argv[1]); x=u.find_spec('esmc_opt'); sys.exit(0 if x and x.origin and os.path.realpath(x.origin).startswith(d+os.sep) else 1)" "$HERE/opt" 2>/dev/null; then
-    echo "run.sh: esmc_opt is installed from this tree already ($HERE/opt) — the pip step is skipped"   # the container image ships it installed; a read-only image cannot re-run pip
+    # Reinstalling would fail in a read-only container.
+    echo "run.sh: esmc_opt is already installed from $HERE/opt; skipping pip install."
   else
-    python -m pip install -e "$HERE/opt" || { echo "run.sh: the install failed (pip's words above): the kit package is expected at $HERE/opt" >&2; exit 1; }
+    python -m pip install -e "$HERE/opt" || { echo "run.sh: pip could not install $HERE/opt. See the error above." >&2; exit 1; }
   fi
-  python -I "$HERE/stock/check_pins.py" || { echo "run.sh: installed, but refused by the pin check (stock/check_pins.py: the lines above — the pinned upstream packages are not installed at their pinned commits in this environment, or torch does not import)" >&2; exit 3; }
-  python -m esmc_opt.kits.residual_ln.build || { echo "run.sh: installed, but the fused residual+LayerNorm extension could not be built (the lines above: it needs setuptools and ninja in this environment and the CUDA toolkit's nvcc); without it the kit mode cannot engage — stock (\`--mode off\`) is unaffected" >&2; exit 1; }   # kernels.cu compiled once into ~/.cache/esmc_sdkfused for this GPU (no GPU visible: for sm80 and sm90)
-  if [ -n "$WEIGHTS" ]; then HF_HUB_OFFLINE=0 python -m esmc_opt.weights "$WEIGHTS" "$VARIANT" || exit $?; fi   # upstream's downloader into DIR (online for this one command, whatever HF_HUB_OFFLINE says), then the sha256 check against stock/PINS.json (opt/esmc_opt/weights.py)
-  exit 0
+  python -I "$HERE/stock/check_pins.py" || { echo "run.sh: esmc_opt is installed, but the dependency check failed (see above). It needs esm and transformers at the required commits, and a working torch." >&2; exit 3; }
+  BUILD_FAILED=0
+  python -m esmc_opt.kits.residual_ln.build || { echo "run.sh: esmc_opt is installed, but its CUDA extension failed to build (see above). The build needs setuptools, ninja and the CUDA toolkit's nvcc. Without the extension, exact mode uses the slower original forward pass." >&2; BUILD_FAILED=1; }
+  # Download the weights even if HF_HUB_OFFLINE is set.
+  if [ -n "$WEIGHTS" ]; then HF_HUB_OFFLINE=0 python -m esmc_opt.weights "$WEIGHTS" "$VARIANT" || exit $?; fi
+  exit $BUILD_FAILED
 fi
 ENVMODE=${ESMC_OPT:-}
 if [ -n "$MODE" ] && [ -n "$ENVMODE" ] && [ "$MODE" != "$ENVMODE" ]; then
-  echo "run.sh: --mode $MODE disagrees with ESMC_OPT=$ENVMODE in the environment; one mode per process — drop one of them" >&2; exit 2
+  echo "run.sh: --mode $MODE disagrees with ESMC_OPT=$ENVMODE. Set only one of them." >&2; exit 2
 fi
 MODE=${MODE:-$ENVMODE}
-[ -n "$VARIANT" ] || { echo "run.sh: --variant is required (300m|600m|6b)" >&2; exit 2; }
-case "$VARIANT" in 300m|600m|6b) ;; *) echo "run.sh: '$VARIANT' is not a variant (300m|600m|6b, stock/PINS.json)" >&2; exit 2 ;; esac
-python -I "$HERE/stock/check_pins.py" --quiet || { echo "run.sh: the pinned upstream packages are not installed at their pinned commits (stock/PINS.json), or torch does not import" >&2; exit 3; }
-python -c "import esmc_opt" 2>/dev/null || { echo "run.sh: esmc_opt is not installed on $(command -v python || echo 'python (not on PATH)'): pip install -e $HERE/opt" >&2; exit 3; }
+[ -n "$VARIANT" ] || { echo "run.sh: --variant is required (300m, 600m or 6b)" >&2; exit 2; }
+case "$VARIANT" in 300m|600m|6b) ;; *) echo "run.sh: unknown variant '$VARIANT'. Choose 300m, 600m or 6b." >&2; exit 2 ;; esac
+python -I "$HERE/stock/check_pins.py" --quiet || { echo "run.sh: esm or transformers is not installed at the required commit, or torch cannot be imported (see above)." >&2; exit 3; }
+python -c "import esmc_opt" 2>/dev/null || { echo "run.sh: esmc_opt is not installed for $(command -v python || echo 'python (not on PATH)'). Install it with: pip install -e $HERE/opt" >&2; exit 3; }
 MODEARG=(); [ -n "$MODE" ] && MODEARG=(--mode "$MODE")
 exec python -m esmc_opt "$CMD" --variant "$VARIANT" ${MODEARG[@]+"${MODEARG[@]}"} ${ARGS[@]+"${ARGS[@]}"}

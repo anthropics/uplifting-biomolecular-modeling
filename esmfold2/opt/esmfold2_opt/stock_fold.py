@@ -1,34 +1,15 @@
-"""The stock caller — mode ``off``: the upstream Python API, nothing from the kit on the path.
+"""Run upstream ESMFold2 unmodified, for mode `off`.
 
-Upstream ESMFold2 has no command line; this file is the one place that makes the stock call (``--mode off`` execs it in a clean
-subprocess: ``python -s -m esmfold2_opt.stock_fold ...``, every kit variable stripped from the environment). It imports
-only the upstream packages (``transformers`` fork, ``esm``), torch, numpy and the package's own I/O modules (inputs.py / outputs.py,
-which import nothing from the kit); the kit's driver modules are never on ``sys.path`` here, and the process proves it before
-importing torch (``env_proof``): no forbidden environment variable, no kit module loaded, no kit directory on the path.
+Before importing torch, checks that no kit module, path entry, environment variable or import hook
+is present. Results are staged for the launching process to write.
 
-The stock call itself is the block marked ``# --- the stock call`` below: upstream's ``from_pretrained`` at its defaults, the
-settings' two model calls (``set_kernel_backend`` / ``set_chunk_size`` — upstream's own API; the library's defaults ``None`` + chunk 64,
-the model's own state after ``from_pretrained``; ``--backend fused`` selects upstream's fused backend with chunking off, ``--backend shipped``
-makes no call) and ``ESMFold2InputBuilder().fold`` at the settings passed in (settings.py: fold keywords, A3M read form, seeds).
-``--det 1`` applies the kit's deterministic recipe, ``--det 2`` level 1 plus the config-level switch (det.py: ``lm_encoder.lm_dropout=0``
-on the model config before the weights load) — stock-side switches, never a mode. This is the only stock caller in the tree
-(``run.sh pred --mode off`` and ``pred --mode off`` both reach it).
-
-Outputs are the kit driver's file set (outputs.py). This process cannot write them itself — nothing from the kit is on its path — so
-it stages every result as upstream produced it (``--stage-dir``; outputs.stage_result) and the ``pred`` process that launched it writes
-the file set through the kit's own ``write_outputs``. Run standalone with ``--stage-dir`` and finish with outputs.finalise_staged.
-The one ``[esmfold2-opt] ready variant=<v> t=<s>`` line is printed when the weights are on the device, then the one ``SETTINGS`` line: the
-backend switch, the model calls made, the model's own switches as loaded and the fast-environment words (attn.py, read on the loaded model —
-``atom_attn=flash_attn esmc_mlp=te esmc_attn=sdpa(chain_mask) esmc_rope=flash_attn_triton`` on the pinned image; ``atom_attn=sdpa esmc_mlp=torch
-esmc_rope=torch`` on a stack without flash-attn / transformer-engine). Under
-``ESMFOLD2_OPT_REQUIRE_FAST_ENV=1`` (configs/h100.env) the caller refuses (exit 3, one ``NOT ACTIVE`` sentence naming the failing words) before
-loading the model when a required switch is not set, and again after loading if the bound reading disagrees — never a slow run under the switch.
-
-Run standalone:
-    python -s -m esmfold2_opt.stock_fold --variant full_msa --hf-repo biohub/ESMFold2 --input items.json --out_dir out --seeds 0,1 \\
-        --settings-json '<Settings.as_dict() JSON>' [--det 0|1|2] [--backend fused|shipped] [--stage-dir DIR] [--env-absent EF2_,...]
+Usage:
+    python -s -m esmfold2_opt.stock_fold --variant V --hf-repo REPO --input items.json --out_dir OUT --settings-json JSON
 """
+
 import argparse
+import contextlib
+import functools
 import json
 import os
 import sys
@@ -39,26 +20,28 @@ from . import modes, report
 
 
 PREFIX = "[esmfold2-opt stock]"
-BACKENDS = {"fused": [("set_kernel_backend", "fused"), ("set_chunk_size", None)],   # --backend name -> the model calls it selects: fused = upstream's fused kernel backend with pair-block chunking off;
-            "shipped": []}                                                          # shipped = no model call at all: the model exactly as from_pretrained loads it (also bare --mode off)
-KIT_MODULE_PREFIXES = ("ef2_", "run_ef2_", "m__tools__")                  # the kit driver's module names
-KIT_PATH_MARKER = "ef2_server.py"                                        # a sys.path entry holding the kit server is a kit directory
-DEFAULT_ENV_ABSENT = ("EF2_",)                                            # the kit's switch namespace; the package passes PINS.json's full list
+# Methods to call on the loaded model for each `--backend`.
+BACKENDS = {"fused": [("set_kernel_backend", "fused"), ("set_chunk_size", None)], "shipped": []}
+KIT_MODULE_PREFIXES = ("ef2_", "run_ef2_")
+KIT_PATH_MARKER = "ef2_server.py"
+DEFAULT_ENV_ABSENT = ("EF2_",)
 
 
 def _forbidden(environ, spec) -> list:
-    """Variables of `environ` matching `spec` (entries ending in '_' are prefixes, others exact names)."""
+    """Return names in `environ` that match `spec`, where entries ending in '_' are prefixes."""
     hits = []
     for s in spec:
         for k in environ:
-            if (k.startswith(s) if s.endswith("_") else k == s):
+            if k.startswith(s) if s.endswith("_") else k == s:
                 hits.append(k)
     return sorted(set(hits))
 
 
 def env_proof(env_absent, environ=None, modules=None, path=None) -> dict:
-    """The clean-environment proof of this process: forbidden variables absent, no kit module loaded, no kit directory on sys.path,
-    no esmfold2_opt activation hook armed. Raises RuntimeError listing every violation."""
+    """Check that no forbidden environment variable, module, path entry or import hook is present.
+
+    Raises RuntimeError listing every violation.
+    """
     environ = os.environ if environ is None else environ
     modules = sys.modules if modules is None else modules
     path = sys.path if path is None else path
@@ -66,41 +49,86 @@ def env_proof(env_absent, environ=None, modules=None, path=None) -> dict:
     kit_mods = sorted(m for m in modules if m.startswith(KIT_MODULE_PREFIXES))
     kit_dirs = sorted(p for p in path if p and os.path.isfile(os.path.join(p, KIT_PATH_MARKER)))
     armed = [type(f).__name__ for f in sys.meta_path if type(f).__module__ == "opt_core.autoload"]
-    proof = {"env_absent": list(env_absent), "forbidden_present": hits, "kit_modules_loaded": kit_mods, "kit_dirs_on_path": kit_dirs,
-             "autoload_armed": armed, "torch_loaded_before_proof": "torch" in modules, "isolated": bool(sys.flags.isolated),
-             "no_user_site": bool(sys.flags.no_user_site),
-             "ok": not (hits or kit_mods or kit_dirs or armed)}
+    proof = {
+        "env_absent": list(env_absent),
+        "forbidden_present": hits,
+        "kit_modules_loaded": kit_mods,
+        "kit_dirs_on_path": kit_dirs,
+        "autoload_armed": armed,
+        "torch_loaded_before_proof": "torch" in modules,
+        "isolated": bool(sys.flags.isolated),
+        "no_user_site": bool(sys.flags.no_user_site),
+        "ok": not (hits or kit_mods or kit_dirs or armed),
+    }
     if not proof["ok"]:
-        raise RuntimeError(f"{PREFIX} NOT STOCK: forbidden env {hits}, kit modules {kit_mods}, kit dirs {kit_dirs}, hook {armed}")
+        raise RuntimeError(
+            f"{PREFIX} NOT STOCK: the environment is not clean. Forbidden variables: {hits}, kit modules loaded: "
+            f"{kit_mods}, kit directories on sys.path: {kit_dirs}, import hooks: {armed}"
+        )
     return proof
 
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(prog="python -s -m esmfold2_opt.stock_fold", description="ESMFold2 stock call: upstream API only")
+    ap = argparse.ArgumentParser(
+        prog="python -s -m esmfold2_opt.stock_fold", description="Run ESMFold2 with the original code only."
+    )
     ap.add_argument("--variant", required=True, choices=list(modes.VARIANTS))
-    ap.add_argument("--hf-repo", required=True, help="the variant's checkpoint repository id (stock/PINS.json variants.<variant>.hf_repo)")
-    ap.add_argument("--input", required=True); ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--seeds", default=None, help="comma list (per-item 'seeds' keys win; none anywhere = one unseeded fold per input, the library's seed=None)")
-    ap.add_argument("--settings-json", required=True, help="Settings.as_dict() as JSON (settings.py)")
-    ap.add_argument("--det", type=int, default=0, choices=(0, 1, 2), help="1 = the kit's deterministic recipe, 2 = level 1 + config-level lm_encoder.lm_dropout=0 (det.py)")
-    ap.add_argument("--backend", default=None, choices=sorted(BACKENDS), help="the model calls after loading: fused = set_kernel_backend('fused') + set_chunk_size(None); shipped (also the default) = no model call, the model exactly as from_pretrained loads it")
-    ap.add_argument("--stage-dir", default=None, help="stage results here for outputs.finalise_staged (the pred process writes the driver's file set); default <out_dir>/staged")
-    ap.add_argument("--env-absent", default=",".join(DEFAULT_ENV_ABSENT), help="comma list of forbidden variable prefixes (trailing '_') / names")
+    ap.add_argument(
+        "--hf-repo",
+        required=True,
+        help="Hugging Face repository ID of the variant's checkpoint (stock/PINS.json, variants.<variant>.hf_repo).",
+    )
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--out_dir", required=True)
+    ap.add_argument(
+        "--seeds",
+        default=None,
+        help=(
+            "Comma-separated list of seeds. Overrides any 'seeds' key in an input. If no seeds are given anywhere, "
+            "runs one unseeded prediction per input (seed=None)."
+        ),
+    )
+    ap.add_argument(
+        "--settings-json", required=True, help="Fold settings as JSON, in the form returned by Settings.as_dict()."
+    )
+    ap.add_argument(
+        "--det",
+        type=int,
+        default=0,
+        choices=(0, 1, 2),
+        help="Determinism level. 1: use deterministic settings, 2: also set lm_encoder.lm_dropout=0.",
+    )
+    ap.add_argument(
+        "--backend",
+        default=None,
+        choices=sorted(BACKENDS),
+        help=(
+            "Model calls to make after loading. fused: set_kernel_backend('fused') and set_chunk_size(None). shipped "
+            "(default): no calls, the model as loaded by from_pretrained."
+        ),
+    )
+    ap.add_argument(
+        "--stage-dir",
+        default=None,
+        help="Directory for staged results, to be finished with outputs.finalise_staged. Default: <out_dir>/staged.",
+    )
+    ap.add_argument(
+        "--env-absent",
+        default=",".join(DEFAULT_ENV_ABSENT),
+        help="Comma-separated list of environment variables that must not be set. Entries ending in '_' are prefixes.",
+    )
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--with-fixes", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--for-exact", action="store_true", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
 
 def model_calls(settings, backend: str = None) -> list:
-    """The upstream model calls ``--backend`` selects (``BACKENDS``: ``fused`` = the fused kernel backend with chunking off; ``shipped``, also
-    the default, = NO model call: the model exactly as ``from_pretrained`` loads it)."""
     return list(BACKENDS[backend or "shipped"])
 
 
 def as_loaded_state(model) -> dict:
-    """What the loaded model's own modules say about the two switches, read (never set): the kernel-backend attribute and the chunk sizes,
-    the MSA encoder's OuterProductMean modules apart from the pair blocks (``set_chunk_size`` sets both; the library as shipped chunks the
-    pair blocks and leaves the outer-product mean unchunked). Values are the distinct ones found; ``"unread"`` when no module carries the
-    attribute (a stand-in model)."""
+    """Read the kernel backend and chunk sizes from the loaded model's modules."""
     mods = list(model.modules()) if callable(getattr(model, "modules", None)) else [model]
     found = {"kernel_backend": set(), "chunk": set(), "opm_chunk": set()}
     for m in mods:
@@ -116,31 +144,36 @@ def as_loaded_state(model) -> dict:
 
 
 def settings_line(backend: str, calls: list, state: dict, attn_state: dict = None) -> str:
-    """The one SETTINGS line of the stock route: the backend switch, the model calls made (``none`` under ``shipped``), the
-    model's own switches as loaded/after the calls (:func:`as_loaded_state`) and, with ``attn_state`` (attn.state(model) — upstream's switches and
-    the forwards / classes bound on THIS model), the fast-environment words
-    ``atom_attn=flash_attn|sdpa atom_forward=stockxN esmc_mlp=te|torch esmc_attn=… esmc_rope=… flash_attn=<v|absent> transformer_engine=… xformers=…``."""
     made = " ".join(f"{n}({v!r})" for n, v in calls) if calls else "none"
-    line = (f"SETTINGS backend={backend or 'shipped'} model_calls={made} "
-            f"kernel_backend={state['kernel_backend']} chunk={state['chunk']} opm_chunk={state['opm_chunk']}")
+    line = (
+        f"SETTINGS backend={backend or 'shipped'} model_calls={made} "
+        f"kernel_backend={state['kernel_backend']} chunk={state['chunk']} opm_chunk={state['opm_chunk']}"
+    )
     if attn_state is not None:
-        from .attn import words as _attn_words                                  # the one formatter of the attention words (every route prints the same words)
+        from .attn import words as _attn_words
+
         line += " " + _attn_words(attn_state, forward=True)
     return line
 
 
-def load_model(hf_repo: str, device: str = "cuda", settings=None, det_level: int = 0, backend: str = None):
-    """Upstream's model load at its defaults (``load_esmc=True, esmc_precision='bf16'``), moved to `device`, eval mode; with
-    `settings`, the two model calls follow (``set_kernel_backend``, ``set_chunk_size`` — the stock arm; under a kit mode the
-    kit's own ``configure()`` makes those calls instead; ``backend`` overrides them). ``det_level`` 2 sets the level-2 recipe's
-    config-level switch on the model config BEFORE the weights load (det.apply_config)."""
+def load_model(
+    hf_repo: str,
+    device: str = "cuda",
+    settings=None,
+    det_level: int = 0,
+    backend: str = None,
+    no_lm_dropout: bool = False,
+):
+    """Load upstream's model in eval mode and configure it for `backend`."""
     from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
     from . import det as _det
+
     kw = {}
-    if _det.level(det_level) >= 2:
+    if no_lm_dropout or _det.level(det_level) >= 2:
         from transformers.models.esmfold2.configuration_esmfold2 import ESMFold2Config
+
         config = ESMFold2Config.from_pretrained(hf_repo)
-        _det.apply_config(config, det_level)
+        _det.apply_config(config, 2)
         kw["config"] = config
     model = ESMFold2Model.from_pretrained(hf_repo, **kw).to(device).eval()
     for name, value in model_calls(settings, backend):
@@ -149,10 +182,7 @@ def load_model(hf_repo: str, device: str = "cuda", settings=None, det_level: int
 
 
 class Outcome:
-    """The pass record of a prediction loop: the complexes (input ids, in input order) whose every seed folded and was written or
-    staged, the fold in flight, the failure if one, the prediction count. With ``path`` it is written after every change — the stock
-    subprocess keeps it under its stage directory (outputs.PROGRESS_NAME) and ``pred`` reads it once the subprocess has exited, so a
-    pass that stopped on its third complex still names the two it completed and the one it failed on."""
+    """Record a prediction loop's progress, saved to `path` after every change."""
 
     def __init__(self, items, path: str = None):
         self.n_items = len(items)
@@ -181,8 +211,13 @@ class Outcome:
         self.save()
 
     def as_dict(self) -> dict:
-        return {"n_items": self.n_items, "items_complete": list(self.items_complete), "current": self.current, "item_failed": self.item_failed,
-                "n_predictions": self.n_predictions}
+        return {
+            "n_items": self.n_items,
+            "items_complete": list(self.items_complete),
+            "current": self.current,
+            "item_failed": self.item_failed,
+            "n_predictions": self.n_predictions,
+        }
 
     def save(self) -> None:
         if not self.path:
@@ -195,7 +230,6 @@ class Outcome:
 
 
 def read_outcome(path: str):
-    """The pass record a stock subprocess left (``Outcome.save``), or None when it never reached its prediction loop."""
     if not os.path.isfile(path):
         return None
     with open(path, "r", encoding="utf-8") as fh:
@@ -203,44 +237,63 @@ def read_outcome(path: str):
 
 
 def pass_summary(outcome, exit_code: int) -> dict:
-    """The pass fields from a pass record (``Outcome.as_dict()``, the subprocess's file, or None when the loop never ran):
-    ``pass_status`` complete | incomplete | failed, ``n_items``, ``n_items_complete``, ``items_complete``, ``item_failed``
-    (``{id, seed, error}`` — the recorded failure, or the fold in flight when the process ended without recording one); ``incomplete``
-    = some complexes complete, the outputs short of the request (exit 1; ``incomplete <n>/<m>`` on the INCOMPLETE line) — a different
-    condition from a partial activation (``partial``: a lever of the mode not applied)."""
+    """Summarize a progress record as complete, incomplete or failed."""
     if not outcome:
-        return {"pass_status": "complete" if exit_code == 0 else "failed", "n_items": None, "n_items_complete": 0, "items_complete": [], "item_failed": None}
+        return {
+            "pass_status": "complete" if exit_code == 0 else "failed",
+            "n_items": None,
+            "n_items_complete": 0,
+            "items_complete": [],
+            "item_failed": None,
+        }
     complete = list(outcome.get("items_complete") or [])
     failed = outcome.get("item_failed")
     n_items = outcome.get("n_items")
     if failed is None and (exit_code != 0 or (n_items is not None and len(complete) < n_items)):
         cur = outcome.get("current") or {"id": None, "seed": None}
-        failed = dict(cur, error=f"the process ended (exit code {exit_code}) during this fold" if cur.get("id") else f"the process ended (exit code {exit_code}) before its next fold")
+        failed = dict(
+            cur,
+            error=f"the process ended (exit code {exit_code}) during this prediction"
+            if cur.get("id")
+            else f"the process ended (exit code {exit_code}) before its next prediction",
+        )
     if failed is None and exit_code == 0:
         status = "complete"
     else:
         status = "incomplete" if complete else "failed"
-    return {"pass_status": status, "n_items": n_items, "n_items_complete": len(complete), "items_complete": complete, "item_failed": failed}
+    return {
+        "pass_status": status,
+        "n_items": n_items,
+        "n_items_complete": len(complete),
+        "items_complete": complete,
+        "item_failed": failed,
+    }
 
 
 def incomplete_of(summary: dict) -> Optional[str]:
-    """The verdict's ``incomplete`` word from a pass summary: "<n>/<m>" when the pass is not complete, else None."""
     if summary.get("pass_status") == "complete":
         return None
-    return f"{summary.get('n_items_complete') or 0}/{summary.get('n_items') if summary.get('n_items') is not None else '?'}"
+    return (
+        f"{summary.get('n_items_complete') or 0}/"
+        f"{summary.get('n_items') if summary.get('n_items') is not None else '?'}"
+    )
 
 
 def pass_line(summary: dict) -> str:
-    """One line naming an incomplete or failed pass (``pass_summary``)."""
+    """Describe an incomplete or failed pass in one line."""
     f = summary.get("item_failed") or {}
-    where = f"{f.get('id')}" + (f" s{f['seed']}" if f.get("seed") is not None else "") if f.get("id") else "before the first fold"
-    return (f"pred {summary['pass_status'].upper()}: {summary['n_items_complete']}/{summary.get('n_items')} complexes complete; "
-            f"failed on {where}: {f.get('error')}")
+    where = (
+        f"{f.get('id')}" + (f" s{f['seed']}" if f.get("seed") is not None else "")
+        if f.get("id")
+        else "before the first prediction"
+    )
+    return (
+        f"pred {summary['pass_status'].upper()}: {summary['n_items_complete']}/{summary.get('n_items')} complexes "
+        f"complete; failed ({where}): {f.get('error')}"
+    )
 
 
 def empty_cuda_cache() -> bool:
-    """Return the caching allocator's unused blocks to the device (``torch.cuda.empty_cache``) when torch is loaded and CUDA is
-    available; returns whether it ran."""
     torch = sys.modules.get("torch")
     cuda = getattr(torch, "cuda", None) if torch is not None else None
     if cuda is None or not cuda.is_available():
@@ -249,26 +302,125 @@ def empty_cuda_cache() -> bool:
     return True
 
 
-ITEM_WALL = ("builder.fold() alone: upstream's fold() call per (input, seed), which featurizes once inside itself; the package's own "
-             "prepare_input (the token features the kit's rows need) runs before the window")   # the wall of the `fold <id> s<seed> samples=<k> <wall>s` line
+ITEM_WALL = "time of the builder.fold() call alone, including its own featurization, one per (input, seed)"
 
 
-def fold_items(model, builder, items, settings, variant: str, out_dir: str, seeds=None, det: int = 0, log=print, writer=None,
-               stage_dir: str = None, device: str = "cuda", outcome: Outcome = None) -> int:
-    """The prediction loop shared by every mode: upstream's ``builder.fold`` per (input, seed) at the settings passed in. The results go
-    either to the kit's writer (``writer(item, seed, res, depths, feats, wall)`` — a kit mode in the pred process, outputs.write_rows)
-    or to the stage directory (the stock subprocess, outputs.stage_result). After each fold is written or staged, its result and
-    features are released and the CUDA caching allocator is emptied, so every fold starts from the allocator state of the first one
-    (the previous fold's blocks are neither held nor left cached). On a kit route the captured-graph generation is reused across inputs of
-    one shape signature and released before an input of another (report.graphgen_decide, one GRAPHGEN line per input). ``outcome`` (Outcome)
-    records the pass as it goes. Returns the number of predictions."""
+def _undo_fused(model, settings) -> None:
+    for name, _ in model_calls(settings, "fused"):
+        getattr(model, name)(getattr(settings, name.removeprefix("set_")))
+    print(
+        f"{PREFIX} WARNING: the next prediction is too large for the fused backend, so it will differ from exact "
+        "mode's.",
+        file=sys.stderr,
+    )
+
+
+def fold_for_exact(fold, settings, model, *args, **kwargs):
+    """Fold with upstream's fused backend, or with its default one if the fused one runs out of memory."""
+    for name, value in model_calls(settings, "fused"):  # An earlier input may have undone these.
+        getattr(model, name)(value)
+    try:
+        return fold(model, *args, **kwargs)
+    except sys.modules["torch"].cuda.OutOfMemoryError:
+        if "fused" not in as_loaded_state(model)["kernel_backend"]:
+            raise
+    _undo_fused(model, settings)
+    empty_cuda_cache()
+    return fold(model, *args, **kwargs)
+
+
+def warn_of_overflow(model, _args, given: dict, avoid=None) -> None:
+    """Warn if a fold is too large for the 32-bit offsets of upstream's fused pair-bias kernel.
+
+    If `avoid` holds the run's settings, switch to upstream's default backend instead.
+    """
+    tokens, samples = given["token_attention_mask"].shape[-1], given.get("num_diffusion_samples") or 1
+    overflows = max(samples - 1, 1) * tokens**2 * 256 > 2**31 - 1
+    if overflows and avoid:
+        _undo_fused(model, avoid)
+    elif overflows:
+        print(
+            f"{PREFIX} WARNING: with {tokens} tokens and {samples} sample(s), --backend fused may crash or produce "
+            "incorrect samples without an error. Use --mode exact or omit --backend.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def fold_past_oom(model, builder, items, *args, outcome: Outcome, try_alone=lambda: None, **kwargs) -> None:
+    """Fold inputs, skipping those that run out of memory, then raise if any did."""
+    if "stage_dir" in kwargs:  # `--mode off` must not import opt_core.
+        is_oom = lambda error: type(error).__name__ == "OutOfMemoryError"
+    else:
+        from opt_core.oom import is_oom
+    short, failed_captures = [], []
+    if "ef2_opt" in sys.modules and (graph := getattr(getattr(sys.modules.get("torch"), "cuda", None), "graph", None)):
+
+        def leave(self, *error, theirs=graph.__exit__):  # Track graph captures whose `__exit__` raised.
+            failed_captures.append(self)
+            theirs(self, *error)
+            failed_captures.pop()
+
+        graph.__exit__ = leave
+    while items:
+        try:
+            fold_items(model, builder, items, *args, outcome=outcome, **kwargs)
+            break
+        except Exception as error:
+            # Failed graph captures can spoil later folds.
+            if not is_oom(error) or failed_captures or outcome.current is None:
+                raise
+            # Retry in a new process, but not once an input has been skipped, so that at most one restart is wasted.
+            if outcome.items_complete and not short:
+                with contextlib.suppress(OSError):
+                    try_alone()
+            short.append(outcome.current["id"])
+            items = items[[item["id"] for item in items].index(short[-1]) + 1 :]
+            if not items and len(short) == 1:
+                raise
+            print(
+                f"{report.PREFIX} FAILED: {short[-1]} ran out of memory "
+                f"({str(error).partition('. ')[0] or type(error).__name__}). Continuing with any remaining inputs.",
+                file=sys.stderr,
+                flush=True,
+            )
+        report.graphs_clear()
+        # Also drop the failed input's buffers and any unfinished graph warm-up.
+        if graphs := sys.modules.get("ef2_opt"):
+            graphs.drop_graphs_before_a_configure()
+        empty_cuda_cache()
+    if short:
+        raise RuntimeError(f"{len(short)} input(s) ran out of memory: {', '.join(short)}")
+
+
+def fold_items(
+    model,
+    builder,
+    items,
+    settings,
+    variant: str,
+    out_dir: str,
+    seeds=None,
+    det: int = 0,
+    log=print,
+    writer=None,
+    stage_dir: str = None,
+    device: str = "cuda",
+    outcome: Outcome = None,
+) -> int:
+    """Fold each input with each seed, and write or stage the results.
+
+    Returns the number of predictions.
+    """
     from esmfold2_opt import inputs, outputs, peakmem, phases
+
     use_msa = variant == "full_msa"
     kw = settings.fold_kwargs(det=int(det))
     gpu_name = _gpu_name()
-    log(phases.boundary_line(phases.install(model)))                       # the per-fold PHASE line's four boundaries on THIS model: upstream's callables, or a kit mode's replacements of them
-    graphgen = report.graphgen_install(model)                              # the captured-graph generation decision (reuse | release-then-rebuild, one GRAPHGEN line per input) runs as a forward
-                                                                           # pre-hook: after fold() featurised the input, before the network allocates; silent on the stock arm (no kit module)
+    boundaries = phases.install(model)
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        log(phases.boundary_line(boundaries))
+    graphgen = report.graphgen_install(model)
     n = 0
     try:
         for item in items:
@@ -276,36 +428,39 @@ def fold_items(model, builder, items, settings, variant: str, out_dir: str, seed
                 outcome.start(item["id"])
             spi = inputs.build_spi(item, use_msa, settings.msa_read_depth, settings.msa_remove_insertions)
             depths = inputs.msa_depths(spi)
-            nds = inputs.item_samples(item, kw["num_diffusion_samples"])            # the run's count (inputs.run_samples settled it before the first fold; an input's own key equals it)
-            item_seeds = seeds or (inputs.item_seeds(item, settings.seeds) if (settings.seeds or item.get("seeds")) else [None])   # no seed anywhere: upstream's default, one unseeded fold (seed=None)
-            if report.cache_scope() == "input":                                 # the default scope: the kit's content-keyed feature / ESM-C caches hold the CURRENT input only — the entries of
-                                                                                    # earlier inputs (CUDA feature sets, ESM-C hidden states) are released here; ESMFOLD2_OPT_CACHE_SCOPE=global keeps them
+            nds = inputs.item_samples(item, kw["num_diffusion_samples"])
+            # No seeds given: one unseeded fold, as upstream does by default.
+            item_seeds = seeds or (
+                inputs.item_seeds(item, settings.seeds) if (settings.seeds or item.get("seeds")) else [None]
+            )
+            if report.cache_scope() == "input":
                 report.cache_clear()
-                report.graphgen_arm(item["id"])                                     # and the kit's captured-graph generation is decided at this input's first model call (graphgen hook, below):
-                                                                                    # reused when the input's shape signature is the live generation's, else released BEFORE the network allocates
+                report.graphgen_arm(item["id"])
             for seed in item_seeds:
-                seed = None if seed is None else int(seed)                          # upstream's default (unseeded) or the integer seed
+                seed = None if seed is None else int(seed)
                 if outcome is not None:
                     outcome.start(item["id"], seed)
-                c0 = report.cache_counts()                                          # the kit caches' counters before the window (None on the stock arm: no kit module loaded)
-                l0 = report.leverfold_counts()                                      # the lever modules' data-dependent engagement counters before the window (None on the stock arm)
-                for note in phases.begin():                                         # the phase accumulators zeroed (outside the window)
+                c0 = report.cache_counts()
+                l0 = report.leverfold_counts()
+                for note in phases.begin():
                     log(note)
-                peakmem.begin()                                                     # the peak-memory counters reset (outside the window)
+                peakmem.begin()
                 t1 = time.perf_counter()
-                # --- the timed window (ITEM_WALL): upstream's fold() alone ---------------------------------------------------------
+                # Time only the fold() call.
                 res = builder.fold(model, spi, seed=seed, complex_id=item["id"], **dict(kw, num_diffusion_samples=nds))
-                # ---------------------------------------------------------------------------------------------------------------------
                 wall = time.perf_counter() - t1
-                pk_alloc, pk_reserved = peakmem.peak()                              # the window's peak, read before anything after the fold allocates
+                pk_alloc, pk_reserved = peakmem.peak()  # Read the peak before anything else allocates.
                 c1 = report.cache_counts()
-                sys.stderr.write(report.cache_line(item["id"], seed, c0, c1) + "\n"); sys.stderr.flush()   # the window's feature/ESM-C cache traffic, one line per fold
-                lf = report.leverfold_line(item["id"], seed, l0, report.leverfold_counts())            # the window's data-dependent lever engagements (mh, rg, the roll-out, atom layouts, fall-throughs)
-                if lf:
-                    sys.stderr.write(lf + "\n"); sys.stderr.flush()
-                feats, aux = builder.prepare_input(spi, seed=0, device=getattr(model, "device", device))   # the token features the rows need (seed=0 as the kit passes it) — AFTER
-                # the timed window on every route: inside the window each arm pays its own featurisation exactly as upstream's fold() does (fold() prepares its input itself);
-                # on a kit arm this call is a feature-cache hit outside the window, counted outside the CACHE line's deltas
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    sys.stderr.write(report.cache_line(item["id"], seed, c0, c1) + "\n")
+                sys.stderr.flush()
+                lf = report.leverfold_line(item["id"], seed, l0, report.leverfold_counts())
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    if lf:
+                        sys.stderr.write(lf + "\n")
+                        sys.stderr.flush()
+                # After timing, get the token features needed to write the results.
+                feats, aux = builder.prepare_input(spi, seed=0, device=getattr(model, "device", device))
                 if writer is not None:
                     rows = writer(item, seed, res, depths, feats, wall)
                     k = len(rows)
@@ -314,15 +469,21 @@ def fold_items(model, builder, items, settings, variant: str, out_dir: str, seed
                 n += k
                 if outcome is not None:
                     outcome.fold_done(k)
-                log(f"fold {item['id']} s{seed} samples={k} {wall:.2f}s")
-                phase_line, phase_notes = phases.line(item["id"], seed, wall)  # lm / trunk / sampler / conf inside the same window; total_s = the window's wall
-                log(phase_line)
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    log(f"fold {item['id']} s{seed} samples={k} {wall:.2f}s")
+                else:
+                    log(f"Predicted {item['id']}{'' if seed is None else f' (seed {seed})'} in {wall:.1f} s.")
+                phase_line, phase_notes = phases.line(item["id"], seed, wall)
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    log(phase_line)
                 for note in phase_notes:
                     log(note)
-                del res, feats, aux                                        # nothing of this fold is held across the next one
+                # Free this fold's tensors before emptying the cache, so they are not alive during the next fold.
+                del res, feats, aux
                 empty_cuda_cache()
-                for pl in peakmem.lines(item["id"], seed, pk_alloc, pk_reserved, peakmem.resident()):   # PEAK (the window's peak) + PEAK-NOTE (seed, what the process carries into the next fold)
-                    log(pl)
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    for pl in peakmem.lines(item["id"], seed, pk_alloc, pk_reserved, peakmem.resident()):
+                        log(pl)
             if outcome is not None:
                 outcome.item_done(item["id"])
     except BaseException as e:
@@ -338,6 +499,7 @@ def fold_items(model, builder, items, settings, variant: str, out_dir: str, seed
 def _gpu_name() -> str:
     try:
         import torch
+
         return torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     except Exception:  # noqa: BLE001
         return "unknown"
@@ -346,54 +508,99 @@ def _gpu_name() -> str:
 def run(a) -> int:
     t0 = time.perf_counter()
     env_absent = tuple(x for x in a.env_absent.split(",") if x)
-    proof = env_proof(env_absent)                                          # before torch: the inherited environment is the one proved
-    print(f"{PREFIX} ENV-CLEAN ok: absent={','.join(env_absent)} kit_modules=none kit_dirs=none no_user_site={proof['no_user_site']}", file=sys.stderr, flush=True)
+    proof = env_proof(env_absent)  # Check the inherited environment before importing torch.
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        print(
+            f"{PREFIX} ENV-CLEAN ok: absent={','.join(env_absent)} kit_modules=none kit_dirs=none "
+            f"no_user_site={proof['no_user_site']}",
+            file=sys.stderr,
+            flush=True,
+        )
     from esmfold2_opt import det as _det, inputs, outputs, settings as _settings
+
     st = _settings.from_json(a.settings_json)
     lv = _det.level(a.det)
     if lv:
-        _det.apply_env()                                                   # before torch is imported
-    import torch  # noqa: F401  (the recipe's torch switches next; level 2's config override is load_model's)
+        _det.apply_env()  # Apply before torch is imported.
+    import torch  # noqa: F401
+
+    _det.settle_arctan()
     if lv:
         _det.apply_torch()
-    from esmfold2_opt import attn as _attn                                 # the fast-environment reader (upstream's own module switches; nothing of the kit)
+    from esmfold2_opt import attn as _attn
 
-    def refuse(why, attn_state):                                           # ESMFOLD2_OPT_REQUIRE_FAST_ENV=1 and an accelerated path not live: refused by name (exit 3), never a slow run under the switch
+    def refuse(why, attn_state):
         print(report.not_active_line(why), file=sys.stderr, flush=True)
         return report.EXIT_NOT_ACTIVE
 
-    pre = _attn.state(load=True)                                           # imports upstream's two modeling modules (load_model imports them next anyway): the switches, before any weights load
+    pre = _attn.state(load=True)
     why = _attn.require_refusal(pre)
     if why:
         return refuse(why, pre)
-    # --- the stock call: upstream API only (the folds themselves: the marked block in fold_items) ---------------------------------
+    # Load and run the model through upstream's API only.
     from esm.models.esmfold2.processor import ESMFold2InputBuilder
-    model = load_model(a.hf_repo, a.device, st, det_level=lv, backend=a.backend)   # upstream's load + the two model calls
+
+    no_lm_dropout = a.with_fixes and st.lm_dropout == 0
+    model = load_model(a.hf_repo, a.device, st, det_level=lv, backend=a.backend, no_lm_dropout=no_lm_dropout)
+    if a.with_fixes:  # `fast` or `big` mode fell back to upstream's code, and keeps its fixes of upstream's bugs.
+        from . import modified_residues, nan_atom, stray_hydrogens
+
+        inputs.MENDS = True
+        nan_atom.install()
+        stray_hydrogens.install()
+        if getattr(model, "msa_encoder", None) is not None and hasattr(model, "register_forward_hook"):
+            modified_residues.install(model)
     builder = ESMFold2InputBuilder()
-    # -------------------------------------------------------------------------------------------------------------------------------
+    if a.for_exact:
+        builder.fold = functools.partial(fold_for_exact, builder.fold, st)
     t_load = time.perf_counter() - t0
-    print(report.ready_line(a.variant, t_load), file=sys.stderr, flush=True)   # the one 'model loaded' line (cold start ends here)
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        print(report.ready_line(a.variant, t_load), file=sys.stderr, flush=True)
     state = as_loaded_state(model)
-    attn_state = _attn.state(model)                                        # read again ON THE MODEL: the flag × the forward bound on each SWA3DRoPEAttention, the ESMC classes bound in the LM
-    print(f"{PREFIX} {settings_line(a.backend, model_calls(st, a.backend), state, attn_state)}", file=sys.stderr, flush=True)
-    why = _attn.require_refusal(attn_state)                                # the bound reading disagrees with the switches (never expected): refused all the same
+    attn_state = _attn.state(model)
+    if _attn.failing_words(attn_state) or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        print(
+            f"{PREFIX} {settings_line(a.backend, model_calls(st, a.backend), state, attn_state)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    why = _attn.require_refusal(attn_state)
     if why:
         return refuse(why, attn_state)
+    _attn.warn_of_slow_paths(PREFIX, attn_state)
+    if a.backend == "fused" and hasattr(model, "register_forward_pre_hook"):
+        model.register_forward_pre_hook(lambda *call: warn_of_overflow(*call, a.for_exact and st), with_kwargs=True)
     items = inputs.load(a.input)
     seeds_cli = [int(s) for s in a.seeds.split(",")] if a.seeds else None
     stage_dir = a.stage_dir or os.path.join(a.out_dir, outputs.STAGE_DIRNAME)
     outcome = Outcome(items, path=os.path.join(stage_dir, outputs.PROGRESS_NAME))
     n, rc = 0, 0
     try:
-        n = fold_items(model, builder, items, st, a.variant, a.out_dir, seeds=seeds_cli, det=lv, stage_dir=stage_dir, device=a.device,
-                       log=lambda s: print(f"{PREFIX} {s}", file=sys.stderr, flush=True), outcome=outcome)
+        fold_past_oom(
+            model,
+            builder,
+            items,
+            st,
+            a.variant,
+            a.out_dir,
+            seeds=seeds_cli,
+            det=lv,
+            stage_dir=stage_dir,
+            device=a.device,
+            log=lambda s: print(f"{PREFIX} {s}", file=sys.stderr, flush=True),
+            outcome=outcome,
+        )
+        n = outcome.n_predictions
     except BaseException:
         rc = 1
         raise
     finally:
         summary = pass_summary(outcome.as_dict(), rc)
         if summary["pass_status"] == "complete":
-            print(f"{PREFIX} DONE predictions={n} items={len(items)} out_dir={a.out_dir}", file=sys.stderr, flush=True)
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                print(
+                    f"{PREFIX} DONE predictions={n} items={len(items)} out_dir={a.out_dir}", file=sys.stderr, flush=True
+                )
         else:
             print(f"{PREFIX} {pass_line(summary)}", file=sys.stderr, flush=True)
     return 0

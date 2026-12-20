@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""check_pins.py — is the fair-esm this interpreter imports the pinned one?  Standard library only: `python -I stock/check_pins.py` (`run.sh install` runs it).
+"""Check that the installed fair-esm matches the version and commit pinned in PINS.json.
 
-Reads `PINS.json` beside this file: `upstream."fair-esm"` {version, commit, archive}. The installed distribution `fair-esm` must be at that version
-(PyPI's `fair-esm` 2.0.0 is not this pin) and every `esm/**.py` file of the carried archive (`git archive` of the pinned commit) must be the file on
-disk under the distribution's location with the same sha256 — so a checkout of another commit, or an edited copy, is refused by name. The weights
-file is not this script's to check (`run.sh install --weights DIR` and `run.sh check` do that).
-Prints one line, `fair-esm <version> (<commit8>): pinned — <N> files match stock/<archive> at <location>`; exit 0 pinned · 3 not pinned or not
-installed (each refusal on stderr as `check_pins: …`) · 2 usage.
+Every esm/**.py file in the pinned archive must match its installed copy by sha256.
+
+Usage:
+    python -I stock/check_pins.py
 """
+
 import hashlib
 import json
 import os
@@ -15,8 +14,8 @@ import sys
 import tarfile
 from importlib import metadata
 
-HERE = os.path.dirname(os.path.abspath(__file__))          # esm_if1/stock/
-TREE = os.path.dirname(HERE)                                # esm_if1/
+HERE = os.path.dirname(os.path.abspath(__file__))
+TREE = os.path.dirname(HERE)
 DIST = "fair-esm"
 
 
@@ -26,7 +25,7 @@ def read_pins():
 
 
 def archive_files(archive_path):
-    """{member: sha256} for every `esm/**.py` member of the carried archive — the files the pinned install puts under site-packages/esm/."""
+    """Return {member: sha256} for each esm/**.py file in the pinned archive."""
     out = {}
     with tarfile.open(archive_path, "r:gz") as tar:
         for m in tar.getmembers():
@@ -44,18 +43,21 @@ def _sha(path):
 
 
 def check(pin, archive_path, dist):
-    """The refusals (an empty list = pinned) and the detail {version, location, files_checked, files_absent, files_differ} for one installed distribution."""
+    """Compare an installed distribution with the pin and return (problems, detail)."""
     bad = []
     base = str(dist.locate_file(""))
     detail = {"version": dist.version, "location": base, "files_checked": 0, "files_absent": [], "files_differ": []}
     if dist.version != pin["version"]:
-        bad.append(f"{DIST} {dist.version} is installed at {base}; want {DIST}=={pin['version']} (commit {pin['commit'][:8]}: pip install --no-deps {pin['archive']})")
+        bad.append(
+            f"found {DIST} {dist.version} in {base}, but expected {DIST} {pin['version']} (commit "
+            f"{pin['commit'][:8]}). To install it, run: pip install --no-deps {archive_path}"
+        )
     if not os.path.isfile(archive_path):
-        bad.append(f"the pinned archive is not on disk: {archive_path} (PINS.json upstream.\"{DIST}\".archive)")
+        bad.append(f"cannot check {DIST} because its source archive is missing: {archive_path}")
         return bad, detail
     want = archive_files(archive_path)
     if not want:
-        bad.append(f"the pinned archive {archive_path} lists no esm/*.py files")
+        bad.append(f"cannot check {DIST} because {archive_path} contains no esm/*.py files")
     for rel, digest in sorted(want.items()):
         detail["files_checked"] += 1
         p = os.path.join(base, rel)
@@ -64,9 +66,16 @@ def check(pin, archive_path, dist):
         elif _sha(p) != digest:
             detail["files_differ"].append(rel)
     if detail["files_absent"]:
-        bad.append(f"{len(detail['files_absent'])} file(s) of {pin['archive']} are not under {base} ({detail['files_absent'][:3]}…): not the pinned install")
+        bad.append(
+            f"{len(detail['files_absent'])} {DIST} file(s) are missing from {base}, including "
+            f"{', '.join(detail['files_absent'][:3])}. To restore them, reinstall from {pin['archive']}."
+        )
     if detail["files_differ"]:
-        bad.append(f"{len(detail['files_differ'])} file(s) under {base} differ from {pin['archive']} ({detail['files_differ'][:3]}…): not commit {pin['commit'][:8]}")
+        bad.append(
+            f"{len(detail['files_differ'])} {DIST} file(s) in {base} differ from {pin['archive']} (commit "
+            f"{pin['commit'][:8]}), including {', '.join(detail['files_differ'][:3])}. To restore them, "
+            "reinstall from that archive."
+        )
     return bad, detail
 
 
@@ -79,14 +88,21 @@ def main(argv):
     try:
         dist = metadata.distribution(DIST)
     except metadata.PackageNotFoundError:
-        print(f"check_pins: {DIST} is not installed on {sys.executable}; want {DIST}=={pin['version']} (pip install --no-deps {pin['archive']}; STOCK.md)", file=sys.stderr)
+        print(
+            f"check_pins: {DIST} is not installed in this Python environment ({sys.executable}). To install version "
+            f"{pin['version']}, run: pip install --no-deps {archive_path}",
+            file=sys.stderr,
+        )
         return 3
     bad, d = check(pin, archive_path, dist)
     if bad:
         for b in bad:
             print(f"check_pins: {b}", file=sys.stderr)
         return 3
-    print(f"{DIST} {d['version']} ({pin['commit'][:8]}): pinned — {d['files_checked']} files match {pin['archive']} at {d['location']}")
+    print(
+        f"{DIST} {d['version']} (commit {pin['commit'][:8]}) is installed in {d['location']}, and its "
+        f"{d['files_checked']} Python files match {pin['archive']}"
+    )
     return 0
 
 

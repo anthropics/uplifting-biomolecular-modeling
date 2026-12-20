@@ -1,6 +1,6 @@
 # Third-party notices — `genie3/`
 
-This kit adapts and restates code of the third-party component below; the files concerned are listed, followed by the data files the
+This kit adapts and restates code of the third-party component below. A later section describes the data files the
 carried upstream archive contains.
 The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file concerns the third-party portions only.
 The licence text that must travel with the adaptations is reproduced verbatim under `third_party_licenses/`; the vendored upstream sources
@@ -28,11 +28,13 @@ under `stock/` are unmodified and keep their own licence file.
 | `opt/forward/fast_inference/driver/g3fast.py` | restates `DDIMSampler._step` and its step schedule (`…/diffusion/sampler/ddim.py`, `…/diffusion/sampler/sampler.py`) around the changed statements, the model / sampler / dataset set-up order of `…/generation/workflow.py` and `…/generation/runner/runner.py`, and the call order of the denoiser forward (`…/model/implementation/v1.py`) |
 | `opt/forward/g3cap/g3lean.py`, `opt/forward/g3cap/g3cap.py` | restate `LatentTransformer` / `LatentTransformerBlock.forward` (`…/model/latent/transformer.py`), `TriangleMultiplicativeUpdate.forward` (`…/model/module/triangular_multiplicative_update.py`, OpenFold-derived header) and `V1PairFeatureNet.forward` (`…/model/embedder/pair/v1.py`) around the kit's kernel calls and captured graphs |
 | `opt/genie3_opt/g3batch.py`, `opt/genie3_opt/sampling.py` | restate the per-batch reverse-diffusion loop (`…/diffusion/sampler/sampler.py`; the per-step noise draw of `ddim.py` `_step`) and the order of upstream's sequence and PDB-output stages (`…/runner/runner.py`, `…/runner/postprocess.py`), calling upstream's own functions for each |
+| `opt/genie3_opt/outputs.py` | restates how `on_test_end` writes `scaffold_info.tsv` and `rewards.csv` (`…/runner/runner.py`) |
+| `opt/genie3_opt/design.py` | restates how `_apply_shard_to_config` divides the designs among shards (`src/genie3/config/loader.py`) |
 | other `opt/genie3_opt/` modules | bind the above over the installed upstream package at run time; no upstream file is modified on disk |
 
 These files carry no upstream header of their own; this notice and `opt/forward/NOTICE` carry the attribution for them (Apache License 2.0
-§4): the rows above name each kit file that contains modified upstream material and the upstream functions modified in it (§4(b)), and the
-changes are described in `CHANGES.md`. Three of the upstream modules drawn on — `tensor_utils.py`, `affine_utils.py` and
+§4): the rows above name kit files that contain modified upstream material, and upstream functions modified in them (§4(b)).
+Three of the upstream modules drawn on — `tensor_utils.py`, `affine_utils.py` and
 `triangular_multiplicative_update.py` — carry the OpenFold-derived header, which reads, exactly as printed upstream:
 
 ```
@@ -72,14 +74,14 @@ web server), upstream's motif-scaffolding problem sets (`data/design/motif_scaff
 a `REMARK 999 PDB` header line per that README), `scripts/problem` and `assets`. A request that names one of those paths needs the files from
 the upstream repository at the pin. The archive's `scripts/setup/setup.sh` — upstream's installer for its evaluation and sequence-prediction
 stages — fetches further third-party programs and Python packages from their own sources at install time, under their own licences; none of
-them is carried in this tree, and `environment/Dockerfile` does not run that script.
+them is carried in this kit, and `environment/Dockerfile` does not run that script.
 
 ## Shared core and weights
 
 - The kit's triangle-multiplication route calls a fused kernel of the shared core (`../common/opt_core`); nothing of that kernel is in this
   directory (`opt/genie3_opt/fpf_cells.json` is this kit's own tile table for it), and the third-party notices of the core's kernels stay
   beside them, listed in `../common/opt_core/THIRD_PARTY_NOTICES.md`.
-- Model weights are not part of this tree or of the images built from it: `./run.sh install --weights DIR` runs upstream's own downloader
+- Model weights are not part of this kit or of the images built from it: `./run.sh install --weights DIR` runs upstream's own downloader
   (`scripts/setup/download.sh`: `hf download yeqinglin/genie3 --include 'pretrained/**'`) against https://huggingface.co/yeqinglin/genie3 and
   then checks the two files the kit reads (`pretrained/v1/checkpoints/step=600000.ckpt`, `pretrained/v1/config.yaml`) against the SHA-256
   digests pinned in `stock/PINS.json`; the model card of that repository states `license: apache-2.0`.

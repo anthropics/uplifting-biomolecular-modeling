@@ -1,7 +1,6 @@
-# Enformer (official TensorFlow implementation, TF-Hub SavedModel deepmind/enformer/1) optimization kit — the tested stack for Python 3.11 on
-# Linux x86_64: TensorFlow 2.17.1 with its CUDA 12.3 / cuDNN 8.9 libraries, ptxas and libdevice from the nvidia-* wheels below (no CUDA toolkit
-# installed; the GPU driver is the host's, CUDA 12.3 capable: 545 or newer), tensorflow-hub 0.16.1, numpy 1.26.4; setuptools below 81 because
-# tensorflow-hub imports pkg_resources. environment/Dockerfile installs every line with --no-deps, then this kit editable (run.sh install).
+# Pinned Python 3.11 dependencies for the Enformer kit, installed with --no-deps.
+# setuptools stays below 81 because tensorflow-hub imports pkg_resources.
+# The host needs GPU driver 545 or newer for CUDA 12.3.
 absl-py==2.5.0
     # via
     #   keras
@@ -9,7 +8,7 @@ absl-py==2.5.0
     #   tensorflow
 astunparse==1.6.3
     # via tensorflow
-certifi==2026.7.22
+certifi==2026.10.18
     # via requests
 charset-normalizer==3.5.1
     # via requests
@@ -49,7 +48,6 @@ namex==0.1.0
     # via keras
 numpy==1.26.4
     # via
-    #   -r req.in
     #   h5py
     #   keras
     #   ml-dtypes
@@ -101,7 +99,6 @@ packaging==26.3
     #   tensorflow
     #   wheel
 pip==26.2.1
-    # via -r req.in
 protobuf==4.25.9
     # via
     #   tensorboard
@@ -115,7 +112,6 @@ rich==15.0.0
     # via keras
 setuptools==80.10.2
     # via
-    #   -r req.in
     #   tensorboard
     #   tensorflow
 six==1.17.0
@@ -130,10 +126,8 @@ tensorboard-data-server==0.7.2
     # via tensorboard
 tensorflow==2.17.1
     # via
-    #   -r req.in
     #   tf-keras
 tensorflow-hub==0.16.1
-    # via -r req.in
 tensorflow-io-gcs-filesystem==0.37.1
     # via tensorflow
 termcolor==3.3.0
@@ -151,7 +145,6 @@ werkzeug==3.1.8
     # via tensorboard
 wheel==0.48.0
     # via
-    #   -r req.in
     #   astunparse
 wrapt==2.4.0
     # via tensorflow

@@ -1,10 +1,5 @@
-"""The one output schema of `pred` (both routes): `<out>/<item>.npy` = the documented call's return verbatim (np.save of the
-float32 (1, 4, 6144, 7611) array — the values the call produced, in C order), `<out>/rows.jsonl` = one JSON row per item
-{item, shape, dtype, wall_s, ok, error?} written row by row as items complete (wall_s = the documented call's seconds, bookkeeping,
-never compared across runs), `<out>/opt_manifest.json` (manifest.py); the stock route (flashzoi/opt/flashzoi_opt/stock_pred.py) writes the same
-item files and rows and its own `<out>/opt_manifest.json` (mode off) carrying the environment proof under `stock_env_proof`. The .npy files carry
-the bytes; a digest of them is the reader's to take (sha256_array here is what `warm` prints for its one window).
-"""
+"""Write `pred` outputs: per-item .npy arrays and rows.jsonl."""
+
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +9,7 @@ import os
 import numpy as np
 
 ROWS_FILE = "rows.jsonl"
-PROOF_KEY = "stock_env_proof"                                          # the key of the stock route's opt_manifest.json holding the environment proof
+PROOF_KEY = "stock_env_proof"  # Manifest key under which stock_pred.py records its environment check.
 
 
 def sha256_array(y: np.ndarray) -> str:
@@ -26,15 +21,15 @@ def item_path(out_dir: str, item: str) -> str:
 
 
 def write_item(out_dir: str, item: str, y: np.ndarray) -> dict:
-    """np.save the array (C order; a C-contiguous array takes np.save's direct path, any other is reordered first) under a temporary name, rename
-    it into place, and return the row fields (without the wall): the stock caller's row schema, key for key."""
+    """Save the array atomically and return its `rows.jsonl` fields."""
     os.makedirs(out_dir, exist_ok=True)
     y = np.ascontiguousarray(y)
     p = item_path(out_dir, item)
-    tmp = p + ".tmp.npy"
-    np.save(tmp, y)
-    os.replace(tmp, p)
-    return {"item": item, "shape": list(y.shape), "dtype": str(y.dtype)}     # the stock caller's row fields exactly (opt/flashzoi_opt/stock_pred.py: + wall_s, ok by the loop); no key of the package's own — the file is <item>.npy by the item rule
+    with open(p + ".tmp", "wb") as fh:  # Write to a .tmp file first so partial files never look like results.
+        np.save(fh, y)
+    os.replace(p + ".tmp", p)
+    # Same row fields as stock_pred.py. The caller adds `tracks`, `wall_s` and `ok`.
+    return {"item": item, "shape": list(y.shape), "dtype": str(y.dtype)}
 
 
 def append_row(out_dir: str, row: dict) -> None:

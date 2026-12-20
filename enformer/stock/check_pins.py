@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
-"""Refuse unless the pinned upstream package is installed at its pin (stock/PINS.json "upstream").
+"""Check that the installed enformer-pytorch has the version and files listed in PINS.json.
 
-usage: python -I stock/check_pins.py [--quiet] [--stack stock|kit] [--freeze stock|kit]
-  exit 0 = enformer-pytorch installed at the pin: the pinned version, and every pinned package file present where it is installed
-           (stock/PINS.json "upstream" -> "files": name -> size_bytes); 3 = not (one line per finding on stderr)
-  --stack <id>   also compare the installed distributions with the named stack's freeze (stock/PINS.json "stacks" -> <id> -> "packages");
-                 every difference is listed; exit 4 when any (the stack gate, after the package gate)
-  --freeze <id>  print the named stack's freeze as requirement lines (name==version) and exit 0 — a view of PINS.json, the one place the
-                 stack facts live
+Usage:
+    python -I stock/check_pins.py [--quiet] [--stack NAME] [--freeze NAME]
 
-Reads only package metadata and the installed files (no torch import). enformer-pytorch is a PyPI package: pip writes no PEP 610
-direct_url.json for a PyPI install, so the version alone would not pin the bytes — the installed files are checked present at the
-pinned relative paths. An install from one of the archives in stock/ carries the archive's sha256 in direct_url.json
-(archive_info.hashes), matched live against the pinned sdist/wheel in stock/ (the repo's own tracked bytes — no separate manifest) and
-reported by name; an editable checkout is refused (its bytes can change under the process). Standard library only; run.sh install calls it, and it is the one place the install-time pin check lives (the package checks the
-upstream version again at activation).
+--stack also checks installed versions against a package list in PINS.json, and --freeze prints that
+list. Editable installs are rejected.
+
+Uses only the standard library.
 """
+
 import hashlib
 import importlib.metadata as md
 import json
@@ -40,7 +34,7 @@ def sha256_file(path):
 
 
 def _local_archive_shas(pin):
-    """{basename: sha256} of the pin's own sdist/wheel, hashed live from stock/ (the repo's own tracked bytes; no separate manifest)."""
+    """Return {basename: sha256} for the pinned sdist and wheel in this script's directory."""
     out = {}
     for key in ("sdist", "wheel"):
         rel = pin.get(key)
@@ -65,18 +59,18 @@ def _direct_url(dist):
 
 
 def check(pins):
-    """(bad, detail): bad = the refusal lines (empty = pinned); detail[name] = what was found."""
+    """Check packages against their pins and return (error messages, per-package details)."""
     bad, detail = [], {}
     for name, pin in pins.items():
         try:
             dist = md.distribution(name)
         except md.PackageNotFoundError:
-            bad.append(f"{name}: not installed; want {pin['install']} ({pin['sdist']} or {pin['wheel']})")
+            bad.append(f"{name} is not installed; install {pin['install']} (from {pin['sdist']} or {pin['wheel']})")
             detail[name] = {"installed": False, "pinned": False}
             continue
         version_ok = dist.version == pin["version"]
         du = _direct_url(dist)
-        how = "PyPI (no direct_url.json)"
+        how = "PyPI"
         editable = False
         archive_sha = None
         if du:
@@ -84,31 +78,54 @@ def check(pins):
                 editable = True
                 how = f"editable checkout {du.get('url')}"
             elif du.get("archive_info"):
-                archive_sha = (du["archive_info"].get("hashes") or {}).get("sha256") or (du["archive_info"].get("hash") or "").replace("sha256=", "") or None
+                archive_sha = (
+                    (du["archive_info"].get("hashes") or {}).get("sha256")
+                    or (du["archive_info"].get("hash") or "").replace("sha256=", "")
+                    or None
+                )
                 local = _local_archive_shas(pin)
                 known = [n for n, s in local.items() if s == archive_sha]
-                how = f"archive {known[0]}" if known else f"archive {du.get('url')} (not one of the pinned stock/ archives)"
+                how = f"archive {known[0]}" if known else f"archive {du.get('url')} (not one of the bundled archives)"
             elif du.get("vcs_info"):
-                how = f"vcs {du.get('url')} @ {du['vcs_info'].get('commit_id')}"
-        # presence: every pinned package file, present where it is installed (the git commit names the bytes; no byte re-checking)
+                how = f"repository {du.get('url')} @ {du['vcs_info'].get('commit_id')}"
+        # Check only that pinned files exist, not their contents.
         missing = [rel for rel in (pin.get("files") or {}) if not os.path.isfile(dist.locate_file(rel))]
         files_ok = not missing and bool(pin.get("files"))
         pinned = version_ok and files_ok and not editable
-        detail[name] = {"installed": True, "version": dist.version, "source": how, "archive_sha256": archive_sha, "editable": editable,
-                        "files_checked": len(pin.get("files") or {}), "files_missing": missing, "pinned": pinned}
+        detail[name] = {
+            "installed": True,
+            "version": dist.version,
+            "source": how,
+            "archive_sha256": archive_sha,
+            "editable": editable,
+            "files_checked": len(pin.get("files") or {}),
+            "files_missing": missing,
+            "pinned": pinned,
+        }
         if not version_ok:
-            bad.append(f"{name} {dist.version}: want {pin['version']} ({pin['install']}; {pin['sdist']} or {pin['wheel']} in stock/)")
+            bad.append(
+                f"{name} {dist.version} is installed, but {pin['version']} is required; install {pin['install']} "
+                f"(from {pin['sdist']} or {pin['wheel']})"
+            )
         if editable:
-            bad.append(f"{name} {dist.version}: installed as an {how}; an editable install is refused — install {pin['install']} or one of the archives in stock/")
+            bad.append(
+                f"{name} {dist.version} is installed as an {how}, which is not supported; install {pin['install']} or "
+                "one of the archives in stock/"
+            )
         if missing:
-            bad.append(f"{name} {dist.version}: installed files missing vs the pin ({pin['sdist']}): " + ", ".join(missing))
+            bad.append(f"{name} {dist.version} is missing files that are in {pin['sdist']}: " + ", ".join(missing))
     return bad, detail
 
 
 def stack_check(stacks, stack_id):
-    """Compare every distribution of the named stack's freeze with what is installed -> list of difference lines (empty = identical)."""
+    """Return lines describing where installed versions differ from the named stack."""
     if stack_id not in stacks:
-        return [f"unknown stack '{stack_id}' (PINS.json stacks: {', '.join(k for k in stacks if isinstance(stacks[k], dict) and 'packages' in stacks[k])})"]
+        return [
+            (
+                f"unknown stack '{stack_id}' (choose from: "
+                f"{', '.join(k for k in stacks if isinstance(stacks[k], dict) and 'packages' in stacks[k])})"
+            )
+        ]
     want = stacks[stack_id]["packages"]
     installed = {}
     for d in md.distributions():
@@ -119,9 +136,9 @@ def stack_check(stacks, stack_id):
     for name, ver in sorted(want.items(), key=lambda kv: kv[0].lower()):
         have = installed.get(_norm(name))
         if have is None:
-            diffs.append(f"{name}: not installed; the {stack_id} stack has {ver}")
+            diffs.append(f"{name} is not installed; the tested '{stack_id}' environment has {ver}")
         elif have != ver:
-            diffs.append(f"{name}: installed {have}; the {stack_id} stack has {ver}")
+            diffs.append(f"{name} {have} is installed; the tested '{stack_id}' environment has {ver}")
     return diffs
 
 
@@ -149,7 +166,10 @@ def main(argv=None):
     if not quiet:
         for name, d in detail.items():
             if d.get("pinned"):
-                print(f"{name} {d['version']}: pinned ({d['source']}; {d['files_checked']} files present)")
+                print(
+                    f"{name} {d['version']} is installed correctly (from {d['source']}; all "
+                    f"{d['files_checked']} files found)"
+                )
     if bad:
         for b in bad:
             print(f"check_pins: {b}", file=sys.stderr)
@@ -158,10 +178,13 @@ def main(argv=None):
         diffs = stack_check(pins["stacks"], stack_id)
         if diffs:
             for line in diffs:
-                print(f"check_pins: stack {stack_id}: {line}", file=sys.stderr)
+                print(f"check_pins: --stack {stack_id}: {line}", file=sys.stderr)
             return 4
         if not quiet:
-            print(f"stack {stack_id}: every distribution of the stack's freeze installed at its version ({len(pins['stacks'][stack_id]['packages'])} distributions)")
+            print(
+                f"installed versions match the tested '{stack_id}' environment "
+                f"({len(pins['stacks'][stack_id]['packages'])} packages)"
+            )
     return 0
 
 

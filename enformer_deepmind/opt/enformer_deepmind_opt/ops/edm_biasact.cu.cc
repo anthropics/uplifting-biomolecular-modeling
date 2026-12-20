@@ -1,6 +1,7 @@
-// edm_biasact.cu.cc — CUDA kernels of EdmBiasAct and EdmQScaleBias and their launchers (built by build.sh with nvcc, the flags of edm_ops.cu.cc).
-// The arithmetic is TensorFlow 2.17.1's GPU float32 arithmetic for the replaced subgraphs, operation by operation, in the vocabulary of
-// edm_f32.cuh.
+// CUDA kernels for the fused EdmBiasAct and EdmQScaleBias ops.
+//
+// The arithmetic is TensorFlow 2.17.1's GPU float32 arithmetic for the replaced subgraphs,
+// operation by operation.
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -21,19 +22,15 @@ __device__ __forceinline__ float relu(float v) { float r; asm("max.NaN.ftz.f32 %
 // gpu_op_softplus.cc; softplus_op.cc:110-130 compiles the Eigen registration out). tf.Softplus legalizes (tensorflow/compiler/mlir/tf2xla/
 // transforms/legalize_tf.cc, ConvertSoftplusOp) to: t = log(eps) + 2, eps = 2^-23 (float32 epsilon); e = exp(x);
 // y = x > -t ? x : (x < t ? e : log1p(e)) — exp, log, log1p being libdevice's __nv_expf, __nv_logf, __nv_log1pf (the GPUToNVVM lowering of
-// math.exp / math.log / math.log1p), the routines nvcc links here, under the same flush-to-zero libdevice configuration. __nv_logf and
-// __nv_log1pf (CUDA 12.3) are sequences of correctly rounded fma / add / mul and integer operations with no division and no multiply-add pair
-// a compiler may contract, so both compilers produce the same instruction sequence.
-__device__ __forceinline__ float softplus_threshold() { return f32::add(logf(__int_as_float(0x34000000)), 2.0f); }   // log(2^-23) + 2
+// math.exp / math.log / math.log1p), the routines nvcc links here, under the same flush-to-zero libdevice configuration.
+__device__ __forceinline__ float softplus_threshold() { return f32::add(logf(__int_as_float(0x34000000)), 2.0f); }
 __device__ __forceinline__ float softplus(float v, float t) {
   const float e = f32::expf_libdevice(v);
   return v > f32::neg(t) ? v : v < t ? e : log1pf(e);
 }
 
-// EdmBiasAct — per element, c = the channel (last, contiguous axis):
-//   v = x + bias[c]           Add (Sonnet Linear: tf.add(matmul, b), sonnet/src/linear.py:85-87 -> the "Add"/"AddV2" GPU kernel: one add.rn.ftz; a
-//                             channels-last "BiasAdd", bias_op_gpu.cu.cc:60-67, is the same add)
-//   y = act(v)                relu: Relu (above); softplus: Softplus (above)
+// Add a per-channel bias, then apply ReLU or softplus. The add follows sonnet/src/linear.py:85-87
+// and bias_op_gpu.cu.cc:60-67.
 template <int ACT>
 __global__ void __launch_bounds__(256) BiasActKernel(const float* x, const float* __restrict__ bias, float* y, int64_t rows, int C) {
   const float t = ACT == kActSoftplus ? softplus_threshold() : 0.0f;
@@ -47,11 +44,8 @@ __global__ void __launch_bounds__(256) BiasActKernel(const float* x, const float
   }
 }
 
-// EdmQScaleBias — the attention query after its head transpose, q: (B, H, T, K) contiguous; per element with head h and key index k:
-//   m  = q * scale            Mul    (attention_module.py MultiheadAttention.__call__: q *= self._key_size**-0.5; scale is the graph's float32 constant)
-//   qw = m + bias_w[h, k]     AddV2  (q + self._r_w_bias, feeding the content logits)
-//   qr = m + bias_r[h, k]     AddV2  (q + self._r_r_bias, feeding the relative-position logits)
-// One (b, h) slab of T*K floats per blockIdx.y; the blocks along x cover the slab, one element per thread.
+// Scale q [B, H, T, K], then add `bias_w` for qw and `bias_r` for qr, following attention_module.py
+// MultiheadAttention.__call__.
 __global__ void __launch_bounds__(256) QScaleBiasKernel(const float* __restrict__ q, float scale, const float* __restrict__ bias_w, const float* __restrict__ bias_r,
                                                         float* __restrict__ qw, float* __restrict__ qr, int H, int TK, int K) {
   const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;

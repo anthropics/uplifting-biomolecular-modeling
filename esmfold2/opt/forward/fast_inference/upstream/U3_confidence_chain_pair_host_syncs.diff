@@ -1,3 +1,5 @@
+# From modeling_esmfold2.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17): removes the confidence head's check for empty chains.
 diff --git a/src/transformers/models/esmfold2/modeling_esmfold2.py b/src/transformers/models/esmfold2/modeling_esmfold2.py
 index 06b590e77..625908cfe 100644
 --- a/src/transformers/models/esmfold2/modeling_esmfold2.py

@@ -1,14 +1,16 @@
-"""A duck-typed stand-in for a BUILT upstream model, on a box without torch or the upstream: the two upstream modules the reader inspects
-(esm.models.esmc.kernels / .layers: the flags, the bound function objects, the block classes) and a client whose blocks bind either the
-accelerators' classes (`engaged`) or upstream's fallbacks — enough for kernels.census to read real bindings, nothing more.
-`install(kind)` puts the fake modules in sys.modules and returns a client; `uninstall()` removes them."""
+"""Fake ESM C upstream modules and model instance, for tests that run without torch."""
+
 import sys
 import types
 
 KERNELS, LAYERS = "esm.models.esmc.kernels", "esm.models.esmc.layers"
-FAKES = ("esm", "esm.models", "esm.models.esmc", KERNELS, LAYERS, "flash_attn", "flash_attn.flash_attn_interface", "flash_attn.ops", "flash_attn.ops.triton",
-         "flash_attn.ops.triton.rotary", "transformer_engine", "transformer_engine.pytorch")
-FLASH_VERSION, TE_VERSION = "2.7.4.post1", "2.15.0"        # == stock/PINS.json stacks.accel (the tests assert it)
+FAKES = (
+    "esm", "esm.models", "esm.models.esmc", KERNELS, LAYERS, "flash_attn", "flash_attn.flash_attn_interface",
+    "flash_attn.ops", "flash_attn.ops.triton", "flash_attn.ops.triton.rotary", "transformer_engine",
+    "transformer_engine.pytorch",
+)
+# Must match the flash-attn and Transformer Engine versions in `stock/PINS.json`.
+FLASH_VERSION, TE_VERSION = "2.7.4.post1", "2.15.0"
 
 
 def _cls(name, module, base=object):
@@ -28,9 +30,9 @@ class _Param:
         self.dtype = dtype
 
 
-def install(kind: str = "engaged", *, device: str = "cuda", attn_impl: str = "flash_attention_2", xformers: bool = False):
-    """kind: 'engaged' (flash class + Triton rotary + TE classes bound, flags True, the accelerator modules importable-by-name),
-    'fallback' (sdpa class + torch rotary + torch LN/MLP, flags False, no accelerator module), 'te_off' (flash engaged, TE fallen back)."""
+def install(
+    kind: str = "engaged", *, device: str = "cuda", attn_impl: str = "flash_attention_2", xformers: bool = False
+):
     uninstall()
     L = types.ModuleType(LAYERS)
     L.EsmcMultiHeadAttention = _cls("EsmcMultiHeadAttention", LAYERS)
@@ -50,7 +52,9 @@ def install(kind: str = "engaged", *, device: str = "cuda", attn_impl: str = "fl
     K.FLASH_ATTN_ROTARY_INSTALLED = flash_on
     K.TE_INSTALLED = te_on
     K.XFORMERS_INSTALLED = bool(xformers)
-    K.flash_attn_varlen_qkvpacked_func = _fn("flash_attn_varlen_qkvpacked_func", "flash_attn.flash_attn_interface") if flash_on else None
+    K.flash_attn_varlen_qkvpacked_func = (
+        _fn("flash_attn_varlen_qkvpacked_func", "flash_attn.flash_attn_interface") if flash_on else None
+    )
     K.flash_attn_func = _fn("flash_attn_func", "flash_attn.flash_attn_interface") if flash_on else None
     K.unpad_input = _fn("unpad_input", "flash_attn.bert_padding") if flash_on else None
     K.pad_input = _fn("pad_input", "flash_attn.bert_padding") if flash_on else None
@@ -61,18 +65,28 @@ def install(kind: str = "engaged", *, device: str = "cuda", attn_impl: str = "fl
     for parent in ("esm", "esm.models", "esm.models.esmc"):
         mods[parent] = types.ModuleType(parent)
     if flash_on:
-        fa = types.ModuleType("flash_attn"); fa.__version__ = FLASH_VERSION
-        mods.update({"flash_attn": fa, "flash_attn.flash_attn_interface": types.ModuleType("flash_attn.flash_attn_interface"), "flash_attn.ops": types.ModuleType("flash_attn.ops"),
-                     "flash_attn.ops.triton": types.ModuleType("flash_attn.ops.triton"), "flash_attn.ops.triton.rotary": types.ModuleType("flash_attn.ops.triton.rotary"),
-                     "flash_attn_2_cuda": types.ModuleType("flash_attn_2_cuda")})
+        fa = types.ModuleType("flash_attn")
+        fa.__version__ = FLASH_VERSION
+        mods.update(
+            {
+                "flash_attn": fa,
+                "flash_attn.flash_attn_interface": types.ModuleType("flash_attn.flash_attn_interface"),
+                "flash_attn.ops": types.ModuleType("flash_attn.ops"),
+                "flash_attn.ops.triton": types.ModuleType("flash_attn.ops.triton"),
+                "flash_attn.ops.triton.rotary": types.ModuleType("flash_attn.ops.triton.rotary"),
+                "flash_attn_2_cuda": types.ModuleType("flash_attn_2_cuda"),
+            }
+        )
     if te_on:
-        te = types.ModuleType("transformer_engine"); te.__version__ = TE_VERSION
+        te = types.ModuleType("transformer_engine")
+        te.__version__ = TE_VERSION
         mods.update({"transformer_engine": te, "transformer_engine.pytorch": K.te})
     if xformers:
-        xf = types.ModuleType("xformers"); xf.__version__ = "0.0.35"
+        xf = types.ModuleType("xformers")
+        xf.__version__ = "0.0.35"
         mods.update({"xformers": xf, "xformers.ops": K.xops})
     for n, m in mods.items():
-        m.__dict__.setdefault("__path__", [])                     # a package, so find_spec on its children consults sys.modules
+        m.__dict__.setdefault("__path__", [])
         sys.modules[n] = m
     use_flash = flash_on and device == "cuda" and attn_impl == "flash_attention_2"
     attn_cls = L.EsmcFlashMultiHeadAttention if use_flash else L.EsmcMultiHeadAttention

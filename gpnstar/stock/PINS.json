@@ -1,6 +1,5 @@
 {
  "model": "gpnstar",
- "what": "The stock this kit is exact against, pinned: the upstream package (songlab-cal/gpn at one commit; the git archive of that commit is carried in stock/), the library stack, and the released GPN-Star checkpoints (Hugging Face repository, revision, per-file bytes and sha256). Read by stock/check_pins.py.",
  "upstream": {
   "gpn": {
    "repo": "https://github.com/songlab-cal/gpn",
@@ -8,7 +7,7 @@
    "commit_date": "2026-09-09T12:13:22-04:00",
    "version": "0.9.0",
    "tag": null,
-   "describe": "v0.9.0-2-g6f28c81 (git describe --tags: two commits after the v0.9.0 tag; the package version string is still 0.9.0)",
+   "describe": "v0.9.0-2-g6f28c81",
    "install": "gpn[inference] @ git+https://github.com/songlab-cal/gpn@6f28c81bcbfe7d65cb6d8ece9ce88f87ca583791",
    "archive": "stock/gpn-6f28c81b.tar.gz",
    "package_dir": "src/gpn",
@@ -34,14 +33,13 @@
      "pyarrow>=15",
      "zarr>=2.17,<4"
     ]
-   },
-   "cite": "the archive's pyproject.toml L1-3 (build backend), L6-7 (name, version), L10 (requires-python), L11-12 (licence), L34-42 (dependencies; L41 the transformers pin), L44-45 (console script), L47-55 (the inference extra), L103-104 (wheel packages = src/gpn)"
+   }
   }
  },
  "upstream_lock": {
   "file": "uv.lock at the archive root (requires-python ==3.13.*)",
   "versions": {
-   "torch": "2.13.0 (resolved from the lock's pytorch-cpu index: the lock pins the CPU build; the CUDA build is chosen at install)",
+   "torch": "2.13.0 (CPU build)",
    "transformers": "5.15.0",
    "numpy": "2.5.2",
    "huggingface-hub": "1.28.0",
@@ -52,8 +50,7 @@
    "pandas": "3.0.5",
    "pyarrow": "25.0.1",
    "biopython": "1.88"
-  },
-  "note": "pinned_stack below is the stack the kit was measured on (pip's resolution of the install line on Python 3.13 with the torch 2.13.0 CUDA 13.0 wheel); it equals the lock for torch, transformers, safetensors and zarr and is newer by a patch/minor release for accelerate, huggingface-hub and numpy"
+  }
  },
  "archive_recipe": "git archive --format=tar.gz --prefix=gpn-6f28c81b/ 6f28c81bcbfe7d65cb6d8ece9ce88f87ca583791 (the whole tree at the commit; git 2.43.0, its built-in gzip)",
  "archive": {
@@ -85,10 +82,10 @@
   "accelerate": "1.15.0",
   "numpy": "2.5.3",
   "zarr": "3.3.0",
-  "nvidia_cublas": "13.1.1.3",
+  "nvidia_cublas": "13.1.2.11",
   "nvidia_cuda_runtime": "13.0.96",
   "gpn": "0.9.0",
-  "tested_on": "python 3.13, torch 2.13.0+cu130 (CUDA 13.0, cuDNN 9.20), triton 3.7.1, transformers 5.15.0, accelerate 1.15.0, huggingface_hub 1.31.0, safetensors 0.8.0, numpy 2.5.3, zarr 3.3.0, gpn 0.9.0 from git @ 6f28c81bcbfe7d65cb6d8ece9ce88f87ca583791; NVIDIA H100 80GB HBM3, driver 580.95.05; TF32 off (the PyTorch defaults: torch.backends.cuda.matmul.allow_tf32 False, float32_matmul_precision 'highest'); weights not in the image (a record of where the numbers were taken; nothing reads or compares it)"
+  "tested_on": "python 3.13, torch 2.13.0+cu130 (CUDA 13.0, cuDNN 9.20), triton 3.7.1, transformers 5.15.0, accelerate 1.15.0, huggingface_hub 1.31.0, safetensors 0.8.0, numpy 2.5.3, zarr 3.3.0, gpn 0.9.0 from git @ 6f28c81bcbfe7d65cb6d8ece9ce88f87ca583791; NVIDIA H100 80GB HBM3, driver 580.95.05"
  },
  "pins": {
   "torch": "2.13.0",
@@ -101,10 +98,6 @@
   "zarr": "3.3.0",
   "nvidia_cudnn_cu13": "9.20.0.48",
   "gpn": "0.9.0"
- },
- "numerics": {
-  "stock": "fp32 weights and activations (config.json torch_dtype float32; from_pretrained with no dtype argument), eval mode, the forward under transformers Trainer.predict (torch.no_grad, no autocast), scaled_dot_product_attention restricted to the math backend by the model code, TF32 off (the package sets no TF32 or matmul-precision flag: PyTorch defaults)",
-  "cite": "src/gpn/star/inference.py L42-46 (from_pretrained, eval); src/gpn/star/model.py L339-342 and L514-517 (torch.backends.cuda.sdp_kernel(enable_flash=False, enable_math=True, enable_mem_efficient=False) around F.scaled_dot_product_attention); src/gpn/inference.py L51-52, L124 (Trainer(model=..., args=...).predict)"
  },
  "weights": {
   "songlab/gpn-star-hg38-v100-200m": {
@@ -411,13 +404,10 @@
    "gated": false,
    "card_licence": "mit",
    "card_licence_line": "license: mit"
-  },
-  "root": "the Hugging Face cache under HF_HOME (upstream's own location: hub/models--songlab--gpn-star-<name>/snapshots/<commit>/); --model-path takes the repository id with --model-revision <commit>, or the snapshot directory"
+  }
  },
  "weights_layout": {
   "form": "HF cache: <HF_HOME>/hub/models--songlab--<repo>/snapshots/<commit>/ with refs/main = the commit; read with HF_HUB_OFFLINE=1",
-  "files_read_at_load": "config.json, model.safetensors (AutoModelForMaskedLM.from_pretrained); phylo_dist/in_clade.npy and phylo_dist/pairwise.npy via config.json phylo_dist_path (the model's phylogenetic-distance tables); calibration_table/*.parquet is not read by gpn star vep|logits|embedding",
-  "manifest": "python -I stock/check_pins.py --weights <HF_HOME> --variant <key>|all checks every pinned file under <HF_HOME>/hub/models--songlab--<name>/snapshots/<commit>/ against the digests above (sha256 and size); the files in required_files must be present",
   "required_files": [
    "config.json",
    "*.safetensors",
@@ -549,35 +539,6 @@
    "transformers_version": "4.37.2"
   }
  },
- "entry_point": {
-  "cli": "gpn star vep --input-path <variants table | dataset id> --msa-path <alignment zarr> --window-size <int> --model-path <repo id | snapshot dir> --output-path <out.parquet> [--model-revision <commit>] [--split test] [checkpoint options] [Transformers prediction options, e.g. --per-device-eval-batch-size N --dataloader-num-workers N]",
-  "module": "src/gpn/cli.py (cyclopts App 'gpn' > 'star' > vep|logits|embedding|train)",
-  "commands": {
-   "vep": "src/gpn/cli.py L318-346",
-   "logits": "L349-379 (adds --phylo-dist-path, default None)",
-   "embedding": "L382-412 (adds --center-window-size, default 100)",
-   "train": "L309-315 (not an inference surface)"
-  },
-  "options": {
-   "--input-path": "required (str)",
-   "--msa-path": "required (str)",
-   "--window-size": "required (int; even and positive for vep|logits: src/gpn/scoring.py L135-141)",
-   "--model-path": "required (str)",
-   "--output-path": "required (Path)",
-   "--model-revision": "None",
-   "--split": "test",
-   "--center-window-size": "100 (embedding only)",
-   "--phylo-dist-path": "None (logits only)",
-   "checkpoint options": "CheckpointArguments (src/gpn/arguments.py): checkpoint_batch_size None = direct, non-resumable run",
-   "Transformers prediction options": "every transformers.TrainingArguments field as a flag (src/gpn/cli.py L16-19); batch size = per_device_eval_batch_size, loader workers = dataloader_num_workers (TrainingArguments defaults when not given)"
-  },
-  "load": "MLMforVEPModel(model_path, model_revision): register_auto_classes('star'); self.model = AutoModelForMaskedLM.from_pretrained(model_path, revision=model_revision); self.model.eval() \u2014 src/gpn/star/inference.py L38-46; logits: MLMforLogitsModel L99-116 (same load); embedding: ModelCenterEmbedding L151-164 (AutoModel.from_pretrained)",
-  "patch_target": "the wrapper's .model attribute (a GPNStarForMaskedLM; its .model is the GPNStarModel encoder: src/gpn/star/model.py L1186-1197)",
-  "forward": "Trainer(model=<wrapper>, args=<prediction TrainingArguments>).predict(test_dataset=dataset).predictions \u2014 src/gpn/inference.py L124 (construction), L52 (predict); invariants applied to the arguments: do_predict, dataloader_drop_last False, dataloader_in_order True, remove_unused_columns False (L68-78)",
-  "input": "vep: columns chrom, pos (one-based), ref, alt (src/gpn/star/inference.py L235-237); logits: chrom, pos (L321-323); embedding: chrom, start, end; a local file by suffix .parquet .csv[.gz] .tsv[.gz] .vcf[.gz] (src/gpn/cli.py L26-38, src/gpn/data.py L13-35) else a Hugging Face dataset id loaded with datasets.load_dataset(path, split=--split) (src/gpn/data.py L57-67)",
-  "msa": "--msa-path: a zarr store opened read-only with zarr.open(path, mode='r'), one array per chromosome keyed by chromosome name, sliced [start:end] over the first n_species columns (src/gpn/star/data.py L22-29, L40); several stores can be summed by species count (find_directory_sum_paths, src/gpn/star/utils.py)",
-  "output": "one Parquet file at --output-path, written atomically: vep -> column 'score' (src/gpn/star/inference.py L298-299); logits -> columns A, C, G, T (L350-351); embedding -> embedding_0..embedding_<d-1> (L393-395); row order = input order (src/gpn/inference.py L154-158, L330)"
- },
  "stock_environment": {
   "reads": [
    "HF_HOME",
@@ -591,8 +552,7 @@
   ],
   "numerics_must_be_absent": [
    "NVIDIA_TF32_OVERRIDE"
-  ],
-  "what": "a stock process has GPNSTAR_OPT unset and no TF32 override in the environment; the package itself reads no GPN-specific environment variable for inference"
+  ]
  },
  "licence": {
   "code": "MIT (songlab-cal/gpn LICENSE)",
@@ -624,8 +584,7 @@
    ],
    "sm": "sm_80",
    "memory_mib": 81920,
-   "class": "a100",
-   "what": "the A100 80 GB parts (SXM4 or PCIe, cc 8.0): class a100; the gate is by capability and memory (± tolerance), the names are nvidia-smi spellings"
+   "class": "a100"
   },
   "a100_40gb": {
    "name": "NVIDIA A100-SXM4-40GB",
@@ -634,8 +593,7 @@
    ],
    "sm": "sm_80",
    "memory_mib": 40960,
-   "class": "a100",
-   "what": "the A100 40 GB parts: the same silicon with half the memory, class a100 (the ACTIVE line mib= says which); nothing in the kit is sized by the class"
+   "class": "a100"
   }
  }
 }

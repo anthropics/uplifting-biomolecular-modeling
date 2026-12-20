@@ -1,19 +1,26 @@
-// edm_layernorm.cu.cc — EdmLayerNorm: Sonnet's LayerNorm over the last axis (tf.nn.moments + tf.nn.batch_normalization) for rows of
-// 1024 <= N < 4096 columns, one 256-thread block per row, with TensorFlow 2.17.1's own GPU float32 arithmetic (README.md §EdmLayerNorm):
+// edm_layernorm.cu.cc  -  EdmLayerNorm: Sonnet's LayerNorm over the last axis (tf.nn.moments +
+// tf.nn.batch_normalization) for rows of
+// 1024 <= N < 4096 columns, one 256-thread block per row, with TensorFlow 2.17.1's own GPU
+// float32 arithmetic:
 //
 //   mean = Mean(x, -1)                       TensorFlow's row reduction for N >= 1024: cub::DeviceSegmentedReduce (CUDA 12.3's CUB 2.2.0),
 //   var  = Mean(SquaredDifference(x, mean))  one 256-thread block per row, whose summation ORDER is reproduced below step by step:
-//            thread t:  a_t = ((x[t] + x[t+256]) + x[t+512]) + ...            items t, t+256, ... < N, left to right   (agent_reduce.cuh, partial tile)
-//            warp w:    lanes l = 0..31 hold a_{32w+l}; five shuffle-down steps, offsets 1, 2, 4, 8, 16: v = v_own + v_peer
+//            thread t:  a_t = ((x[t] + x[t+256]) + x[t+512]) + ...            items t, t+256, ... <
+//                N, left to right   (agent_reduce.cuh, partial tile)
+//            warp w:    lanes l = 0..31 hold a_{32w+l}; five shuffle-down steps, offsets 1, 2, 4,
+//                8, 16: v = v_own + v_peer
 //                       (warp_reduce_shfl.cuh ReduceStep: lane 0 ends with the balanced tree of the 32 values)
-//            block:     S = ((((((W0 + W1) + W2) + W3) + W4) + W5) + W6) + W7                              (ApplyWarpAggregates)
-//            store:     out = init + S = 0 + S                                                          (finalize_and_store_aggregate)
-//            Mean:      mean = out / N, IEEE division                                                   (DividesBy<float>: x / divisor)
+//            block:     S = ((((((W0 + W1) + W2) + W3) + W4) + W5) + W6) + W7
+//                (ApplyWarpAggregates)
+//            store:     out = init + S = 0 + S
+//                (finalize_and_store_aggregate)
+//            Mean:      mean = out / N, IEEE division
+//                (DividesBy<float>: x / divisor)
 //          every + is TensorFlow's own Sum<float> functor, `a + b` compiled in TensorFlow's flush-to-zero build: add.rn.ftz.f32 (CUB's generic
 //          shuffle step calls the functor; CUB's non-flushing add.f32 shuffle specialisation is for cub::Sum only and does not apply here).
 //   SquaredDifference(x, m) = (x - m) * (x - m)          sub.rn.ftz, mul.rn.ftz   (MLIR kernel: chlo.broadcast_subtract, chlo.broadcast_multiply)
 //   a    = var + epsilon                                 add.rn.ftz               (AddV2)
-//   rs   = Rsqrt(a)                                      rsqrt.approx.ftz.f32     (MLIR kernel: mhlo.rsqrt -> __nv_rsqrtf)
+//   rs   = Rsqrt(a)                                      libdevice rsqrtf         (MLIR kernel: mhlo.rsqrt -> __nv_rsqrtf)
 //   inv  = rs * gamma[c]                                 mul.rn.ftz               (Mul, broadcast to the full row)
 //   y    = x * inv + (beta[c] - mean * inv)             mul, mul, sub, add — four roundings (Mul, Mul, Sub, AddV2)
 #include <cuda_runtime.h>
@@ -50,14 +57,13 @@ __device__ __forceinline__ float block_sum_tf(float v, float* warp_smem) {
   return s;
 }
 
-// ITEMS = the items each thread holds. EXACT: N == ITEMS * kLnThreads — every item present, no per-item bounds test (the launcher picks this
-// form for Enformer's N = 1536: ITEMS = 6); any other N takes ITEMS = kLnMaxItems with item k present when t + 256k < N. The same
-// operations in the same order either way: the template only removes the tests and the registers of absent items.
+// `EXACT` skips bounds checks and requires N == ITEMS * kLnThreads.
 template <int ITEMS, bool EXACT>
 __global__ void __launch_bounds__(kLnThreads) LayerNormKernel(const float* x, const float* __restrict__ gamma, const float* __restrict__ beta,
-                                                           float* y, int N, float n_f, float epsilon) {   // y may be x: a row's items are all read before any is written
+                                                           // y may alias x, as a row is fully read before writing.
+                                                           float* y, int N, float n_f, float epsilon) {
   __shared__ float warp_smem[kLnWarps];
-  __shared__ float row_stat[2];                                       // mean, rsqrt(var + epsilon)
+  __shared__ float row_stat[2];
   const long long row = blockIdx.x;
   const float* xr = x + row * (long long)N;
   float* yr = y + row * (long long)N;
@@ -69,7 +75,7 @@ __global__ void __launch_bounds__(kLnThreads) LayerNormKernel(const float* x, co
   for (int k = 0; k < ITEMS; ++k) v[k] = present(k) ? xr[t + k * kLnThreads] : 0.0f;
 
   // mean: thread-sequential partial over the thread's items, then the block tree; 0 + S; S / N
-  float a = v[0];                                                     // N >= 1024 > 256: every thread holds at least one item
+  float a = v[0];  // N >= 1024, so every thread has at least one item and v[0] needs no bounds check.
 #pragma unroll
   for (int k = 1; k < ITEMS; ++k) if (present(k)) a = add(a, v[k]);
   float s = block_sum_tf(a, warp_smem);
@@ -82,15 +88,14 @@ __global__ void __launch_bounds__(kLnThreads) LayerNormKernel(const float* x, co
   a = mul(d, d);
 #pragma unroll
   for (int k = 1; k < ITEMS; ++k) if (present(k)) { d = sub(v[k], mean); a = add(a, mul(d, d)); }
-  s = block_sum_tf(a, warp_smem);                                     // warp_smem reuse is safe: every thread passed the barrier above after thread 0 read it
+  s = block_sum_tf(a, warp_smem);
   if (t == 0) {
     const float var = div(add(0.0f, s), n_f);
-    row_stat[1] = rsqrt_approx(add(var, epsilon));
+    row_stat[1] = ::rsqrtf(add(var, epsilon));
   }
   __syncthreads();
   const float rs = row_stat[1];
 
-  // y = x * inv + (beta - mean * inv), inv = rs * gamma[c]
 #pragma unroll
   for (int k = 0; k < ITEMS; ++k) {
     const int c = t + k * kLnThreads;
@@ -113,7 +118,7 @@ cudaError_t LaunchLayerNorm(cudaStream_t stream, const float* x, const float* ga
   if (rows <= 0) return cudaSuccess;
   if (rows >= (1LL << 31) || N < 1024 || N >= kLnThreads * kLnMaxItems) return cudaErrorInvalidValue;
   const unsigned r = (unsigned)rows;
-  if (N == 6 * kLnThreads) launch_exact<6>(stream, x, gamma, beta, y, r, N, epsilon);   // Enformer's N = 1536: every item present, no bounds tests
+  if (N == 6 * kLnThreads) launch_exact<6>(stream, x, gamma, beta, y, r, N, epsilon);
   else LayerNormKernel<kLnMaxItems, false><<<dim3(r), dim3(kLnThreads), 0, stream>>>(x, gamma, beta, y, N, (float)N, epsilon);
   return cudaGetLastError();
 }

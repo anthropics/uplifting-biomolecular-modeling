@@ -1,12 +1,7 @@
-# OpenFold3 optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.11.5 (/usr/local/bin/python,
-# python-build-standalone 20230826) on Ubuntu 22.04 with the CUDA 12.8.1 devel base (nvcc 12.8, gcc 11.4), less the interpreter's bundled pip 23.2.1, this
-# kit (openfold3/opt) and its shared core (common/opt_core) — those two install editable on top (README.md 'Setup'). torch 2.10.0 is PyPI's CUDA 12.8
-# build (torch.__version__ 2.10.0+cu128): it loads the CUDA 12.8 runtime, cuBLAS, cuDNN 9.10.2 and NCCL 2.27.5 from the nvidia-*-cu12 wheels below; triton
-# 3.6.0 builds the kit's kernels at first use with its own ptxas and the system C compiler; deepspeed 0.19.2 is installed from its source distribution with
-# the DS4Sci evoformer_attn op compiled by nvcc against nvidia-cutlass 3.8.0.0's headers (environment/Dockerfile: the stock configuration's attention
-# kernel; sm_90 by default); the FlashPairformer extension of `fast` is compiled by nvcc at first use (CUDA_HOME=/usr/local/cuda). The GPU driver is the
-# host's and must run CUDA 12.8 (driver 570 or newer). openfold3 0.4.1 is the wheel in openfold3/stock/ (the PyPI file); environment/Dockerfile installs
-# this file with --no-deps.
+# Pinned Python 3.11 packages for the OpenFold3 kit, built for CUDA 12.8.
+# Install with --no-deps, since cuBLAS is pinned newer than torch requires.
+# Then install the kit and opt_core in editable mode.
+# The host driver must support CUDA 12.8 (version 570 or newer).
 absl-py==2.4.0
 aiohappyeyeballs==2.6.2
 aiohttp==3.14.1
@@ -20,7 +15,7 @@ biotite==1.6.0
 biotraj==1.2.2
 boto3==1.43.37
 botocore==1.43.37
-certifi==2026.6.17
+certifi==2026.10.18
 charset-normalizer==3.4.7
 click==8.4.2
 colorama==0.4.6
@@ -61,7 +56,7 @@ multidict==6.7.1
 networkx==3.6.1
 ninja==1.13.0
 numpy==2.4.6
-nvidia-cublas-cu12==12.8.4.1
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cupti-cu12==12.8.90
 nvidia-cuda-nvrtc-cu12==12.8.93
 nvidia-cuda-runtime-cu12==12.8.90
@@ -96,7 +91,7 @@ pydantic_core==2.46.4
 pydot==4.0.1
 pyparsing==3.3.2
 python-dateutil==2.9.0.post0
-pytorch-lightning==2.6.5
+pytorch-lightning==2.6.6
 PyYAML==6.0.3
 rdkit==2026.3.3
 requests==2.34.2

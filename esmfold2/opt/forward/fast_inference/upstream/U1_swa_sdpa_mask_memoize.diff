@@ -1,3 +1,5 @@
+# From modeling_esmfold2_common.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): caches the attention mask.
 diff --git a/src/transformers/models/esmfold2/modeling_esmfold2_common.py b/src/transformers/models/esmfold2/modeling_esmfold2_common.py
 index 4c27da182..3fb8f4119 100644
 --- a/src/transformers/models/esmfold2/modeling_esmfold2_common.py
@@ -61,7 +63,7 @@ index 4c27da182..3fb8f4119 100644
 -            allowed |= torch.eye(N, dtype=torch.bool, device=q.device)
 +            # The boolean window mask depends only on (indices, B, N, half_window); it is identical for every
 +            # SWA block and every diffusion step of a sample() call, but was rebuilt here on each call
-+            # (n_blocks x n_steps times per fold: ~15% of sampler wall at 700 tokens on H100). Memoize it.
++            # (n_blocks x n_steps times per fold). Memoize it.
 +            allowed, valid = _swa_sdpa_mask(attention_params, B, N, self.half_window, q.device)
              out = F.scaled_dot_product_attention(
                  q.transpose(1, 2),

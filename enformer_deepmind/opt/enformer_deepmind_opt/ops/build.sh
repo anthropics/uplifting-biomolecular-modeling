@@ -1,26 +1,30 @@
 #!/bin/bash
-# build.sh — build edm_ops.so (this kit's TensorFlow GPU ops) from edm_ops.cc + edm_softmax.cc + edm_ops.cu.cc + edm_layernorm.cu.cc + edm_pool_logits.cu.cc + edm_softmax.cu.cc + edm_biasact.cc + edm_biasact.cu.cc against the TensorFlow installed in the
-# python on PATH, and write BUILD.json (toolchain, flags, source and object digests) and SHA256SUMS (the object's line; the loader re-hashes
-# the library against it) beside it.
-#   bash build.sh              build ./edm_ops.so, ./BUILD.json and ./SHA256SUMS, then load the library and list the registered ops
-# Environment: PYTHON=<interpreter> (default python3) · NVCC=<path> (default: the pip package nvidia-cuda-nvcc-cu12's nvcc, else nvcc on PATH,
-#   else $CUDA_HOME/bin/nvcc) · CXX=<g++> (default g++) · CUDA_HOME (headers / libcudart when the nvidia-cuda-runtime-cu12 pip package is absent)
-# Requires tensorflow 2.17.1 (the version the ops are written for; EDM_OPS_ALLOW_TF=<version> builds against another one at your own risk),
-# nvcc from CUDA 12.x (TensorFlow 2.17.1 is built with CUDA 12.3) and g++ with C++17. No GPU is needed to build.
+# Build edm_ops.so, this kit's TensorFlow GPU ops, plus BUILD.json and SHA256SUMS.
+#
+# Usage:
+#     bash build.sh
+#
+# Requires TensorFlow 2.17.1 (EDM_OPS_ALLOW_TF=<version> overrides), nvcc from CUDA 12.x and g++
+# with C++17. PYTHON, NVCC and CXX select the tools, and CUDA_HOME is a fallback CUDA location. The
+# loader verifies the library against SHA256SUMS.
 set -euo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(CDPATH='' builtin cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Make these paths absolute, then leave the caller's folder so that Python imports nothing from it.
+for name in PYTHON NVCC CXX; do [[ ${!name:-} != [!/]*/* ]] || export "$name=$(pwd -P)/${!name}"; done
+for name in CUDA_HOME CUDA_PATH TMPDIR; do [[ ${!name:-/} == /* ]] || export "$name=$(pwd -P)/${!name}"; done
+builtin cd "$HERE"
 PY="${PYTHON:-python3}"
 CXX="${CXX:-g++}"
 TAG="[enformer-deepmind-opt] build.sh:"
 die() { echo "$TAG $*" >&2; exit 3; }
 
-# ---- the stack: TensorFlow's own compile / link flags, the CUDA compiler and runtime of its pip packages -------------------------------
+# Get TensorFlow's build flags and locate nvcc, the CUDA headers and libcudart.
 eval "$("$PY" - <<'EOF'
 import importlib.util, os, shlex, shutil, sys
 try:
     import tensorflow as tf
 except Exception as e:  # noqa
-    print(f'die "tensorflow is not importable by {sys.executable}: {type(e).__name__}: {e}"'); sys.exit(0)
+    print(f'die "cannot import TensorFlow with {sys.executable}: {type(e).__name__}: {e}"'); sys.exit(0)
 def pkg_dir(name):
     try:
         spec = importlib.util.find_spec(name)
@@ -59,21 +63,20 @@ EOF
 )"
 WANT_TF="2.17.1"
 if [ "$TF_VERSION" != "$WANT_TF" ] && [ "${EDM_OPS_ALLOW_TF:-}" != "$TF_VERSION" ]; then
-  die "tensorflow $TF_VERSION found; these ops are written for tensorflow $WANT_TF (EDM_OPS_ALLOW_TF=$TF_VERSION overrides)"
+  die "found TensorFlow $TF_VERSION, but these ops are written for $WANT_TF. Set EDM_OPS_ALLOW_TF=$TF_VERSION to build anyway"
 fi
-[ -n "$NVCC" ] || die "nvcc not found (pip install nvidia-cuda-nvcc-cu12==12.3.107, or set NVCC / CUDA_HOME)"
-[ -n "$CUDA_INC" ] || die "cuda_runtime.h + crt/host_config.h not found (pip install nvidia-cuda-runtime-cu12==12.3.101 nvidia-cuda-nvcc-cu12==12.3.107, or set CUDA_HOME)"
-[ -n "$CUDART_LIB" ] || die "libcudart.so.12 not found (pip install nvidia-cuda-runtime-cu12==12.3.101, or set CUDA_HOME)"
+[ -n "$NVCC" ] || die "nvcc not found. Install the CUDA toolkit, and set NVCC or CUDA_HOME"
+[ -n "$CUDA_INC" ] || die "cuda_runtime.h or crt/host_config.h not found. Set CUDA_HOME, or run: pip install nvidia-cuda-runtime-cu12==12.3.101 nvidia-cuda-nvcc-cu12==12.3.107"
+[ -n "$CUDART_LIB" ] || die "libcudart.so.12 not found. Set CUDA_HOME, or run: pip install nvidia-cuda-runtime-cu12==12.3.101"
 command -v "$CXX" >/dev/null || die "$CXX not found (a C++17 host compiler is required)"
 NVCC_VERSION="$("$NVCC" --version | grep -i release | sed 's/^ *//')"
 case "$NVCC_VERSION" in *"release 12."*) ;; *) die "nvcc is '$NVCC_VERSION'; CUDA 12.x is required (TensorFlow $WANT_TF is built with CUDA 12.3)";; esac
 case "$NVCC_VERSION" in *"release 12.3"*) ;; *) echo "$TAG note: nvcc is '$NVCC_VERSION', not CUDA 12.3 — its libdevice provides the expf the kernels call" >&2;; esac
 CXX_VERSION="$("$CXX" --version | head -1)"
 ABI_FLAGS=(); for f in "${TF_CFLAGS[@]}"; do case "$f" in -D_GLIBCXX_USE_CXX11_ABI=*|-DEIGEN_MAX_ALIGN_BYTES=*) ABI_FLAGS+=("$f");; esac; done
-echo "$TAG tensorflow $TF_VERSION · $NVCC_VERSION · $CXX_VERSION"
+echo "$TAG building with TensorFlow $TF_VERSION; $NVCC_VERSION; $CXX_VERSION"
 echo "$TAG nvcc=$NVCC cuda_include=${CUDA_INCS[*]} cudart=$CUDART_LIB"
 
-# ---- compile ---------------------------------------------------------------------------------------------------------------------------
 GENCODE=(-gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90)
 NVCC_FLAGS=(-std=c++17 -O3 --ftz=true --prec-div=true --prec-sqrt=true --fmad=true "${GENCODE[@]}" -Xcompiler -fPIC -Xcompiler -O3 "${ABI_FLAGS[@]}")
 CXX_FLAGS=(-std=c++17 -O3 -fPIC -DGOOGLE_CUDA=1 -DNDEBUG "${TF_CFLAGS[@]}")
@@ -93,7 +96,7 @@ NVCC_FLAGS_GEMM=("${NVCC_FLAGS[@]/--ftz=true/--ftz=false}")                     
 { set +x; } 2>/dev/null
 mv -f "$TMP/edm_ops.so" "$HERE/edm_ops.so"
 
-# ---- BUILD.json + SHA256SUMS ---------------------------------------------------------------------------------------------------------
+# Record build metadata and the library checksum that the loader verifies.
 export HERE TF_VERSION PY_VERSION NVCC NVCC_VERSION CXX_VERSION CUDA_INC
 export NVCC_FLAGS_S="${NVCC_FLAGS[*]}" CXX_FLAGS_S="${CXX_FLAGS[*]}"
 "$PY" - <<'EOF'
@@ -125,10 +128,10 @@ build = {
 with open(os.path.join(here, "BUILD.json"), "w") as f:
     json.dump(build, f, indent=1)
     f.write("\n")
-with open(os.path.join(here, "SHA256SUMS"), "w") as f:              # the line ops.load() holds the library to before TensorFlow maps it
+with open(os.path.join(here, "SHA256SUMS"), "w") as f:  # ops.load() checks the library against this checksum.
     f.write(build["object"]["sha256"] + "  edm_ops.so\n")
 print("[enformer-deepmind-opt] build.sh: wrote", so, build["object"]["sha256"], build["object"]["bytes"], "bytes; BUILD.json; SHA256SUMS")
 EOF
 
-# ---- load it: every op registers (no GPU needed) ---------------------------------------------------------------------------------------
+# Check that the library loads and registers its ops.
 "$PY" "$HERE/__init__.py"

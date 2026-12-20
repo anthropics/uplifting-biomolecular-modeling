@@ -1,14 +1,8 @@
-"""Deterministic, realistic GPN-Star input batches for the identity self-check and the engage tests.
+"""Deterministic GPN-Star input batches from a real alignment fixture or synthetic tokens.
 
-GPN-Star consumes a tokenised whole-genome alignment window:
-    input_ids      (B, L, T)  int64  target row(s) (T=1 = human), centre position masked with '?' (=5) for VEP
-    source_ids     (B, L, N)  int64  all N aligned species (column 0 = target species)
-    target_species (B, T)     int64  index of the target species (0)
-Vocabulary: "-ACGT?" -> 0..5.
-
-For the hg38 V100 checkpoint the upstream repository's real 128 bp x 100-species test fixture
-(tests/fixtures/hg38_chr6_31575665_31575793_multiz100way.npz) is tiled/cropped. For other species counts no
-small public fixture exists, so alignment-like tokens are synthesised (and labelled synthetic wherever used).
+For the hg38 V100 checkpoint, batches tile or crop the upstream repository's real 128 bp x
+100-species test fixture (tests/fixtures/hg38_chr6_31575665_31575793_multiz100way.npz). Other
+species counts use synthetic alignment-like tokens.
 """
 
 from __future__ import annotations
@@ -24,11 +18,10 @@ NUC_IDS = [VOCAB.index(c) for c in "ACGT"]
 
 def load_fixture_tokens(path: str) -> np.ndarray:
     with np.load(path, allow_pickle=False) as z:
-        return z["gpn_star_v100_tokens"].astype(np.int64)  # (128, 100)
+        return z["gpn_star_v100_tokens"].astype(np.int64)
 
 
 def _tile_to_length(tokens: np.ndarray, L: int) -> np.ndarray:
-    """Crop (centre) or tile a (L0, N) alignment to length L."""
     L0 = tokens.shape[0]
     if L <= L0:
         start = (L0 - L) // 2
@@ -38,8 +31,6 @@ def _tile_to_length(tokens: np.ndarray, L: int) -> np.ndarray:
 
 
 def synth_alignment(L: int, N: int, rng: np.random.Generator, human: np.ndarray | None = None) -> np.ndarray:
-    """Alignment-like tokens: column 0 = human-like sequence; other species copy it with
-    substitutions (15%) and gaps (15%)."""
     if human is None:
         human = rng.choice(NUC_IDS, size=L)
     else:
@@ -64,8 +55,6 @@ def make_batch(
     mask_center: bool = True,
     device: str | torch.device = "cuda",
 ) -> dict[str, torch.Tensor]:
-    """Build a deterministic batch. Row b is the fixture (or synthetic MSA) circularly shifted by a
-    seed-determined offset with a few random substitutions, so rows differ but stay realistic."""
     rng = np.random.default_rng(seed)
     rows = []
     for b in range(B):
@@ -80,13 +69,13 @@ def make_batch(
             human = fixture_tokens[:, 0] if fixture_tokens is not None else None
             base = synth_alignment(L, N, rng, human=human if b == 0 else None)
         rows.append(base)
-    msa = np.stack(rows)  # (B, L, N)
+    msa = np.stack(rows)
     source_ids = msa.copy()
     input_ids = msa[:, :, :1].copy()
     if mask_center:
         c = L // 2
         input_ids[:, c, 0] = MASK_ID
-        source_ids[:, c, 0] = MASK_ID  # VEPInference.prepare masks both
+        source_ids[:, c, 0] = MASK_ID  # Upstream VEPInference.prepare masks both.
     batch = {
         "input_ids": torch.from_numpy(input_ids).to(device).contiguous(),
         "source_ids": torch.from_numpy(source_ids).to(device).contiguous(),
@@ -96,7 +85,6 @@ def make_batch(
 
 
 def llr_scores(logits: torch.Tensor, center: int) -> torch.Tensor:
-    """VEP-style scores from logits (B, L, T, V): all alt-minus-ref logit differences at the masked
-    centre among A,C,G,T -> (B, 4, 4)."""
-    nuc = logits[:, center, 0, :][:, NUC_IDS].float()  # (B, 4)
+    """Return alt-minus-ref logit differences at the masked center, shape [B, 4, 4]."""
+    nuc = logits[:, center, 0, :][:, NUC_IDS].float()
     return nuc[:, None, :] - nuc[:, :, None]

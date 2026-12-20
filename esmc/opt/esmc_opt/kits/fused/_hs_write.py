@@ -1,9 +1,10 @@
-"""fused / _hs_write.py — ONE scatter-with-cast launch per collected hidden state on the PADDED fast route.
-out[idx[t], :] = float32(h[t, :]) for t < T  (h bf16 or fp32 [T, D]; idx int64 [T] = the forward's own unpad `indices`; out fp32 [B*L, D],
-zero-filled once per forward for the pads) = the stock's pad_input(h) followed by torch.stack's promotion — a copy with an exact widening,
-no arithmetic: bitwise by construction. Triton (JIT on first use per source dtype); without Triton the torch form (h.float() + index_put_).
+"""Scatter packed hidden states into a padded fp32 buffer.
+
+Matches upstream's `pad_input` followed by `torch.stack` bit for bit.
 """
-import torch; from esmc_opt._oom import is_oom
+
+import torch
+from esmc_opt._oom import is_oom
 
 _KERNEL = None
 _COUNTERS = {"triton_calls": 0, "torch_calls": 0, "jit_compiles": 0}
@@ -31,18 +32,20 @@ def _build():
 
 
 def scatter_cast(out_row: torch.Tensor, idx: torch.Tensor, h: torch.Tensor) -> None:
-    """out_row: fp32 [B*L, D] contiguous (pads already zero); idx: int64 [T] on device; h: [T, D] contiguous bf16/fp32."""
+    """Scatter `h` [T, D] into zero-padded fp32 or bf16 `out_row` [B*L, D] at rows `idx` [T]."""
     T, D = int(h.shape[0]), int(h.shape[1])
-    assert out_row.dtype == torch.float32 and out_row.is_contiguous() and h.is_contiguous() and idx.dtype == torch.int64 and idx.numel() == T
+    assert out_row.is_contiguous() and h.is_contiguous() and idx.dtype == torch.int64 and idx.numel() == T
     if T == 0:
         return
     try:
         k = _build()
-    except Exception as _e:  # noqa: BLE001  (no Triton: the torch form, the same bytes)
-        if is_oom(_e): raise                                  # an out-of-memory propagates: no fallback applied
+    except Exception as _e:  # noqa: BLE001
+        if is_oom(_e):
+            raise
         k = None
     if k is None:
-        out_row[idx] = h.float(); _COUNTERS["torch_calls"] += 1
+        out_row[idx] = h.to(out_row.dtype)
+        _COUNTERS["torch_calls"] += 1
         return
     k[(T,)](h, idx, out_row, D, BLOCK_D=1024)
     _COUNTERS["triton_calls"] += 1

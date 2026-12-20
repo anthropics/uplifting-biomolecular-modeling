@@ -1,5 +1,5 @@
-"""The one mode table: the two words, default fast, off = the stock route (upstream's script), fast = the kit's one tier (batched sampling),
-precedence and conflict of --mode / ESM_IF1_OPT, unknown words."""
+"""Tests for the mode table and for resolving --mode and ESM_IF1_OPT."""
+
 import pytest
 
 from esm_if1_opt import lines, modes
@@ -8,7 +8,11 @@ from esm_if1_opt import lines, modes
 def test_table():
     assert modes.MODES == ("off", "fast")
     assert modes.DEFAULT_MODE == "fast"
-    assert modes.KIT_MODES == {"fast": ("batched_sampling",)} and (modes.STOCK, modes.KIT) == ("stock", "kit") and lines.ROUTES == (modes.STOCK, modes.KIT)
+    assert (
+        modes.KIT_MODES == {"fast": ("batched_sampling",)}
+        and (modes.STOCK, modes.KIT) == ("stock", "kit")
+        and lines.ROUTES == (modes.STOCK, modes.KIT)
+    )
     assert modes.route_of("off") == "stock" and not modes.is_kit("off") and modes.levers("off") == ()
     assert modes.route_of("fast") == "kit" and modes.is_kit("fast") and modes.levers("fast") == ("batched_sampling",)
 

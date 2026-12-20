@@ -1,11 +1,5 @@
-"""The shipped op library is held to its SHA256SUMS line before TensorFlow maps it (ops.sums_refusal, ops.load; ops/build.sh writes the line).
+"""Test that the op library is checked against SHA256SUMS before TensorFlow loads it."""
 
-The tree: every compiled binary the package ships (.so, .cubin, .cubin.xz, .ptx, .fatbin — today ops/edm_ops.so) is a `<sha256>  <name>`
-line of the SHA256SUMS in its own directory, digest equal, so nothing shipped is refused. The rule: listed and equal passes (recorded in
-ops.HELD); a zeroed or differing digest, an unlisted library, or no SHA256SUMS at all is a refusal by name with one stderr line, and load()
-raises FileNotFoundError before tf.load_op_library is reached — the absent-library path. No TensorFlow is needed: a stand-in module records
-whether load_op_library was called.
-"""
 import contextlib
 import hashlib
 import io
@@ -22,7 +16,7 @@ OPT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, OPT)
 from enformer_deepmind_opt import ops  # noqa: E402
 
-PKG = os.path.dirname(os.path.dirname(os.path.abspath(ops.__file__)))                                 # enformer_deepmind_opt/
+PKG = os.path.dirname(os.path.dirname(os.path.abspath(ops.__file__)))
 BINARY_SUFFIXES = (".so", ".cubin", ".xz", ".ptx", ".fatbin")
 ZERO = "0" * 64
 
@@ -47,18 +41,20 @@ def _read_sums(path):
             if not ln.strip() or ln.startswith("#"):
                 continue
             digest, rel = ln.rstrip("\n").split(None, 1)
-            assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), (path, n)      # sha256sum format
+            assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), (path, n)
             assert not rel.startswith("/") and ".." not in rel.split("/"), (path, n)
             out[rel.strip()] = digest
     return out
 
 
 class _State(unittest.TestCase):
-    """Each test starts from empty verdict caches, the real SO_PATH and no loaded library; a stand-in `tensorflow` records load_op_library."""
+    """Reset ops state and stub out TensorFlow for each test."""
 
     def setUp(self):
         self._saved = (ops.SO_PATH, ops._lib, dict(ops._VERDICTS), list(ops.HELD), sys.modules.get("tensorflow", None))
-        ops._VERDICTS.clear(); del ops.HELD[:]; ops._lib = None
+        ops._VERDICTS.clear()
+        del ops.HELD[:]
+        ops._lib = None
         self.loaded = []
         fake = types.ModuleType("tensorflow")
         fake.__version__ = ops.build_info().get("tensorflow")
@@ -68,7 +64,10 @@ class _State(unittest.TestCase):
 
     def tearDown(self):
         ops.SO_PATH, ops._lib, verdicts, held, tf = self._saved
-        ops._VERDICTS.clear(); ops._VERDICTS.update(verdicts); del ops.HELD[:]; ops.HELD.extend(held)
+        ops._VERDICTS.clear()
+        ops._VERDICTS.update(verdicts)
+        del ops.HELD[:]
+        ops.HELD.extend(held)
         if tf is None:
             sys.modules.pop("tensorflow", None)
         else:
@@ -76,7 +75,7 @@ class _State(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _copy(self, sums_text):
-        """A copy of the shipped library in a directory of its own, with the given SHA256SUMS text beside it (None: no SHA256SUMS)."""
+        """Copy the op library into a new directory with optional SHA256SUMS text."""
         d = tempfile.mkdtemp(dir=self.tmp)
         so = os.path.join(d, "edm_ops.so")
         shutil.copyfile(ops.SO_PATH, so)
@@ -95,18 +94,25 @@ class TestTree(_State):
             sums = os.path.join(os.path.dirname(p), "SHA256SUMS")
             self.assertTrue(os.path.isfile(sums), f"{os.path.relpath(p, PKG)}: no SHA256SUMS in its directory")
             listed = _read_sums(sums)
-            self.assertIn(os.path.basename(p), listed, f"{os.path.relpath(p, PKG)}: not listed in {os.path.relpath(sums, PKG)}")
-            self.assertEqual(_sha(p), listed[os.path.basename(p)], f"{os.path.relpath(p, PKG)}: sha256 differs from {os.path.relpath(sums, PKG)}")
+            self.assertIn(
+                os.path.basename(p), listed, f"{os.path.relpath(p, PKG)}: not listed in {os.path.relpath(sums, PKG)}"
+            )
+            self.assertEqual(
+                _sha(p),
+                listed[os.path.basename(p)],
+                f"{os.path.relpath(p, PKG)}: sha256 differs from {os.path.relpath(sums, PKG)}",
+            )
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             refused = [(os.path.relpath(p, PKG), ops.sums_refusal(p)) for p in bins if ops.sums_refusal(p) is not None]
-        self.assertEqual(refused, []); self.assertEqual(err.getvalue(), "")                          # the loader's reading: nothing shipped is refused
+        self.assertEqual(refused, [])
+        self.assertEqual(err.getvalue(), "")
         self.assertEqual(ops.HELD, [(os.path.relpath(p, PKG).replace(os.sep, "/"), _sha(p)[:16]) for p in bins])
 
     def test_the_sums_line_and_build_json_name_the_same_library(self):
         listed = _read_sums(ops.SUMS_PATH)
         self.assertEqual(list(listed), ["edm_ops.so"])
-        self.assertEqual(listed["edm_ops.so"], ops.build_info()["object"]["sha256"])                  # build.sh writes both from the one object
+        self.assertEqual(listed["edm_ops.so"], ops.build_info()["object"]["sha256"])
 
 
 class TestRule(_State):
@@ -116,31 +122,44 @@ class TestRule(_State):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             lib = ops.load()
-        self.assertEqual(lib, ("module", so)); self.assertEqual(self.loaded, [so])                  # tf.load_op_library reached once, with the file
-        self.assertEqual(err.getvalue(), ""); self.assertEqual(ops.HELD, [(so, _sha(so)[:16])])
+        self.assertEqual(lib, ("module", so))
+        self.assertEqual(self.loaded, [so])
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(ops.HELD, [(so, _sha(so)[:16])])
 
     def test_zeroed_digest_is_refused_by_name_and_nothing_is_loaded(self):
         so = self._copy("%s  edm_ops.so\n" % ZERO)
         ops.SO_PATH = so
-        why = "sha256 %s != %s %s" % (_sha(so)[:16], os.path.join(os.path.dirname(so), "SHA256SUMS"), ZERO[:16])
+        why = "checksum %s does not match %s, which lists %s" % (
+            _sha(so)[:16],
+            os.path.join(os.path.dirname(so), "SHA256SUMS"),
+            ZERO[:16],
+        )
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(FileNotFoundError) as cm:
                 ops.load()
-            self.assertEqual(ops.sums_refusal(so), why)                                                 # one verdict per path: no second hash, no second line
-        self.assertIn("is not the shipped library (%s)" % why, str(cm.exception)); self.assertIn("build.sh", str(cm.exception))
-        self.assertEqual(err.getvalue(), "[enformer-deepmind-opt] SHA256SUMS: refused %s: %s\n" % (so, why))
-        self.assertEqual(self.loaded, []); self.assertIsNone(ops._lib); self.assertEqual(ops.HELD, [])
+            self.assertEqual(ops.sums_refusal(so), why)
+        self.assertIn("could not be verified (%s)" % why, str(cm.exception))
+        self.assertIn("build.sh", str(cm.exception))
+        self.assertEqual(err.getvalue(), "[enformer-deepmind-opt] SHA256SUMS check failed for %s: %s\n" % (so, why))
+        self.assertEqual(self.loaded, [])
+        self.assertIsNone(ops._lib)
+        self.assertEqual(ops.HELD, [])
 
     def test_altered_bytes_are_refused(self):
         so = self._copy("%s  edm_ops.so\n" % _sha(ops.SO_PATH))
         with open(so, "r+b") as f:
-            f.seek(64); b = f.read(1); f.seek(64); f.write(bytes([b[0] ^ 1]))                            # one bit of the copy flipped after its line was written
+            f.seek(64)
+            b = f.read(1)
+            f.seek(64)
+            f.write(bytes([b[0] ^ 1]))
         ops.SO_PATH = so
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(FileNotFoundError):
                 ops.load()
-        self.assertTrue(ops.sums_refusal(so).startswith("sha256 %s != " % _sha(so)[:16])); self.assertEqual(self.loaded, [])
+        self.assertTrue(ops.sums_refusal(so).startswith("checksum %s does not match " % _sha(so)[:16]))
+        self.assertEqual(self.loaded, [])
 
     def test_unlisted_library_is_refused(self):
         so = self._copy("%s  other.so\n" % _sha(ops.SO_PATH))
@@ -150,7 +169,8 @@ class TestRule(_State):
             with self.assertRaises(FileNotFoundError):
                 ops.load()
         self.assertEqual(ops.sums_refusal(so), "not listed in %s" % os.path.join(os.path.dirname(so), "SHA256SUMS"))
-        self.assertIn("refused %s: not listed in " % so, err.getvalue()); self.assertEqual(self.loaded, [])
+        self.assertIn("check failed for %s: not listed in " % so, err.getvalue())
+        self.assertEqual(self.loaded, [])
 
     def test_no_sha256sums_is_refused(self):
         so = self._copy(None)
@@ -158,7 +178,8 @@ class TestRule(_State):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(FileNotFoundError):
                 ops.load()
-        self.assertEqual(ops.sums_refusal(so), "no SHA256SUMS in its directory lists it"); self.assertEqual(self.loaded, [])
+        self.assertEqual(ops.sums_refusal(so), "no SHA256SUMS file in its directory")
+        self.assertEqual(self.loaded, [])
 
     def test_absent_library_is_the_same_refusal_class(self):
         ops.SO_PATH = os.path.join(self.tmp, "nowhere", "edm_ops.so")
@@ -170,7 +191,15 @@ class TestRule(_State):
         so = self._copy("%s  edm_ops.so\n" % _sha(ops.SO_PATH))
         with contextlib.redirect_stderr(io.StringIO()):
             why = ops.sums_refusal(so, data=b"in-hand")
-        self.assertEqual(why, "sha256 %s != %s %s" % (hashlib.sha256(b"in-hand").hexdigest()[:16], os.path.join(os.path.dirname(so), "SHA256SUMS"), _sha(so)[:16]))
+        self.assertEqual(
+            why,
+            "checksum %s does not match %s, which lists %s"
+            % (
+                hashlib.sha256(b"in-hand").hexdigest()[:16],
+                os.path.join(os.path.dirname(so), "SHA256SUMS"),
+                _sha(so)[:16],
+            ),
+        )
 
 
 class TestBuildScript(unittest.TestCase):

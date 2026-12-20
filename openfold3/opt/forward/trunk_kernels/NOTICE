@@ -8,14 +8,14 @@ This add-on contains:
     "Copyright 2026 AlQuraishi Laboratory") and AttentionPairBias._prep_bias (core/model/layers/attention_pair_bias.py, header "Copyright 2026 AlQuraishi
     Laboratory", "Copyright 2026 Advanced Micro Devices, Inc.", "Copyright 2021 DeepMind Technologies Limited"; Apache-2.0) for the non-cached half of those
     functions; a modified work of those statements, marked in the source.
-    of3t_hook/of3t_levers.py re-implements the body of OpenFold3's TemplateEmbedderAllAtom.forward (core/model/latent/template_module.py, header "Copyright 2026
+    of3t_hook/of3t_levers.py wraps OpenFold3's TemplatePairStack.forward (core/model/latent/template_module.py, header "Copyright 2026
     AlQuraishi Laboratory", "Copyright 2026 Advanced Micro Devices, Inc.", "Copyright 2025 NVIDIA Corporation", "Copyright 2021 DeepMind Technologies Limited";
-    Apache-2.0) for the template distinct-evaluation lever; that function is a modified copy and is marked as such in the source.
+    Apache-2.0) for the template distinct-evaluation lever.
   * config/stock_predict.yml — the `model_update` block is the same text as the fast-inference add-on's config/stock_predict.yml (opt/forward/fast_inference/, same
-    lineage); comments rewritten for this add-on. A configuration overlay over OpenFold3's configuration keys; no OpenFold3 text.
+    lineage); comments rewritten for this add-on. A configuration overlay over OpenFold3's configuration keys.
   * tests/inputs/query_7cnx_multimer_590tok.json, tests/inputs/query_leucine_zipper_68tok.json — byte-identical copies of OpenFold3 0.4.1's
     examples/example_inference_inputs/query_multimer.json and query_homomer.json (Apache-2.0, "Copyright 2026 AlQuraishi Laboratory" as printed in the upstream
     LICENSE; the JSON files carry no header), renamed by content; tests/inputs/SOURCES.md states the entries they describe.
-No OpenFold3 source file is copied into this directory; the two modules above replace OpenFold3 functions at import time (installed by of3t_hook/sitecustomize.py).
-Third-party software USED (not redistributed): OpenFold3 (Apache-2.0), NVIDIA cuEquivariance (cuequivariance-torch / -ops, their own licence; installed by the user),
-PyTorch (BSD-3), Triton (MIT), DeepSpeed (Apache-2.0; only referenced by the optional measuring tools).
+The two modules above replace OpenFold3 functions at import time (installed by of3t_hook/sitecustomize.py).
+Third-party software USED: OpenFold3 (Apache-2.0), NVIDIA cuEquivariance (cuequivariance-torch / -ops, their own licence; installed by the user),
+PyTorch (BSD-3), Triton (MIT), DeepSpeed (Apache-2.0).

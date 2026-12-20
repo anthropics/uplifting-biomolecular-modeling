@@ -1,7 +1,5 @@
-"""The gpn install probe (stack.gpn_install / gpn_gate): a VCS record at the pin, or modules byte-identical to the carried stock archive, both
-stand for the pinned commit (gpn=<commit8>, no uncertainty word); installed files that differ from the archive are another stock (refused);
-only an install with neither a commit record nor an archive to compare is NAMED gpn_commit=unrecorded(...). Fake distributions in a
-subprocess (a dist-info + package on sys.path, a tiny synthetic archive) — no network, no real gpn."""
+"""Test how `stack.gpn_install` and `gpn_gate` identify the installed gpn commit."""
+
 import hashlib
 import io
 import json
@@ -44,8 +42,17 @@ def _archive(tmp, files=FILES):
 
 
 def _pins(archive_path=None, sha=None):
-    return {"upstream": {"gpn": {"commit": PIN, "version": "0.9.0", "archive": "stock/gpn-6f28c81b.tar.gz", "package_dir": "src/gpn"}},
-            "archive": {"sha256": sha if sha is not None else (hashlib.sha256(open(archive_path, "rb").read()).hexdigest() if archive_path else None)}, "pins": {}}
+    return {
+        "upstream": {
+            "gpn": {"commit": PIN, "version": "0.9.0", "archive": "stock/gpn-6f28c81b.tar.gz", "package_dir": "src/gpn"}
+        },
+        "archive": {
+            "sha256": sha
+            if sha is not None
+            else (hashlib.sha256(open(archive_path, "rb").read()).hexdigest() if archive_path else None)
+        },
+        "pins": {},
+    }
 
 
 def _probe(site, pins, archive_path):
@@ -63,7 +70,13 @@ def _probe(site, pins, archive_path):
 
 def test_a_vcs_record_at_the_pin_is_the_commit(tmp_path):
     arch = _archive(str(tmp_path))
-    site = _site(str(tmp_path), {"url": "https://github.com/songlab-cal/gpn", "vcs_info": {"vcs": "git", "commit_id": PIN, "requested_revision": PIN}})
+    site = _site(
+        str(tmp_path),
+        {
+            "url": "https://github.com/songlab-cal/gpn",
+            "vcs_info": {"vcs": "git", "commit_id": PIN, "requested_revision": PIN},
+        },
+    )
     g = _probe(site, _pins(arch), arch)
     assert g["version"] == "0.9.0" and g["commit"] == PIN and g["route"] == "vcs"
     refusals, words = stack.gpn_gate(g, _pins(arch), PIN)
@@ -74,15 +87,16 @@ def test_a_vcs_record_at_the_pin_is_the_commit(tmp_path):
 
 def test_an_archive_install_byte_identical_to_the_stock_archive_is_the_commit(tmp_path):
     arch = _archive(str(tmp_path))
-    site = _site(str(tmp_path), {"url": "file:///w/model-opt-release/gpnstar/stock/gpn-6f28c81b.tar.gz", "archive_info": {"hash": "sha256=00"}})
+    site = _site(
+        str(tmp_path), {"url": "file:///w/gpnstar/stock/gpn-6f28c81b.tar.gz", "archive_info": {"hash": "sha256=00"}}
+    )
     g = _probe(site, _pins(arch), arch)
     assert g["commit"] == PIN and g["route"] == "archive", g
     assert g["archive"]["ok"] is True and g["archive"]["n_files"] == len(FILES)
     refusals, words = stack.gpn_gate(g, _pins(arch), PIN)
-    assert refusals == [] and words == [], (refusals, words)                      # no gpn_commit=unrecorded word
+    assert refusals == [] and words == [], (refusals, words)
     rep = {"word": "exact", "levers": ["devconst"], "gpn_commit8": g["commit"][:8], "words": words}
     assert " gpn=6f28c81b " in report.active_line(rep) and "unrecorded" not in report.active_line(rep)
-    # the same holds with no direct_url.json at all (a plain local install of the archive's tree)
     g2 = _probe(_site(str(tmp_path / "b"), None), _pins(arch), arch)
     assert g2["commit"] == PIN and g2["route"] == "archive"
 
@@ -94,18 +108,22 @@ def test_an_install_whose_files_differ_from_the_archive_is_refused(tmp_path):
     g = _probe(site, _pins(arch), arch)
     assert g["commit"] is None and g["route"] == "differs" and "gpn/star/model.py" in g["detail"], g
     refusals, words = stack.gpn_gate(g, _pins(arch), PIN)
-    assert len(refusals) == 1 and "differs from the stock archive" in refusals[0] and words == []
+    assert len(refusals) == 1 and "has modified or missing files" in refusals[0] and words == []
 
 
 def test_nothing_to_compare_is_named_not_refused(tmp_path):
     arch = _archive(str(tmp_path))
     site = _site(str(tmp_path), {"url": "file:///elsewhere/gpn.tar.gz", "archive_info": {}})
-    g = _probe(site, _pins(arch), str(tmp_path / "absent.tar.gz"))                 # the carried archive is not there to compare
-    assert g["commit"] is None and g["route"].startswith("archive_url:unshown:archive_absent"), g
+    g = _probe(site, _pins(arch), str(tmp_path / "absent.tar.gz"))
+    assert g["commit"] is None and g["route"].startswith("archive_url:unverified:archive_absent"), g
     refusals, words = stack.gpn_gate(g, _pins(arch), PIN)
     assert refusals == [] and len(words) == 1 and words[0].startswith("gpn_commit=unrecorded(")
-    g = _probe(site, _pins(arch, sha="0" * 64), arch)                                # the archive is there but off PINS archive.sha256
-    assert g["commit"] is None and "unshown:archive_sha256" in g["route"]
-    vcs_off = _probe(_site(str(tmp_path / "c"), {"url": "https://x", "vcs_info": {"vcs": "git", "commit_id": "1" * 40}}), _pins(arch), arch)
+    g = _probe(site, _pins(arch, sha="0" * 64), arch)  # Archive exists but fails the pinned SHA-256 check.
+    assert g["commit"] is None and "unverified:archive_sha256" in g["route"]
+    vcs_off = _probe(
+        _site(str(tmp_path / "c"), {"url": "https://x", "vcs_info": {"vcs": "git", "commit_id": "1" * 40}}),
+        _pins(arch),
+        arch,
+    )
     refusals, _ = stack.gpn_gate(vcs_off, _pins(arch), PIN)
-    assert len(refusals) == 1 and "the levers are written against" in refusals[0]
+    assert len(refusals) == 1 and "the optimizations require commit" in refusals[0]

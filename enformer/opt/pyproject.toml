@@ -1,8 +1,4 @@
-# enformer_opt — the Enformer exact kit as a package. Install editable from this directory (`pip install -e enformer/opt`, or `bash run.sh install`):
-# the vendored kernels (forward/enformer_kit/: the kit modules; forward/bin/, forward/classes/: the prebuilt extension objects) are resolved from the
-# package's own location, so the install must stay editable. No install-time dependency on the upstream package (enformer-pytorch, stock/PINS.json):
-# its version is checked at activation. The build backend is setuptools plus one step that ships enformer_opt_autoload.pth at the wheel root, which
-# is what makes `ENFORMER_OPT=exact` engage the kit without code changes (enformer_opt/_autoload.py).
+# Enformer optimization kit. Install in editable mode, since bundled kernels are loaded from the source tree.
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "_build_backend"
@@ -11,16 +7,16 @@ backend-path = ["."]
 [project]
 name = "enformer_opt"
 dynamic = ["version"]
-description = "Enformer inference optimizations: one exact mode, engaged by ENFORMER_OPT=exact or enformer_opt.enable()"
+description = "Faster GPU inference for enformer-pytorch"
 requires-python = ">=3.10"
-classifiers = ["Private :: Do Not Upload"]        # not for PyPI: the index rejects uploads carrying this classifier
+classifiers = ["Private :: Do Not Upload"]  # PyPI rejects uploads with this classifier.
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest"]                                    # the package's CPU tests (opt/enformer_opt/tests; no GPU, no upstream needed)
+test = ["pytest"]
 
 [project.scripts]
-enformer-opt = "enformer_opt.__main__:main"        # `enformer-opt check` == `python -m enformer_opt check`
+enformer-opt = "enformer_opt.__main__:main"
 
 [tool.setuptools]
 packages = ["enformer_opt", "enformer_opt.tests"]

@@ -1,45 +1,27 @@
-"""Item-boundary census — where an item's wall goes OUTSIDE the model forward, one line per item on every kit line (rank 0):
+"""Per-item timing of upstream's inference loop, and the `prefetch` optimization.
 
-    [opendde-opt] ITEM item=<name> n=<k> seed_s= feat_s= prep_s= predict_s= dump_s= cleanup_s= other_s= loop_s= outside_s=
+Wraps upstream's item-loop functions in runner/inference.py to measure each item's time spent
+outside the model forward.
 
-Timing only (no argument, return value or tensor is touched), the boundaries are the pinned upstream's own item-loop callables in
-``runner/inference.py`` ``_infer_predict_impl`` (:1583-1897): ``seed_s`` = ``seed_everything`` (the per-item RNG reset, :1683-1690; the per-seed
-one, :1644-1651, accrues to the first item); ``feat_s`` = ``_next_inference_batch_synchronized`` (:217 — the DataLoader's ``next``: with upstream's
-default ``num_workers=0`` the item is FEATURISED HERE, serially, in the loop: JSON entities, CCD / RDKit conformers, tokenisation, MSA
-features); ``prep_s`` = ``_prepare_inference_batch`` + ``_prepare_prediction_batch`` (:197, :1519 — configs update); ``predict_s`` =
-``InferenceRunner.predict`` (the PHASE line's total: H2D feature transfer + the forward); ``dump_s`` = ``DataDumper.dump`` as the loop sees it
-(the stock writer's whole wall, or under ``writer_overlap`` the host copy + hand-off); ``cleanup_s`` = ``_cleanup_batch_synchronized`` (:764 —
-``gc.collect`` + ``torch.cuda.empty_cache`` after every item) + the per-seed ``cleanup_device_memory`` calls (:1653, :1870); ``loop_s`` = wall
-from the previous item's cleanup end (item 1: from the dataloader iterator's creation) to this item's cleanup end; ``other_s`` = ``loop_s``
-minus the named parts (the Fold-CP no-op synchronisations, logging); ``outside_s`` = ``loop_s - predict_s``: the seconds of this item the
-GPU had no forward to run. The census is the input of the non-forward levers' decisions (writer_overlap; the featurisation prefetch below,
-since ``feat_s`` is material against ``predict_s``) and reads the same on both arms of an
-ablation. Installed through phase's one runner-module hook; standard library only.
-
-Lever ``prefetch`` (exact class; this module's second half): featurisation costs seconds per item (of the order of a tenth of the fast
-forward at mid sizes) — serial, in the loop, because upstream's DataLoader runs with ``num_workers=0``
-(``opendde/config/inference_defaults.py:22``; the ``opendde pred`` CLI has no option for it). The lever binds
-``runner.inference._create_inference_dataloader_synchronized`` (inference.py:291): when the configs carry upstream's default ``num_workers == 0``
-on a single-GPU run it sets ``configs.num_workers = 1`` before the DataLoader is built (``opendde/data/inference/infer_dataloader.py:143-149``), so
-ONE DataLoader worker featurises item k+1 (and k+2: torch's ``prefetch_factor=2``) while item k runs; the features are the dataset's own
-``__getitem__`` output handed over torch's worker queue (CPU tensors; the worker never touches the device), the loop's ``next()`` returns at
-once, and nothing of the forward changes. A caller's own ``num_workers`` (a JSON/config override) stands (aside by name); a row-sharded rank
-never carries the lever (modes.BIG_TP_DROP; tp.py refuses DataLoader workers on ranks) and a process inside an initialised process group of
-more than one rank steps aside by name; a one-item query steps aside (nothing to featurise ahead); and so does a run of two or more seed
-passes over a query with a ligand the featuriser embeds through RDKit (its process-global conformer generator continues across seeds in
-the stock loop and would restart in a worker forked per seed: ``PREFETCH aside reason=rdkit_rng_multiseed``). Byte identity: the featuriser
-DOES draw random numbers after the loop's per-item RNG reset (the reference conformers' rigid transform), so the worker replays that reset
-(upstream's own ``seed_everything``) right before it featurises each item — the second half below.
+`prefetch` raises num_workers from upstream's default of 0 to 1 so that a DataLoader worker
+featurizes the next items while the current one runs.
 """
+
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import functools
+import multiprocessing.connection
 import os
+import pickle
+import re
+import shutil
 import sys
 import time
 
 RUNNER_MODULE = "runner.inference"
-SITES = {                                                               # field -> module-level names of runner.inference whose calls accrue to it
+SITES = {  # Maps each timing field to the runner.inference functions timed for it.
     "seed": ("seed_everything",),
     "feat": ("_next_inference_batch_synchronized",),
     "prep": ("_prepare_inference_batch", "_prepare_prediction_batch"),
@@ -60,13 +42,14 @@ def _emit(line: str) -> None:
 def _prefix() -> str:
     try:
         from .report import PREFIX
+
         return PREFIX
     except Exception:  # noqa: BLE001
         return "[opendde-opt]"
 
 
 def _flush_line() -> None:
-    """Print the pending item's line (called at the point the loop moves on: the next featurisation, the iterator's end, or close)."""
+    """Record the pending item's timings and reset the accumulators."""
     if not _ST["pending"]:
         return
     now = time.perf_counter()
@@ -82,8 +65,12 @@ def _flush_line() -> None:
         tot[k] = tot.get(k, 0.0) + v
     tot["loop"] = tot.get("loop", 0.0) + loop
     tot["outside"] = tot.get("outside", 0.0) + outside
-    _emit(f"{_prefix()} ITEM item={_ST['item']} n={_ST['n']} seed_s={_ACC['seed']:.3f} feat_s={_ACC['feat']:.3f} prep_s={_ACC['prep']:.3f} "
-          f"predict_s={_ACC['predict']:.3f} dump_s={_ACC['dump']:.3f} cleanup_s={_ACC['cleanup']:.3f} other_s={other:.3f} loop_s={loop:.3f} outside_s={outside:.3f}")
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        _emit(
+            f"{_prefix()} ITEM item={_ST['item']} n={_ST['n']} seed_s={_ACC['seed']:.3f} feat_s={_ACC['feat']:.3f} "
+            f"prep_s={_ACC['prep']:.3f} predict_s={_ACC['predict']:.3f} dump_s={_ACC['dump']:.3f} "
+            f"cleanup_s={_ACC['cleanup']:.3f} other_s={other:.3f} loop_s={loop:.3f} outside_s={outside:.3f}"
+        )
     _ST["t_prev"] = _ST.get("t_end_cleanup") or now
     _ST["pending"] = False
     _ST["item"] = None
@@ -98,12 +85,12 @@ _DEPTH = {k: 0 for k in SITES}
 def _timed(fn, field: str):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        if field in ("seed", "feat", "iter"):                        # the loop moved on (next item's RNG reset / fetch, next seed): the previous item's line is complete
+        if field in ("seed", "feat", "iter"):  # A new item or seed has started, so the previous item is complete.
             _flush_line()
-        outer = _DEPTH[field] == 0                                   # nested calls of one field (cleanup_device_memory inside _cleanup_batch_synchronized) count once
+        outer = _DEPTH[field] == 0  # Nested calls of the same field are timed once.
         t0 = time.perf_counter()
         if _ST["t_prev"] is None:
-            _ST["t_prev"] = t0                                       # item 1's loop starts at the first loop callable of the run
+            _ST["t_prev"] = t0
         _DEPTH[field] += 1
         try:
             return fn(*args, **kwargs)
@@ -114,12 +101,13 @@ def _timed(fn, field: str):
                 _ACC[field] += t1 - t0
                 if field == "cleanup" and _ST["pending"]:
                     _ST["t_end_cleanup"] = t1
+
     setattr(wrapper, MARK, field)
     return wrapper
 
 
 def _wrap_predict(fn):
-    @functools.wraps(fn)                                             # carries phase's mark when phase wrapped first (no double PHASE wrap either way)
+    @functools.wraps(fn)
     def predict(self, data, *args, **kwargs):
         try:
             _ST["item"] = str(data.get("sample_name", "unknown"))
@@ -132,18 +120,20 @@ def _wrap_predict(fn):
             return fn(self, data, *args, **kwargs)
         finally:
             _ACC["predict"] += time.perf_counter() - t0
+
     predict.__dict__[MARK] = "predict"
     return predict
 
 
 def _wrap_dump(fn):
-    @functools.wraps(fn)                                             # carries writer_overlap's mark when it wrapped first (its bind sees the mark and does not re-wrap)
+    @functools.wraps(fn)
     def dump(self, *args, **kwargs):
         t0 = time.perf_counter()
         try:
             return fn(self, *args, **kwargs)
         finally:
             _ACC["dump"] += time.perf_counter() - t0
+
     dump.__dict__[MARK] = "dump"
     return dump
 
@@ -151,11 +141,19 @@ def _wrap_dump(fn):
 def _wrap_close(fn):
     @functools.wraps(fn)
     def close(self, *args, **kwargs):
-        _flush_line()                                                # the last item's line (its cleanup ran; nothing follows it in the loop)
+        _flush_line()
         tot = STATS["totals"]
-        if STATS["lines"]:
-            _emit(f"{_prefix()} ITEMS n={STATS['lines']} " + " ".join(f"{k}_s={tot.get(k, 0.0):.3f}" for k in ("seed", "feat", "prep", "predict", "dump", "cleanup", "loop", "outside")))
+        if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+            if STATS["lines"]:
+                _emit(
+                    f"{_prefix()} ITEMS n={STATS['lines']} "
+                    + " ".join(
+                        f"{k}_s={tot.get(k, 0.0):.3f}"
+                        for k in ("seed", "feat", "prep", "predict", "dump", "cleanup", "loop", "outside")
+                    )
+                )
         return fn(self, *args, **kwargs)
+
     close.__dict__[MARK] = "close"
     return close
 
@@ -189,16 +187,17 @@ def _bind(module) -> None:
 
 
 def install() -> str:
-    """Arm the census (idempotent): bind now when ``runner.inference`` is imported, else at its import through phase's hook."""
+    """Install the per-item timing hooks, now or when runner.inference is imported."""
     if STATS["installed"]:
         return "installed"
     from . import phase
+
     STATS["armed"] = True
     return phase.on_runner_module(_bind)
 
 
 def _reset() -> None:
-    """Test hook: unbind, clear (the census and the prefetch lever)."""
+    """Remove all hooks and clear the timing and prefetch state."""
     _reset_prefetch()
     mod = sys.modules.get(RUNNER_MODULE)
     for name, orig in list(_ST["orig"].items()):
@@ -216,12 +215,14 @@ def _reset() -> None:
     _ST["orig"].clear()
     try:
         from . import phase
+
         if _bind in phase._SUBSCRIBERS:
             phase._SUBSCRIBERS.remove(_bind)
     except Exception:  # noqa: BLE001
         pass
     STATS.update(installed=False, armed=False, items=0, lines=0)
-    STATS["missing"].clear(); STATS["totals"].clear()
+    STATS["missing"].clear()
+    STATS["totals"].clear()
     _ST.update(t_prev=None, item=None, n=0, pending=False, t_end_cleanup=None)
     for k in _ACC:
         _ACC[k] = 0.0
@@ -230,26 +231,45 @@ def _reset() -> None:
 
 
 def kit_stats() -> dict:
-    return {"installed": STATS["installed"], "items": STATS["items"], "lines": STATS["lines"], "missing": list(STATS["missing"]),
-            "totals": {k: round(v, 3) for k, v in STATS["totals"].items()}}
+    return {
+        "installed": STATS["installed"],
+        "items": STATS["items"],
+        "lines": STATS["lines"],
+        "missing": list(STATS["missing"]),
+        "totals": {k: round(v, 3) for k, v in STATS["totals"].items()},
+    }
 
 
-# ------------------------------------------------------------------------------------------------------------------------------------------
-# lever `prefetch`: one DataLoader worker featurises the next item while this one runs (upstream's own DataLoader, num_workers 0 -> 1)
+# The `prefetch` optimization.
 LEVER = "prefetch"
-CREATE_SITE = "_create_inference_dataloader_synchronized"              # runner/inference.py:291 — builds the DataLoader from configs (infer_dataloader.py:143-149 reads configs.num_workers)
-WORKERS = 1                                                             # one worker: items are featurised in order, one at a time, ahead of the loop
+CREATE_SITE = "_create_inference_dataloader_synchronized"
+WORKERS = 1  # A single worker featurizes items in order, one at a time.
 PMARK = "_opendde_opt_prefetch"
-SEED_SITE = "seed_everything"                                           # runner/inference.py:63 imports it (opendde/utils/seed.py:10); the loop's per-item RNG reset (:1683-1690)
-DATASET = ("opendde.data.inference.infer_dataloader", "InferenceDataset")   # __getitem__ (:338) featurises one item — in the worker process under this lever
-PSTATS = {"installed": False, "armed": False, "calls": 0, "engaged": 0, "workers": 0, "aside": {}, "missing": [], "errors": 0, "reseeds": 0, "relayed": 0}
+SEED_SITE = "seed_everything"
+DATASET = ("opendde.data.inference.infer_dataloader", "InferenceDataset")
+PSTATS = {
+    "installed": False,
+    "armed": False,
+    "calls": 0,
+    "engaged": 0,
+    "workers": 0,
+    "aside": {},
+    "missing": [],
+    "errors": 0,
+    "reseeds": 0,
+    "relayed": 0,
+}
 _PST = {"orig": None, "module": None, "orig_seed": None, "orig_getitem": None, "dataset_cls": None}
-_SEED = {"seed": None, "deterministic": False}                          # the loop's last RNG reset (recorded in the parent; a forked worker inherits it)
-NEXT_SITE = "_next_inference_batch_synchronized"                        # runner/inference.py:217 — the loop's next(): the parent folds the worker's relayed counters here
-RELAY = (("opendde_opt.bondmask", "dropped"), ("opendde_opt.bondmask", "bytes_dropped"), ("opendde_opt.bondmask", "missing"))
-# ^ the house counters that tick INSIDE featurisation (drop_bond_mask's, featurizer.py get_mask_features): under this lever they tick in the worker
-#   process, so the worker adds its per-item deltas to a shared-memory array created before the fork and the parent folds them into its own
-#   books at every next() — the ran-or-refuse accounting (ran.COUNTERS) reads the parent's books as on the stock loader.
+# The loop's last seed_everything arguments, inherited by forked workers.
+_SEED = {"seed": None, "deterministic": False}
+NEXT_SITE = "_next_inference_batch_synchronized"
+RELAY = (
+    ("opendde_opt.bondmask", "dropped"),
+    ("opendde_opt.bondmask", "bytes_dropped"),
+    ("opendde_opt.bondmask", "missing"),
+)
+# State for copying the `RELAY` counters back from the worker through shared memory.
+# The shared array must exist before the DataLoader forks its worker, or counts are lost.
 _RELAY = {"shm": None, "folded": None, "orig_next": None}
 
 
@@ -259,7 +279,7 @@ def _p_emit(line: str) -> None:
 
 def _p_aside(reason: str) -> None:
     PSTATS["aside"][reason] = PSTATS["aside"].get(reason, 0) + 1
-    _p_emit(f"PREFETCH aside reason={reason} (upstream's DataLoader as configured: num_workers unchanged)")
+    _p_emit(f"PREFETCH aside reason={reason} (using OpenDDE's DataLoader as configured, num_workers unchanged)")
 
 
 def _world() -> int:
@@ -273,7 +293,8 @@ def _world() -> int:
 
 
 def _record_seed(orig):
-    """runner.inference.seed_everything, recording the loop's (seed, deterministic) before running it: the worker replays exactly this reset."""
+    """Wrap seed_everything to record its arguments for replay in the worker."""
+
     @functools.wraps(orig)
     def wrapper(*args, **kwargs):
         try:
@@ -283,20 +304,23 @@ def _record_seed(orig):
         except Exception:  # noqa: BLE001
             pass
         return orig(*args, **kwargs)
+
     setattr(wrapper, PMARK, True)
     return wrapper
 
 
 def _reseed(seed: int, deterministic: bool) -> None:
-    """The loop's RNG reset, in this (worker) process: upstream's own seed_everything when importable, else its three host seeds."""
+    """Replay the loop's RNG reset in this worker process."""
     fn = getattr(sys.modules.get("opendde.utils.seed"), "seed_everything", None)
     if fn is not None:
         try:
             fn(seed=seed, deterministic=deterministic)
             return
-        except Exception:  # noqa: BLE001 — a CUDA switch refusing in a forked child: the host RNGs are what featurisation reads
+        except Exception:  # noqa: BLE001
+            # CUDA calls may raise in a forked worker, but featurization only needs the host RNGs.
             pass
     import random
+
     random.seed(seed)
     np = sys.modules.get("numpy")
     if np is not None:
@@ -317,7 +341,7 @@ def _relay_read(i: int):
 
 
 def _relay_fold() -> int:
-    """Parent side: add the worker's counter deltas accumulated in shared memory since the last fold into this process's books."""
+    """Add the worker's counter deltas from shared memory to this process's counters."""
     shm, folded = _RELAY["shm"], _RELAY["folded"]
     if shm is None or folded is None:
         return 0
@@ -333,7 +357,8 @@ def _relay_fold() -> int:
                 st = getattr(m, "STATS", None) if m is not None else None
                 if isinstance(st, dict):
                     st[key] = int(st.get(key) or 0) + d
-                    folded[i] = v; moved += d
+                    folded[i] = v
+                    moved += d
     except Exception:  # noqa: BLE001
         PSTATS["errors"] += 1
     PSTATS["relayed"] += moved
@@ -347,18 +372,22 @@ def _wrap_next(orig):
             return orig(*args, **kwargs)
         finally:
             _relay_fold()
+
     setattr(wrapper, PMARK, True)
     return wrapper
 
 
 def _getitem_replayed(orig):
-    """InferenceDataset.__getitem__: in a DataLoader worker, the loop's per-item RNG reset is replayed right before the item is featurised —
-    the stock loop featurises inside next() immediately after seed_everything(seed), so the featuriser's random draws (the reference
-    conformers' random rigid transform, featurizer.py:369; covalent leaving groups) read the same RNG state here as there: the same features."""
+    """Wrap __getitem__ to replay the loop's RNG reset in a DataLoader worker.
+
+    Featurization draws random numbers, so this keeps features the same as upstream's.
+    """
+
     @functools.wraps(orig)
     def __getitem__(self, index):
         try:
             import torch.utils.data as _tud
+
             wi = _tud.get_worker_info()
         except Exception:  # noqa: BLE001
             wi = None
@@ -366,7 +395,7 @@ def _getitem_replayed(orig):
             return orig(self, index)
         if _SEED["seed"] is not None:
             _reseed(_SEED["seed"], _SEED["deterministic"])
-            PSTATS["reseeds"] += 1                                   # counted in the worker's copy (the parent reads its own 0: by design)
+            PSTATS["reseeds"] += 1
         before = [_relay_read(i) for i in range(len(RELAY))]
         try:
             return orig(self, index)
@@ -381,24 +410,19 @@ def _getitem_replayed(orig):
                                 shm[i] += a - b
                 except Exception:  # noqa: BLE001
                     pass
+
     setattr(__getitem__, PMARK, True)
     return __getitem__
 
 
 RDKIT_ASIDE = "rdkit_rng_multiseed"
-# ^ upstream builds ONE DataLoader per process (runner/inference.py:1622) and a fresh iterator — under this lever a freshly forked worker — for
-#   every seed of the run (:1642-1672). A ligand given as a SMILES string is embedded by RDKit (json_parser.py:510-559, AllChem.EmbedMolecule with
-#   no seed: RDKit's process-global generator, which upstream's seed_everything does not touch), so in the stock loop the second seed's
-#   conformers continue the generator's sequence where the first seed's left it, while a worker forked from the parent (which never featurises)
-#   would start the sequence again. The lever therefore steps aside by name when the run makes two or more seed passes AND a job carries a
-#   ligand the featuriser does not build from CCD atoms: upstream's in-loop featurisation, identical bytes. One seed pass (any ligands) and
-#   CCD-only queries (any seeds) are unaffected: one worker featurises the items in the loop's order from the parent's generator state.
 
 
 def _seed_passes(configs, items) -> int:
-    """How many per-seed passes upstream's loop makes over the DataLoader (runner/inference.py:1606-1615: the union of the jobs' seeds — the
-    command line's ``--seeds`` for every job, else each job's ``modelSeeds``, else one drawn default per job, :870-892) — counted here WITHOUT
-    drawing anything (a job without seeds counts as one distinct pass)."""
+    """Count upstream's passes over the inputs, one per distinct seed.
+
+    Follows runner/inference.py:1606-1615. A job without seeds counts as one pass, as in lines 870-892.
+    """
     cli = getattr(configs, "seeds", None)
     try:
         cli = [int(x) for x in cli] if cli else []
@@ -420,9 +444,10 @@ def _seed_passes(configs, items) -> int:
 
 
 def _rdkit_ligand_jobs(items) -> int:
-    """Jobs with a ligand entity the featuriser builds through RDKit rather than from CCD atoms (json_parser.py:600-628: a ``ligand`` string
-    that does not start with ``CCD_`` — a SMILES, embedded on RDKit's process-global generator, :531; ``FILE_`` ligands are counted too,
-    conservatively). Ions, polymers and their CCD modifications draw nothing from that generator."""
+    """Count jobs with a ligand built by RDKit rather than from CCD atoms.
+
+    Follows json_parser.py:600-628.
+    """
     n = 0
     for job in (items or []):
         seqs = job.get("sequences") if isinstance(job, dict) else None
@@ -435,27 +460,100 @@ def _rdkit_ligand_jobs(items) -> int:
     return n
 
 
+_EMBEDDED_BY_WORKERS = []  # SMILES embedded by a DataLoader worker but not by the main process.
+
+
+def _smiles(items) -> list:
+    ligands = [entity.get("ligand") or {} for job in items or () for entity in job.get("sequences") or ()]
+    return [
+        x
+        for x in (ligand.get("ligand") for ligand in ligands)
+        if isinstance(x, str) and not x.startswith(("CCD_", "FILE_"))
+    ]
+
+
+def _catch_up_with_workers() -> None:
+    """Re-embed worker-embedded SMILES so RDKit's RNG matches upstream's."""
+    from opendde.data.inference.json_parser import smiles_to_atom_info
+
+    while _EMBEDDED_BY_WORKERS:
+        # The worker already reported any error for this SMILES, so ignore it here.
+        with contextlib.suppress(Exception):
+            smiles_to_atom_info(_EMBEDDED_BY_WORKERS.pop(0))
+
+
+class _ByValue:
+    """Sends an item through the loader's pipe instead of shared memory."""
+
+    def __init__(self, item):
+        self.data = pickle.dumps(item, pickle.HIGHEST_PROTOCOL)
+
+    def __reduce__(self):
+        return pickle.loads, (self.data,)
+
+
+def _tensors(x) -> list:
+    if isinstance(x, (dict, list, tuple)):
+        return [t for part in (x.values() if isinstance(x, dict) else x) for t in _tensors(part)]
+    # Touching a BondMask's storage would build it.
+    return [x] if hasattr(x, "untyped_storage") and type(x).__name__ != "BondMask" else []
+
+
+def _hand_over(collate, items):
+    """Collate items, sending tensors through /dev/shm if they fit.
+
+    Docker's default /dev/shm has 64 MB.
+    """
+    tensors = _tensors(batch := collate(items))
+    size = sum(t.untyped_storage().nbytes() for t in tensors)
+    with contextlib.suppress(OSError), contextlib.ExitStack() as undo:
+        # Sharing needs a socket in TMPDIR. If that is full or its path too long, the loader would wait forever.
+        multiprocessing.connection.Listener().close()
+        if size > shutil.disk_usage("/dev/shm").free / 32:  # Space is tight, so stop other jobs from counting on it.
+            undo.callback(os.close, lock := os.open("/dev/shm", os.O_RDONLY))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Raises if another job holds the lock.
+        # Leave half of the free space in /dev/shm for other jobs.
+        if size <= shutil.disk_usage("/dev/shm").free / 2:
+            for t in tensors:
+                t.share_memory_()  # Move tensors to shared memory now, before /dev/shm can fill up.
+            return batch
+    return _ByValue(batch)
+
+
 def _wrap_create(orig):
+    from . import stack
+
     @functools.wraps(orig)
     def wrapper(configs, *args, **kwargs):
+        engaged = PSTATS["engaged"]
         PSTATS["calls"] += 1
         try:
             nw = getattr(configs, "num_workers", None)
             items = args[0] if args else kwargs.get("inputs")
             n_items = len(items) if hasattr(items, "__len__") else None
+            if _EMBEDDED_BY_WORKERS and _smiles(items):
+                _catch_up_with_workers()
             if nw is None:
                 _p_aside("configs_without_num_workers")
             elif n_items is not None and n_items < 2:
-                _p_aside(f"single_item_query")                       # one item: nothing to featurise ahead of it — upstream's in-loop featurisation, no worker process
+                _p_aside(f"single_item_query")
             elif int(nw) != 0:
                 _p_aside(f"num_workers={int(nw)}_set_by_the_caller")
             elif _world() > 1:
                 _p_aside(f"process_group_of_{_world()}_ranks")
             elif _seed_passes(configs, items) >= 2 and _rdkit_ligand_jobs(items):
-                _p_aside(RDKIT_ASIDE)                                # two or more seed passes AND a ligand embedded by RDKit: a worker re-forked per seed would restart
-                                                                     # RDKit's conformer sequence the stock loop continues across seeds — upstream's in-loop featurisation
+                # Forking a new worker for each seed would restart RDKit's RNG and change the conformers.
+                _p_aside(RDKIT_ASIDE)
+            elif stack.status().get("mode") == "exact" and (
+                "sfp_draw" in PSTATS["aside"] or re.search(r"'(CCD\w*_SFP|SFP')", str(items))
+            ):
+                # A worker would draw different random numbers than upstream for CCD component SFP.
+                _p_aside("sfp_draw")
+            elif not os.path.isdir("/dev/shm") or shutil.disk_usage("/dev/shm").free < 1 << 20:
+                # The worker's queues need /dev/shm for their locks, even when tensors go through the pipe.
+                _p_aside("too_little_shared_memory")
             elif _PST["orig_seed"] is None or _PST["orig_getitem"] is None:
-                _p_aside("rng_replay_unbound")                       # without the worker-side RNG replay the features would differ from the loop's: upstream's loader stands
+                _p_aside("rng_replay_unbound")  # Without the RNG replay, features would differ from upstream's.
             else:
                 configs.num_workers = WORKERS
                 if int(getattr(configs, "num_workers", 0)) != WORKERS:
@@ -463,13 +561,29 @@ def _wrap_create(orig):
                 else:
                     if _RELAY["shm"] is None:
                         import multiprocessing as _mp
+
                         _RELAY["shm"], _RELAY["folded"] = _mp.Array("q", len(RELAY), lock=True), [0] * len(RELAY)
-                    PSTATS["engaged"] += 1; PSTATS["workers"] = WORKERS
-                    _p_emit(f"PREFETCH dataloader num_workers=0->{WORKERS} (one worker process featurises the next item while this one runs; torch prefetch_factor=2)")
-        except Exception as e:  # noqa: BLE001 — the lever's own bookkeeping never breaks the run: named, counted, upstream's path
+                    PSTATS["engaged"] += 1
+                    PSTATS["workers"] = WORKERS
+                    if stack.status().get("mode") == "exact" and _rdkit_ligand_jobs(items):
+                        _EMBEDDED_BY_WORKERS.extend(_smiles(items))
+                    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                        _p_emit(
+                            f"PREFETCH dataloader num_workers=0->{WORKERS} (one worker process featurizes the next "
+                            "input in advance, prefetch_factor=2)"
+                        )
+        except Exception as e:  # noqa: BLE001  # Count the error and fall back to upstream's loader.
             PSTATS["errors"] += 1
             _p_emit(f"PREFETCH aside reason=error:{type(e).__name__}:{e}")
-        return orig(configs, *args, **kwargs)
+        try:
+            loader = orig(configs, *args, **kwargs)
+            if PSTATS["engaged"] > engaged and hasattr(loader, "collate_fn"):
+                loader.collate_fn = functools.partial(_hand_over, loader.collate_fn)
+            return loader
+        finally:
+            if PSTATS["engaged"] > engaged:
+                configs.num_workers = 0  # Restore 0 so the next call doesn't mistake 1 for a user setting.
+
     setattr(wrapper, PMARK, True)
     return wrapper
 
@@ -508,10 +622,11 @@ def _bind_prefetch(module) -> None:
 
 
 def install_prefetch() -> str:
-    """Arm the prefetch lever (idempotent): bind now when ``runner.inference`` is imported, else at its import through phase's hook."""
+    """Install the prefetch hooks, now or when runner.inference is imported."""
     if PSTATS["installed"]:
         return "installed"
     from . import phase
+
     PSTATS["armed"] = True
     return phase.on_runner_module(_bind_prefetch)
 
@@ -522,26 +637,33 @@ def uninstall_prefetch() -> None:
         setattr(mod, CREATE_SITE, _PST["orig"])
     if mod is not None and _PST["orig_seed"] is not None and getattr(getattr(mod, SEED_SITE, None), PMARK, False):
         setattr(mod, SEED_SITE, _PST["orig_seed"])
-    if _PST["dataset_cls"] is not None and _PST["orig_getitem"] is not None and getattr(getattr(_PST["dataset_cls"], "__getitem__", None), PMARK, False):
+    if (
+        _PST["dataset_cls"] is not None
+        and _PST["orig_getitem"] is not None
+        and getattr(getattr(_PST["dataset_cls"], "__getitem__", None), PMARK, False)
+    ):
         _PST["dataset_cls"].__getitem__ = _PST["orig_getitem"]
     if mod is not None and _RELAY["orig_next"] is not None and getattr(getattr(mod, NEXT_SITE, None), PMARK, False):
         setattr(mod, NEXT_SITE, _RELAY["orig_next"])
     _RELAY.update(shm=None, folded=None, orig_next=None)
     try:
         from . import phase
+
         if _bind_prefetch in phase._SUBSCRIBERS:
             phase._SUBSCRIBERS.remove(_bind_prefetch)
     except Exception:  # noqa: BLE001
         pass
     _PST.update(orig=None, module=None, orig_seed=None, orig_getitem=None, dataset_cls=None)
-    PSTATS["installed"] = False; PSTATS["armed"] = False
+    PSTATS["installed"] = False
+    PSTATS["armed"] = False
 
 
 def _reset_prefetch() -> None:
     uninstall_prefetch()
     PSTATS.update(installed=False, armed=False, calls=0, engaged=0, workers=0, errors=0, reseeds=0, relayed=0)
     _SEED.update(seed=None, deterministic=False)
-    PSTATS["aside"].clear(); PSTATS["missing"].clear()
+    PSTATS["aside"].clear()
+    PSTATS["missing"].clear()
 
 
 def kit_stats_prefetch() -> dict:
@@ -553,10 +675,16 @@ def fallbacks_prefetch(planned) -> list:
     if LEVER not in (planned or ()):
         return []
     _relay_fold()
-    out = [f"prefetch: {m} not found on the installed upstream (items featurised in the loop)" for m in PSTATS["missing"]]
+    out = [
+        f"prefetch: {m} not found in the installed OpenDDE (inputs featurized in the main loop)"
+        for m in PSTATS["missing"]
+    ]
     if PSTATS["errors"]:
-        out.append(f"prefetch: {PSTATS['errors']} bookkeeping error(s) (items featurised in the loop)")
+        out.append(f"prefetch: {PSTATS['errors']} internal error(s) (inputs featurized in the main loop)")
     mod = _PST["module"]
     if PSTATS["installed"] and mod is not None and not getattr(getattr(mod, CREATE_SITE, None), PMARK, False):
-        out.append(f"prefetch: runner.inference.{CREATE_SITE} was re-bound after the lever without relaying to it")
+        out.append(
+            f"prefetch: runner.inference.{CREATE_SITE} was replaced after the optimization was installed, and the "
+            "replacement does not call it"
+        )
     return out

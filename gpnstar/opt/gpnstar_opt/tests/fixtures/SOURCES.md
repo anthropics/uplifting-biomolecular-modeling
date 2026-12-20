@@ -3,7 +3,7 @@
 `fixture_v100.npz` is a byte-identical copy of `tests/fixtures/hg38_chr6_31575665_31575793_multiz100way.npz` from upstream GPN
 (https://github.com/songlab-cal/gpn at commit `6f28c81bcbfe7d65cb6d8ece9ce88f87ca583791`, MIT, `Copyright (c) 2022 Song Lab @ Cal`;
 the member of that name inside `../../../../stock/gpn-6f28c81b.tar.gz`; licence text `../../../../third_party_licenses/gpn.MIT.txt`).
-Its digest is pinned in `../../ACCEL_MANIFEST.json`.
+Its digest is pinned in `../test_accel_tree.py`.
 
 Content, as upstream's `tests/fixtures/README.md` and `tests/fixtures/published_model_baseline.json` record it: the hg38 interval
 `chr6:31575665-31575793` (zero-based, half-open; 128 bp) of the 100-vertebrate whole-genome alignment, tokenised with the
@@ -17,5 +17,5 @@ freely usable for any purpose. For data use restrictions regarding the individua
 http://genome.ucsc.edu/goldenPath/credits.html."), with the human row replaced by the GRCh38 soft-masked primary assembly of
 Ensembl release 107.
 
-Use in this kit: `accel/inputs.py` tiles or crops these real alignment tokens into input batches for the identity self-check
-and the engage tests; inputs for other species counts are synthesised and labelled synthetic.
+Use in this kit: `accel/inputs.py` tiles or crops these real alignment tokens into input batches for
+the GPU tests; inputs for other species counts are synthesised and labelled synthetic.

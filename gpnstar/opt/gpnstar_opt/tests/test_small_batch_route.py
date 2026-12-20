@@ -1,5 +1,5 @@
-"""Small batches: B·L below stack.DEDUP_MIN_TOKENS is routed to unified K/V by rule through the levers' per-shape route table
-(reason=small_batch on the KV line); larger batches are left to the self-check. A fake state object stands in for the levers' state."""
+"""Test that batches with B * L below `DEDUP_MIN_TOKENS` are routed to unified K/V."""
+
 import sys
 import types
 
@@ -32,6 +32,7 @@ def _install_fake_core(monkeypatch, state):
     mod.core_model = lambda m: model
     monkeypatch.setitem(sys.modules, "gpnstar_opt.accel.patches", mod)
     import gpnstar_opt.accel as accel_pkg
+
     monkeypatch.setattr(accel_pkg, "patches", mod, raising=False)
     return model
 

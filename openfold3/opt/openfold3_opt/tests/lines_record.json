@@ -461,9 +461,7 @@
    "OF3T_PAIRCACHE",
    "OF3T_TRIMUL",
    "OF3T_TRIATT",
-   "OF3T_APB",
-   "OF3TP_TEMPL_FIX",
-   "OF3TP_TEMPL_INTERCHAIN"
+   "OF3T_APB"
   ],
   "conf_gate": null,
   "size_gate": null,

@@ -1,29 +1,10 @@
-"""Interpreter-start hook behind ``genie3_opt_autoload.pth`` — the env route ``GENIE3_OPT=<mode> genie3 generate …``.
+"""Startup hook, loaded from a .pth file, that applies GENIE3_OPT.
 
-The ``.pth`` file is GENERATED at build / install time by the in-tree build backend (``opt/_build_backend.py``, declared in
-``pyproject.toml``) and its one line is exactly ``import genie3_opt._autoload``: `site.py` runs it in every interpreter that starts
-with the package installed.  What the hook does at start-up is bounded and cheap: read ``GENIE3_OPT`` and ``GENIE3_OPT_AUTOLOAD``;
-when ``GENIE3_OPT`` is set, put a one-shot `importlib` meta-path finder in front of ``sys.meta_path``.  Nothing of torch, genie3
-or the rest of this package is imported at start-up.
-
-When the process later imports top-level ``genie3`` the finder fires ONCE and removes itself.  ``GENIE3_OPT=off`` (or empty): the
-import proceeds, the process is stock, untouched.  A kit mode named (``exact`` / ``fast`` / any other word: the design verb resolves
-it against the mode table) is SERVED OR REFUSED BY NAME — the stock import never proceeds under a kit mode's name:
-
-* the process is upstream's console script at its ``generate`` command (``genie3 generate -c <experiment.yaml> [--verbose] [--log-dir D]
-  [--num-devices N] [--shard-id K] [--num-shards M]``, src/genie3/cli.py): the kit's own ``design`` verb carries the mode — one line
-  ``[genie3-opt] NOTE env-route: …`` names the hand-over and the process is REPLACED (`os.execv`) by ``python -m genie3_opt design
-  --mode <m> <the same generate arguments>`` (`design_argv`: the design verb accepts upstream's generate flags under their own
-  spellings).  From there everything is the design verb's: the shared core's pin gate (statement one of `python -m genie3_opt`), the
-  activation report, the refusals by name (exit 3), the outputs in upstream's layout plus the kit's manifest, the exit code;
-* any other importer of ``genie3`` under a kit mode (upstream's ``run`` / ``evaluate`` / ``train`` / ``status`` commands, ``python -m
-  genie3.cli …``, a tool that imports the library): one line ``[genie3-opt] NOT ACTIVE: env-route: GENIE3_OPT=<mode> names a kit mode at
-  `<command>` … refused (exit 3)`` naming the two honest routes — ``GENIE3_OPT=off`` runs it as stock, ``GENIE3_OPT_AUTOLOAD=0`` disarms
-  the hook for a tool that imports genie3 on purpose — and the process ENDS with exit code 3 (codes.EXIT_NOT_ACTIVE) before anything of
-  upstream runs (`SystemExit` raised through the importer's ``import genie3``).
-
-``GENIE3_OPT_AUTOLOAD=0`` disarms the hook entirely (no finder, whatever ``GENIE3_OPT`` says).
+In any mode but `off`, `genie3 generate` is re-run as `genie3_opt design`, and some other genie3
+imports exit with an error. GENIE3_OPT_AUTOLOAD=0 disables this, but not the server allowlist in
+`gate_servers`.
 """
+
 from __future__ import annotations
 
 import importlib.abc
@@ -31,36 +12,32 @@ import os
 import sys
 from typing import List, Optional
 
-ENV_MODE, ENV_DISARM = "GENIE3_OPT", "GENIE3_OPT_AUTOLOAD"     # nothing of the package is imported here: at interpreter start sys.modules holds the top module and this one only
+ENV_MODE, ENV_DISARM = "GENIE3_OPT", "GENIE3_OPT_AUTOLOAD"
+ENV_GATED = "GENIE3_SERVERS_GATED"
 UPSTREAM = "genie3"
-UPSTREAM_SCRIPT, UPSTREAM_GENERATE = "genie3", "generate"      # upstream's console script (pyproject [project.scripts]: genie3 = genie3.cli:main) and the one command a kit mode serves
-PATH_FLAGS = ("-c", "--config", "--log-dir")                    # upstream's path-valued generate flags (src/genie3/cli.py): resolved against the caller's cwd at the hand-over
+UPSTREAM_SCRIPT, UPSTREAM_GENERATE = "genie3", "generate"
+PATH_FLAGS = ("-c", "--config", "--log-dir")
 FINDER = None
 
 
 def design_argv(mode: str, argv: List[str], python: Optional[str] = None) -> Optional[List[str]]:
-    """``<bin>/genie3 generate <args…>`` → ``[python, "-m", "genie3_opt", "design", "--mode", <mode>, <args…>]``: the kit's design verb
-    carrying the mode over the same arguments (upstream's generate flags ``-c/--config``, ``--verbose``, ``--log-dir``, ``--num-devices``,
-    ``--shard-id``, ``--num-shards`` are the design verb's own spellings); None when ``argv`` is not upstream's console script at its
-    generate command."""
+    """Return the `genie3_opt design` argv for a `genie3 generate` argv, else None."""
     if len(argv) < 2 or os.path.basename(argv[0]) != UPSTREAM_SCRIPT or argv[1] != UPSTREAM_GENERATE:
         return None
     rest, path_next = [], False
-    for a in argv[2:]:                                                        # the request file and the log directory are found where the caller points: made absolute against the
-        if path_next:                                                         # caller's cwd before the hand-over (paths INSIDE the request resolve against GENIE3_ROOT, the cwd of every kit line)
-            a, path_next = os.path.abspath(a), False
+    for a in argv[2:]:  # Make path arguments absolute.
+        if path_next:
+            a, path_next = os.path.join(os.getcwd(), a), False
         elif a in PATH_FLAGS:
             path_next = True
         elif any(a.startswith(f + "=") for f in PATH_FLAGS if f.startswith("--")):
             f, v = a.split("=", 1)
-            a = f + "=" + os.path.abspath(v)
+            a = f + "=" + os.path.join(os.getcwd(), v)
         rest.append(a)
     return [python or sys.executable, "-m", "genie3_opt", "design", "--mode", mode] + rest
 
 
 def importer_words(argv: List[str]) -> str:
-    """What imported genie3, in the caller's terms: ``genie3 evaluate`` (a console script and its command), ``python -c …`` / ``python -m <module>``
-    (the interpreter's own spellings of argv[0]), ``python <script>``, or an embedded interpreter."""
     if not argv or not argv[0]:
         return "an embedded interpreter importing genie3"
     head = argv[0]
@@ -75,17 +52,17 @@ def importer_words(argv: List[str]) -> str:
 
 
 def refused_line(mode_word: str, argv: List[str]) -> str:
-    """The env route's refusal by name: what ``GENIE3_OPT`` is set to, at which importer, and the two honest routes."""
-    from .codes import EXIT_NOT_ACTIVE, TAG                                    # loaded at the trigger, not at interpreter start
-    return (f"[{TAG}] NOT ACTIVE: env-route: {ENV_MODE}={mode_word!r} is set at `{importer_words(argv)}` — a kit mode serves upstream's "
-            f"`{UPSTREAM_SCRIPT} {UPSTREAM_GENERATE} …` (carried by `genie3-opt design --mode {mode_word.strip().lower()}`) and nothing else; "
-            f"refused (exit {EXIT_NOT_ACTIVE}), nothing of upstream ran: run it with {ENV_MODE}=off for the stock path, or {ENV_DISARM}=0 to leave "
-            f"a tool that imports genie3 untouched")
+    from .codes import TAG
+
+    return (
+        f"[{TAG}] NOT ACTIVE: {ENV_MODE}={mode_word!r} works with 'genie3 generate' and 'genie3 run', but not with "
+        f"other code that imports genie3 ({importer_words(argv)}). To run it with the original Genie 3, set "
+        f"{ENV_MODE}=off or {ENV_DISARM}=0."
+    )
 
 
 class _Finder(importlib.abc.MetaPathFinder):
-    """Wakes on the first `import genie3`, removes itself, and applies the env-route rule: off = stock untouched; a kit mode = the design
-    verb by `os.execv` at `genie3 generate`, else refused by name and the process ends (exit 3)."""
+    """Finder that handles the first import of genie3, then removes itself."""
 
     def __init__(self, mode: str):
         self.mode = mode
@@ -102,25 +79,55 @@ class _Finder(importlib.abc.MetaPathFinder):
         m = self.mode.strip().lower()
         if m in ("", "off"):
             return None
-        from .codes import EXIT_NOT_ACTIVE, TAG                                # the line tag and the exit code, read only when a kit mode is named and the upstream import wakes the finder
+        from .codes import EXIT_NOT_ACTIVE, TAG
+
+        command = importer_words(list(sys.argv))
+        if command == "genie3 run":
+            import shutil
+
+            if os.path.realpath(shutil.which("genie3") or "") != os.path.realpath(sys.argv[0]):
+                sys.stderr.write(
+                    f"[{TAG}] NOT ACTIVE: 'genie3 run' calls the first genie3 on PATH, which is not {sys.argv[0]}. "
+                    "Activate the environment where genie3-opt is installed.\n"
+                )
+                raise SystemExit(EXIT_NOT_ACTIVE)
+            sys.stderr.write(
+                f"[{TAG}] NOTE {ENV_MODE} speeds up the generation step of 'genie3 run'. Evaluation runs unchanged.\n"
+            )
+            return None
+        if command in ("genie3 evaluate", "genie3 status", "genie3 train", "genie3 --help", "genie3 -h"):
+            sys.stderr.write(f"[{TAG}] NOTE '{command}' runs unchanged. {ENV_MODE} only speeds up generation.\n")
+            os.environ[ENV_DISARM] = "0"  # Disable the hook in workers, which import genie3 too.
+            return None
         cmd = design_argv(m, list(sys.argv))
-        if cmd is not None:                                                   # upstream's `genie3 generate …`: the kit's design verb carries the mode over the same arguments — this process becomes it
-            sys.stderr.write(f"[{TAG}] NOTE env-route: {ENV_MODE}={self.mode!r} at `{UPSTREAM_SCRIPT} {UPSTREAM_GENERATE}` — carried by the kit's design verb: {' '.join(cmd[1:])} "
-                             f"(paths inside the request resolve against GENIE3_ROOT, the cwd of every kit line)\n")
+        if cmd is not None:
+            sys.stderr.write(
+                f"[{TAG}] NOTE {ENV_MODE}={self.mode!r} is set, so 'genie3 generate' runs as: "
+                f"python {' '.join(cmd[1:])}\n"
+            )
             sys.stderr.flush()
             try:
-                os.execv(cmd[0], cmd)
-            except OSError as e:                                              # the interpreter could not be re-executed: refused by name — never the stock import under the mode's name
-                sys.stderr.write(f"[{TAG}] NOT ACTIVE: env-route: the design verb could not start ({e}); refused (exit {EXIT_NOT_ACTIVE}), nothing of upstream ran\n")
+                os.environ["GENIE3_OPT_CALLER_DIR"] = os.getcwd()  # Must match `stack.ENV_CALLER_DIR`.
+                os.environ[ENV_GATED] = "1"  # Treat a link to the command like the command itself.
+                # Like `-m genie3_opt`, but without the current directory on sys.path.
+                start = (
+                    "import sys; sys.path[:] = filter(None, sys.path); from genie3_opt.__main__ "
+                    "import main; sys.exit(main())"
+                )
+                os.execv(cmd[0], [cmd[0], "-c", start, *cmd[3:]])
+            except OSError as e:
+                sys.stderr.write(
+                    f"[{TAG}] NOT ACTIVE: Couldn't start genie3-opt ({e}). To run the original Genie "
+                    f"3, set {ENV_MODE}=off.\n"
+                )
                 sys.stderr.flush()
                 raise SystemExit(EXIT_NOT_ACTIVE)
         sys.stderr.write(refused_line(self.mode, list(sys.argv)) + "\n")
         sys.stderr.flush()
-        raise SystemExit(EXIT_NOT_ACTIVE)                                     # through the importer's `import genie3`: the process ends 3 before anything of upstream runs
+        raise SystemExit(EXIT_NOT_ACTIVE)
 
 
 def install(environ=None) -> bool:
-    """Install the finder when GENIE3_OPT is set to anything and the disarm variable is not 0. Returns whether it was installed."""
     global FINDER
     environ = os.environ if environ is None else environ
     mode = environ.get(ENV_MODE)
@@ -141,4 +148,48 @@ def uninstall() -> None:
         FINDER = None
 
 
+def _check_search(event, args) -> None:
+    """Check colabfold_batch launches that would use ColabFold's public server.
+
+    Check before launch, because ColabFold installed in another environment never loads this module.
+    """
+    if (
+        event in ("os.posix_spawn", "os.system", "subprocess.Popen")
+        and "colabfold_batch" in (command := str(args[:2]))
+        and "--host-url" not in command
+    ):
+        import http.client
+
+        http.client.HTTPConnection("api.colabfold.com")  # Runs the allowlist check without connecting.
+
+
+def gate_servers() -> None:
+    """Apply MODEL_OPT_SERVERS to `genie3`, one_gpu.py, scripts/problem/* and their subprocesses."""
+    try:
+        paths = [os.path.abspath(word) for word in sys.orig_argv[1:]]
+    except OSError:  # abspath raises OSError if the current directory has been deleted.
+        paths = sys.orig_argv[1:]
+    if (is_child := os.environ.get(ENV_GATED)) or any(
+        path.endswith(("/bin/genie3", "/genie3_opt/one_gpu.py")) or "/scripts/problem/" in path for path in paths
+    ):
+        os.environ[ENV_GATED] = "1"
+        try:
+            from opt_core import servers
+        except ImportError:
+            if not is_child:
+                sys.stderr.write(
+                    "[genie3-opt] WARNING: opt_core is missing or too old, so nothing stops ColabFold from sending "
+                    "your sequences to its public server. Run 'bash run.sh install'.\n"
+                )
+            return
+        servers.gate(
+            "genie3-opt",
+            "Before you rerun prepare.py, delete the incomplete dataset folder that it just created, or it will do "
+            "nothing. To keep your target private, write its Genie 3 problem definition (JSON) by hand.",
+        )
+        if any("/scripts/problem/" in path for path in paths):
+            sys.addaudithook(_check_search)
+
+
 install()
+gate_servers()

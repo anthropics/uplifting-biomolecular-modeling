@@ -1,17 +1,13 @@
-"""The `ckpt_mmap` lever (exact class, in BYTES): the engine reads its checkpoint file
-(`<engine>.core.utils.checkpoint_loading_utils.load_checkpoint`: `torch.load(path)` at 0.4.x, `torch.load(path, map_location='cpu',
-weights_only=False)` at 0.5.x — 2.3 GB of CPU-tagged float32 tensors unpickled into fresh host memory) through the
-same `torch.load` call with `mmap=True` added: the file's tensor storages are memory-mapped (copy-on-write) instead of copied, the dict the
-engine gets holds the same tensors (4 936 in the 0.4.1 checkpoint, 4 890 in 0.5.0's) with the same values, dtypes, devices and keys, and the engine's next statements
-(`get_state_dict_from_checkpoint`, `load_state_dict`: the copy into the model's parameters) read only the pages they touch.
-The engine's own keyword arguments are kept per pinned text (DIGESTS: 0.4.x none — torch's defaults, weights_only included, apply as they apply
-to the engine's call; 0.5.x map_location='cpu', weights_only=False); a directory checkpoint (DeepSpeed), a torch that has no `mmap=`, or a file
-`torch.load` cannot map (the legacy non-zip format raises) is the engine's own call, counted. The runner's by-name import of the function
-(`<engine>.entry_points.experiment_runner.load_checkpoint`) is re-pointed too.
-Why exact: the same bytes deserialised by the same reader; every tensor equal (all 4 890 tensors of the 0.5.0 checkpoint compared equal, mmap vs plain, on one H100 host; the unit test compares every tensor of a saved file); nothing
-downstream can tell a mapped storage from a copied one except by speed. Not exact: nothing.
-Census (exit): `<PREFIX> LEVER name=ckpt_mmap state=<on|off|refused> loads=<n> mmap=<n> fallback=<n> load_s=<seconds inside load_checkpoint>`.
-Switch (the kit adapter's `configure(ENV=…)`): <KIT>_CKPT_MMAP=1 arms. Engines: the OF3 code family (0.4.x, 0.5.x); kits bind it."""
+"""Load OpenFold3 checkpoints with torch.load(mmap=True) instead of copying them.
+
+Wraps `openfold3.core.utils.checkpoint_loading_utils.load_checkpoint` and rebinds it in modules that
+import it directly. Tensors match a plain load. Directory checkpoints and files that cannot be
+memory-mapped use upstream's loader. Upstream versions with an unrecognized source hash are
+left unpatched.
+
+Upstream's own keyword arguments are kept per pinned version.
+"""
+
 from __future__ import annotations
 
 import atexit
@@ -21,18 +17,29 @@ import os
 import sys
 import textwrap
 import time
+import zipfile
 from typing import Any, Dict
 
 CONFIGURABLE = ("PREFIX", "ENV", "M_CKPT", "REBIND", "DIGESTS")
 PREFIX = "[of3-opt/ckpt_mmap]"
 ENV = ""
-M_CKPT = ""                                             # <engine>.core.utils.checkpoint_loading_utils
-REBIND = ()                                             # modules that import load_checkpoint by name (<engine>.entry_points.experiment_runner)
-DIGESTS: Dict[str, str] = {}                            # sha256[:16] of the engine's load_checkpoint text (dedented) -> variant: "v041" | "v050"
-KWARGS = {"v041": {}, "v050": {"map_location": "cpu", "weights_only": False}}   # the engine's own torch.load keyword arguments per variant
+M_CKPT = ""
+REBIND = ()  # Modules that use `from ... import load_checkpoint`.
+DIGESTS: Dict[str, str] = {}  # Maps `load_checkpoint` source hashes to `KWARGS` keys.
+# Upstream's torch.load keyword arguments for each version.
+KWARGS = {"v041": {}, "v050": {"map_location": "cpu", "weights_only": False}}
 VALUES = ("1",)
 MARK = "__of3opt_ckpt_mmap__"
-STATE: Dict[str, Any] = {"installed": False, "state": "off", "reason": "", "variant": "", "loads": 0, "mmap": 0, "fallback": 0, "load_s": 0.0}
+STATE: Dict[str, Any] = {
+    "installed": False,
+    "state": "off",
+    "reason": "",
+    "variant": "",
+    "loads": 0,
+    "mmap": 0,
+    "fallback": 0,
+    "load_s": 0.0,
+}
 ORIG: Dict[str, Any] = {}
 _ATEXIT = {"registered": False}
 
@@ -46,7 +53,8 @@ def configure(**kw) -> None:
 
 def _log(msg: str) -> None:
     try:
-        sys.stderr.write(f"{PREFIX} {msg}\n"); sys.stderr.flush()
+        sys.stderr.write(f"{PREFIX} {msg}\n")
+        sys.stderr.flush()
     except Exception:  # noqa: BLE001
         pass
 
@@ -66,11 +74,16 @@ def serving() -> bool:
 
 
 def census_line() -> str:
-    return (f"{PREFIX} LEVER name=ckpt_mmap state={STATE['state']}{(' reason=' + STATE['reason']) if STATE['reason'] else ''} "
-            f"loads={STATE['loads']} mmap={STATE['mmap']} fallback={STATE['fallback']} load_s={STATE['load_s']:.2f}")
+    return (
+        f"{PREFIX} LEVER name=ckpt_mmap "
+        f"state={STATE['state']}{(' reason=' + STATE['reason']) if STATE['reason'] else ''} loads={STATE['loads']} "
+        f"mmap={STATE['mmap']} fallback={STATE['fallback']} load_s={STATE['load_s']:.2f}"
+    )
 
 
 def digest(fn) -> str:
+    if hasattr(fn, "__wrapped__"):  # inspect.getsource would read the wrapped function instead.
+        return "wrapped"
     return hashlib.sha256(textwrap.dedent(inspect.getsource(fn)).encode("utf-8")).hexdigest()[:16]
 
 
@@ -79,6 +92,7 @@ def make_load_checkpoint(orig, variant: str, torch=None):
 
     def load_checkpoint(ckpt_path):
         from pathlib import Path
+
         nonlocal torch
         STATE["loads"] += 1
         t = time.perf_counter()
@@ -87,17 +101,27 @@ def make_load_checkpoint(orig, variant: str, torch=None):
             if p.is_file():
                 if torch is None:
                     import torch as _torch
+
                     torch = _torch
                 try:
+                    with zipfile.ZipFile(p) as archive:  # Check that the file is suitable for memory mapping.
+                        for member in archive.infolist():
+                            archive.open(member).close()
+                            if member.compress_type:
+                                raise NotImplementedError("a compressed member")
                     r = torch.load(p, mmap=True, **kwargs)
                     STATE["mmap"] += 1
                     return r
-                except Exception as e:  # noqa: BLE001 — a file torch cannot map (legacy format), a torch without mmap=: the engine's own call
+                except Exception as e:  # noqa: BLE001  # Fall back to upstream's loader, e.g. for legacy-format files.
                     STATE["fallback"] += 1
-                    _log(f"{p.name}: torch.load(mmap=True) raised {type(e).__name__} — the engine's own torch.load reads it")
+                    _log(
+                        f"{p.name}: memory-mapped load failed ({type(e).__name__}), falling back "
+                        "to the original torch.load"
+                    )
             return orig(ckpt_path)
         finally:
             STATE["load_s"] += time.perf_counter() - t
+
     load_checkpoint.__wrapped__ = orig
     load_checkpoint.__doc__ = orig.__doc__
     setattr(load_checkpoint, MARK, True)
@@ -112,7 +136,10 @@ def patch_module(mod) -> None:
     variant = DIGESTS.get(d)
     if variant is None:
         STATE.update(state="refused", reason=f"digest:load_checkpoint={d}")
-        _log(f"REFUSED: {mod.__name__}.load_checkpoint has a text this port does not re-state (sha256[:16] {d}; accepted {sorted(DIGESTS)}) — the engine reads its checkpoint as it does")
+        _log(
+            f"{mod.__name__}.load_checkpoint does not match a supported version (sha256[:16] {d}, expected one of "
+            f"{sorted(DIGESTS)}). Falling back to the original checkpoint loading."
+        )
         return
     new = make_load_checkpoint(fn, variant)
     ORIG[mod.__name__] = fn
@@ -122,12 +149,12 @@ def patch_module(mod) -> None:
         if mm is not None and getattr(mm, "load_checkpoint", None) is fn:
             mm.load_checkpoint = new
     STATE.update(state="on", reason="", variant=variant)
-    _log(f"installed: {mod.__name__}.load_checkpoint reads the checkpoint file through torch.load(mmap=True) ({variant} arguments)")
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        _log(f"installed: {mod.__name__}.load_checkpoint uses torch.load(mmap=True) ({variant} arguments)")
 
 
 class _CkptMmapFinder:
-    """Meta-path finder: patches the checkpoint-utils module right after its body runs and re-points a by-name importer's global right after
-    ITS body runs; delegates the find to the other finders; re-entrant by name (composes with other finders for the same modules)."""
+    """Import hook that patches `load_checkpoint` and rebinds it in `REBIND` modules."""
 
     def __init__(self):
         self._busy = set()
@@ -158,13 +185,21 @@ class _CkptMmapFinder:
             try:
                 if _name == M_CKPT:
                     patch_module(module)
-                else:                                          # a by-name importer: re-point its global if the utils module is patched
+                else:
                     src = sys.modules.get(M_CKPT)
-                    if src is not None and ORIG.get(M_CKPT) is not None and getattr(module, "load_checkpoint", None) is ORIG[M_CKPT]:
+                    if (
+                        src is not None
+                        and ORIG.get(M_CKPT) is not None
+                        and getattr(module, "load_checkpoint", None) is ORIG[M_CKPT]
+                    ):
                         module.load_checkpoint = src.load_checkpoint
             except Exception as e:  # noqa: BLE001
                 STATE.update(state="refused", reason=f"patch_error:{type(e).__name__}")
-                _log(f"REFUSED: patching {_name} raised {type(e).__name__}: {e} — the engine reads its checkpoint as it does")
+                _log(
+                    f"Failed to patch {_name} ({type(e).__name__}: {e}). Falling back to the "
+                    "original checkpoint loading."
+                )
+
         spec.loader.exec_module = exec_module
         return spec
 
@@ -180,12 +215,13 @@ def install(environ=None) -> dict:
         if not requested(environ):
             return STATE
         if not M_CKPT:
-            raise RuntimeError(f"{PREFIX} not bound to an engine: the kit adapter must configure(M_CKPT=) before install")
+            raise RuntimeError(f"{PREFIX} is not configured: the kit must call configure(M_CKPT=) before install")
     except ValueError as e:
         STATE.update(installed=True, state="refused", reason="bad_word:" + str(e).split("=", 1)[0])
-        _log(f"REFUSED: {e} — the engine reads its checkpoint as it does")
+        _log(f"{e}. Falling back to the original checkpoint loading.")
         if not _ATEXIT["registered"]:
-            atexit.register(lambda: sys.stderr.write(census_line() + "\n")); _ATEXIT["registered"] = True
+            atexit.register(lambda: sys.stderr.write(census_line() + "\n"))
+            _ATEXIT["registered"] = True
         return STATE
     STATE.update(installed=True, state="armed", reason="")
     mod = sys.modules.get(M_CKPT)
@@ -200,7 +236,10 @@ def install(environ=None) -> dict:
         if FINDER not in sys.meta_path:
             sys.meta_path.insert(0, FINDER)
     if not _ATEXIT["registered"]:
-        atexit.register(lambda: sys.stderr.write(census_line() + "\n")); _ATEXIT["registered"] = True
+        from opt_core.report import print_status
+
+        atexit.register(lambda: print_status(census_line()))
+        _ATEXIT["registered"] = True
     return STATE
 
 

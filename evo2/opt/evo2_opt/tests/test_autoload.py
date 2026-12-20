@@ -1,4 +1,5 @@
-"""The autoload hook: nothing under EVO2_OPT unset/off; a finder under exact; a usage exit for any other value."""
+"""Tests for the EVO2_OPT import hook."""
+
 import os
 import sys
 import unittest
@@ -21,8 +22,8 @@ class TestAutoload(unittest.TestCase):
         with mock.patch.dict(os.environ, {"EVO2_OPT": "exact"}, clear=True):
             f = _autoload.install()
             self.assertIsInstance(f, _autoload._Finder)
-            self.assertIsNone(_autoload.install())                     # idempotent
-        self.assertIsNone(f.find_spec("numpy"))                        # only the evo2 package triggers it
+            self.assertIsNone(_autoload.install())  # A second install is a no-op.
+        self.assertIsNone(f.find_spec("numpy"))  # Only evo2 imports trigger the finder.
         self.assertFalse(f.fired)
 
     def test_bad_value_exits_2_at_the_evo2_import(self):

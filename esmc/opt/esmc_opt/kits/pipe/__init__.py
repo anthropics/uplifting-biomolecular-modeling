@@ -1,24 +1,20 @@
-"""ESMC kit ``pipe`` — the PIPELINE levers (everything around the forward) of the SDK route
-``ESMC.from_pretrained`` → ``encode`` → ``logits``. Nothing here runs a forward, writes a file or touches an output tensor.
+"""Speed up ESMC loading and tokenization in the `esm` SDK.
 
-  boot     esmc_opt.kits.boot BY IMPORT: the device-side weight loader + the meta-init skip (its own pins + counters),
-           applied at the load.
-  tok      The exact character-table tokeniser behind the route's one call form ``tokenizer([seq], return_tensors="pt",
-           padding=True)`` (esm compatibility.py ``_tokenize``): a 256-entry table over the single-character vocab + cls/eos — the
-           stock's int64 ids; every other call form / character goes to the stock call, counted.
-
-apply("sdk", levers | "auto", weights_dir=None) -> record (pins from bytes; refuse on drift). levers="auto" = the kit's own table
-(ROUTE_DEFAULTS / resolve_levers). Both levers patch at the load: the one swap of the documented lines is the from_pretrained call,
-served by ``from_pretrained_sdk``. apply() may run before or after the upstream import — nothing here depends on import order.
+The fast tokenizer targets the call in esm compatibility.py `_tokenize` and falls back to upstream
+on inputs it can't handle.
 """
+
 from __future__ import annotations
 
+import collections.abc
+import functools
 import hashlib
 import importlib
 import importlib.util
 import json
 import os
 import sys
+import threading
 import time
 
 KIT = "pipe"
@@ -26,14 +22,14 @@ VERSION = "v0.16"
 LEVERS = ("boot", "tok")
 ROUTES = ("sdk",)
 KIT_ENV = "ESMC_KIT"
-BOOT_KIT = "esmc_opt.kits.boot"          # the loader's home (composed by import, never copied)
+BOOT_KIT = "esmc_opt.kits.boot"
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PINS_FILE = os.path.join(_HERE, "pins.json")
-#: versions + sha256 of the pinned files on the image: pins.json (written once by `build` on the image; frozen with the kit). The tok
-#: lever's sites: the tokenizer module (its class + SEQUENCE_VOCAB) and compatibility.py (the route's one tokenizer call form).
-PINS_TEMPLATE = {"torch": {"version": None},
-                 "esm": {"version": None, "models/esmc/tokenizer.py": None, "models/esmc/compatibility.py": None}}
+PINS_TEMPLATE = {
+    "torch": {"version": None},
+    "esm": {"version": None, "models/esmc/tokenizer.py": None, "models/esmc/compatibility.py": None},
+}
 PINS = json.load(open(_PINS_FILE)) if os.path.exists(_PINS_FILE) else PINS_TEMPLATE
 
 COUNTERS = {"tok_fast": 0, "tok_fallback": 0, "tok_patched": 0}
@@ -44,7 +40,6 @@ class KitRefused(RuntimeError):
     pass
 
 
-# ---------------------------------------------------------------------------------------------- pins
 def _dist_file(dist: str, rel: str) -> str:
     mod = sys.modules.get(dist)
     if mod is not None and getattr(mod, "__file__", None):
@@ -52,7 +47,7 @@ def _dist_file(dist: str, rel: str) -> str:
     else:
         spec = importlib.util.find_spec(dist)
         if spec is None or not spec.submodule_search_locations:
-            raise KitRefused(f"{KIT}: distribution {dist!r} not importable")
+            raise KitRefused(f"{KIT}: the package {dist!r} cannot be imported")
         base = list(spec.submodule_search_locations)[0]
     return os.path.join(base, rel)
 
@@ -63,11 +58,12 @@ def _sha_file(p: str) -> str:
 
 def _version(dist: str) -> str:
     from importlib.metadata import version
+
     return version(dist)
 
 
 def read_pins() -> dict:
-    """The live values of every pin (versions + file shas) — what `build` freezes and `apply` compares."""
+    """Return the installed versions and file hashes for every pinned dependency."""
     out = {}
     for dist, spec in PINS.items():
         rec = {"version": _version(dist)}
@@ -85,16 +81,16 @@ def assert_pins(levers) -> dict:
     for dist, spec in PINS.items():
         for rel, want in spec.items():
             if want is None:
-                bad.append(f"{dist}:{rel} UNPINNED (run build on the image)")
+                bad.append(f"{dist}:{rel} cannot be checked because pipe/pins.json is missing. Reinstall esmc_opt")
             elif live[dist][rel] != want:
-                bad.append(f"{dist}:{rel} {live[dist][rel][:12]} != pinned {str(want)[:12]}")
+                bad.append(f"{dist}:{rel} is {live[dist][rel][:12]}, expected {str(want)[:12]}")
     if bad:
-        raise KitRefused(f"{KIT}: refused — pin drift: {bad}")
+        raise KitRefused(f"{KIT}: the installed esm differs from the supported version: {bad}")
     return live
 
 
 def build(out_dir: str | None = None) -> dict:
-    """Write-once: pins.json (the live versions + file shas of this image) into the kit dir (or out_dir) — the frozen pins."""
+    """Write pins.json from the installed versions and file hashes."""
     live = read_pins()
     rec = {k: {kk: live[k][kk] for kk in spec} for k, spec in PINS_TEMPLATE.items()}
     path = os.path.join(out_dir or _HERE, "pins.json")
@@ -105,16 +101,14 @@ def build(out_dir: str | None = None) -> dict:
     return {"pins": rec, "path": path}
 
 
-# ---------------------------------------------------------------------------------------------- the lever table
-BOOT_FLOOR_BYTES = 8 << 30                      # the checkpoint size at or above which the device-side loader alone pays for the kit route (the package's size gate reads it)
+BOOT_FLOOR_BYTES = 8 << 30
 ROUTE_DEFAULTS = {
-    "sdk": {"boot": "on at every size",
-            "tok": "on"},
+    "sdk": {"boot": "on at every size", "tok": "on"},
 }
 
 
 def checkpoint_bytes(weights_dir) -> int:
-    """The checkpoint's bytes on disk (*.safetensors / *.bin / *.pt under the dir) — os.stat only, no torch, before the route import."""
+    """Return the checkpoint's size on disk without importing torch."""
     if not weights_dir or not os.path.isdir(weights_dir):
         return 0
     n = 0
@@ -129,9 +123,9 @@ def checkpoint_bytes(weights_dir) -> int:
 
 
 def resolve_levers(route: str, weights_dir=None) -> tuple:
-    """The kit's own table -> (levers, {checkpoint_bytes, reasons}) for the route."""
+    """Return the default optimizations for `route`, with reasons."""
     if route not in ROUTES:
-        raise KitRefused(f"{KIT}: route {route!r} not in {ROUTES}")
+        raise KitRefused(f"{KIT}: route {route!r} is not one of {ROUTES}")
     nbytes = checkpoint_bytes(weights_dir)
     out = list(LEVERS)
     why = {x: ROUTE_DEFAULTS[route][x] for x in out}
@@ -141,21 +135,20 @@ def resolve_levers(route: str, weights_dir=None) -> tuple:
 def apply(route: str, levers="auto", weights_dir=None) -> dict:
     t0 = time.perf_counter()
     if route not in ROUTES:
-        raise KitRefused(f"{KIT}: route {route!r} not in {ROUTES}")
+        raise KitRefused(f"{KIT}: route {route!r} is not one of {ROUTES}")
     auto = None
     if levers == "auto" or (isinstance(levers, (tuple, list)) and tuple(levers) == ("auto",)):
         levers, auto = resolve_levers(route, weights_dir)
     levers = tuple(levers)
     bad = [x for x in levers if x not in LEVERS]
     if bad:
-        raise KitRefused(f"{KIT}: unknown levers {bad}")
+        raise KitRefused(f"{KIT}: unknown optimizations {bad}")
     if _state["applied"]:
         raise KitRefused(f"{KIT}: already applied ({_state['applied']})")
     pins = assert_pins(levers)
-    rec = {"kit": KIT, "version": VERSION, "route": route, "levers": list(levers), "pins": pins,
-           "auto": auto}                                                  # the table's verdict + reasons when levers='auto'; None when explicit
+    rec = {"kit": KIT, "version": VERSION, "route": route, "levers": list(levers), "pins": pins, "auto": auto}
     if "boot" in levers:
-        rec["boot"] = "deferred to the load call (the boot kit's apply reads its pins from torch + the route's loader module: counted in from_pretrained, never in the import terms)"
+        rec["boot"] = "applied when a model is loaded"
     os.environ[KIT_ENV] = KIT
     _state["applied"], _state["levers"] = route, levers
     rec["apply_s"] = round(time.perf_counter() - t0, 4)
@@ -163,8 +156,6 @@ def apply(route: str, levers="auto", weights_dir=None) -> dict:
 
 
 def serves_load(levers) -> bool:
-    """The kit's load wrapper serves the from_pretrained call when a lever lives there: boot (the loader) and tok (the tokenizer patch
-    is installed inside the wrapper, on the class that exists only after the load)."""
     return bool({"boot", "tok"} & set(levers))
 
 
@@ -179,9 +170,7 @@ def counters() -> dict:
     return out
 
 
-# ---------------------------------------------------------------------------------------------- the load
 def _boot(route: str):
-    """The boot kit applied once, at the load (its pins read torch + the route's loader module — on the load clock, not the import clock)."""
     if _state["boot"] is None:
         t0 = time.perf_counter()
         boot = importlib.import_module(BOOT_KIT)
@@ -191,40 +180,75 @@ def _boot(route: str):
     return _state["boot"]
 
 
-def from_pretrained_sdk(name_or_path: str, *, device, **kw):
-    """``ESMC.from_pretrained(name_or_path, device=device, **kw)`` served by the kit's levers."""
+def _can_boot() -> bool:
+    from ...stack import _STATE
+    from ..stock_faults import warn
+
+    if getattr(threading, "_SHUTTING_DOWN", False):
+        warn("using the slower original loader. Cause: the main thread has ended, so new threads may not start.")
+        return False
+    try:
+        _boot("sdk")
+    except importlib.import_module(BOOT_KIT).KitRefused as e:
+        if _STATE.get("strict"):
+            raise
+        warn(f"using the slower original loader. Cause: {e}")
+        return False
+    return True
+
+
+def from_pretrained_sdk(name_or_path: str, *, device, load=None, **kw):
+    """Load ESMC with `from_pretrained` using the enabled optimizations."""
     _check("sdk")
     from esm.models.esmc import ESMC
+
+    # Pass the unwrapped `from_pretrained` as `load` so a caller's wrapper doesn't run twice.
+    load = load or ESMC.from_pretrained
     levers = _state["levers"]
-    if "boot" in levers:
-        _boot("sdk")
-        client = _state["boot"].from_pretrained(name_or_path, cls=ESMC, device=device, **kw)
+    if "boot" in levers and _can_boot():
+        client = _state["boot"].from_pretrained(name_or_path, cls=ESMC, load=load, device=device, **kw)
     else:
-        client = ESMC.from_pretrained(name_or_path, device=device, **kw)
-    if "tok" in levers:
+        client = load(name_or_path, device=device, **kw)
+    if "tok" in levers and not _state.get("tok"):
         _install_tok("sdk")
     return client
 
 
 def _check(route: str) -> None:
     if _state["applied"] != route:
-        raise KitRefused(f"{KIT}: apply({route!r}) before the load (applied: {_state['applied']!r})")
+        raise KitRefused(f"{KIT}: call apply({route!r}) before loading a model (applied: {_state['applied']!r})")
 
 
-# ---------------------------------------------------------------------------------------------- tok (U2): the exact character-table tokeniser
-#: the route tokenises ONE sequence per unit through the call tokenizer([seq], return_tensors="pt", padding=True)
-#: (esm compatibility.py:230 _tokenize) — on a CHARACTER-LEVEL vocab (SEQUENCE_VOCAB: 33 tokens, every residue one
-#: character, BPE with no merges, TemplateProcessing <cls> $A <eos>). The fast path = a 256-entry table over the single-character vocab
-#: entries + the instance's cls/eos ids: input_ids int64 (1, L+2), attention_mask int64 ones — the stock's bytes (witness: the ids sha per
-#: unit in the cert pass). Anything else (other kwargs, a batch, a non-ASCII / non-vocab character, special-token strings, lowercase) goes
-#: to the stock call unchanged and is COUNTED (tok_fallback). Patched per tokenizer CLASS after the load (the class exists only then).
+# Fast tokenizer for the single-sequence call in esm compatibility.py:230 _tokenize. It returns the
+# same ids as upstream.
 _TOK_SITES = {"sdk": ("esm.models.esmc.tokenizer", "EsmcTokenizer")}
+
+
+class _Encodings(collections.abc.Sequence):
+    """Upstream per-sequence encodings, computed on first access."""
+
+    def __init__(self, stock_call):
+        self.stock_call = stock_call
+
+    @functools.cached_property
+    def made(self) -> list:
+        return self.stock_call().encodings
+
+    def __len__(self):
+        return len(self.made)
+
+    def __getitem__(self, i):
+        return self.made[i]
+
+    def __reduce__(self):
+        return list, (self.made,)
 
 
 def _install_tok(route: str) -> dict:
     import numpy as np
     import torch
     from transformers import BatchEncoding
+
     modname, clsname = _TOK_SITES[route]
     mod = importlib.import_module(modname)
     cls = getattr(mod, clsname)
@@ -234,12 +258,41 @@ def _install_tok(route: str) -> dict:
         if len(t) == 1:
             table[ord(t)] = i
     stock_call = cls.__call__
-    rec = {"module": modname, "class": clsname, "n_vocab": len(vocab), "single_char_entries": int((table >= 0).sum()),
-           "vocab_sha256": hashlib.sha256("\n".join(vocab).encode()).hexdigest(), "stock_call": f"{stock_call.__module__}.{stock_call.__qualname__}"}
+    rec = {
+        "module": modname,
+        "class": clsname,
+        "n_vocab": len(vocab),
+        "single_char_entries": int((table >= 0).sum()),
+        "vocab_sha256": hashlib.sha256("\n".join(vocab).encode()).hexdigest(),
+        "stock_call": f"{stock_call.__module__}.{stock_call.__qualname__}",
+    }
+
+    def steps(tokenizer) -> tuple:
+        backend = tokenizer.backend_tokenizer
+        return (
+            type(tokenizer),
+            len(tokenizer),
+            tuple(tokenizer.model_input_names),
+            backend.normalizer,
+            backend.pre_tokenizer,
+            repr(backend.model),
+            repr(backend.post_processor),
+        )
+
+    stock_steps = steps(cls())
 
     def fast_call(self, text=None, *args, **kw):
-        if (args or set(kw) != {"return_tensors", "padding"} or kw["return_tensors"] != "pt" or kw["padding"] is not True
-                or not isinstance(text, list) or len(text) != 1 or not isinstance(text[0], str) or not text[0].isascii()):
+        if (
+            args
+            or set(kw) != {"return_tensors", "padding"}
+            or kw["return_tensors"] != "pt"
+            or kw["padding"] is not True
+            or not isinstance(text, list)
+            or len(text) != 1
+            or not isinstance(text[0], str)
+            or not text[0].isascii()
+            or steps(self) != stock_steps
+        ):
             COUNTERS["tok_fallback"] += 1
             return stock_call(self, text, *args, **kw)
         s = text[0]
@@ -251,8 +304,13 @@ def _install_tok(route: str) -> dict:
         out[0] = self.cls_token_id
         out[1:-1] = ids
         out[-1] = self.eos_token_id
-        t = torch.from_numpy(out).unsqueeze(0); COUNTERS["tok_fast"] += 1
-        return BatchEncoding({"input_ids": t, "attention_mask": torch.ones_like(t)})
+        t = torch.as_tensor(out).unsqueeze(0)
+        COUNTERS["tok_fast"] += 1
+        return BatchEncoding(
+            {"input_ids": t, "attention_mask": torch.ones_like(t)},
+            encoding=_Encodings(functools.partial(stock_call, self, list(text), **kw)),
+            n_sequences=1,
+        )
 
     cls.__call__ = fast_call
     COUNTERS["tok_patched"] += 1

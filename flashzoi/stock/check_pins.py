@@ -1,32 +1,29 @@
 #!/usr/bin/env python3
-"""Refuse unless this environment carries the stock pin (stock/PINS.json).
+"""Check that this environment matches the pins in PINS.json.
 
-usage: python -I stock/check_pins.py [--package-only] [--weights] [--hf-home <dir>] [--quiet]
-       exit 0 = every checked pin holds; 3 = not (one line per mismatch on stderr, named); 2 = usage
+Usage:
+    python -I stock/check_pins.py [--package-only] [--weights] [--hf-home <dir>] [--quiet]
 
-What is checked, from package metadata and file bytes only (no torch import):
-  package  the installed `borzoi-pytorch` distribution is the pinned version and every file the pinned wheel's RECORD lists
-           (stock/<wheel>, present next to this file) is installed with the same sha256 — a PyPI
-           install, the wheel in stock/ and an unpacked copy of it all pass; another version, an edited file or a checkout
-           of another commit does not. The `borzoi_pytorch` that `import` resolves must be that distribution's copy.
-  stack    python major.minor, torch, triton, flash-attn, transformers at the pinned versions (a torch local tag such
-           as +cu124 is ignored). Skipped by --package-only.
-  weights  (--weights) the four replicate snapshots in the hub cache as huggingface_hub resolves it ($HF_HUB_CACHE, else
-           $HF_HOME/hub or --hf-home/hub): models--johahi--flashzoi-replicate-<k>/snapshots/<revision>/: model.safetensors bytes + sha256 and
-           config.json sha256 per PINS.json. Four files of the pinned size are hashed: seconds each.
-Standard library only, so run.sh, the configs and the package can all call it; this file is the one place the pin check lives.
+Uses only the standard library and never imports torch.
 """
+
 import base64
 import hashlib
 import importlib.metadata as md
 import importlib.util
 import json
 import os
+import pathlib
 import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STACK_DISTS = {"torch": ("torch",), "triton": ("triton",), "flash-attn": ("flash-attn", "flash_attn"), "transformers": ("transformers",)}
+STACK_DISTS = {
+    "torch": ("torch",),
+    "triton": ("triton",),
+    "flash-attn": ("flash-attn", "flash_attn"),
+    "transformers": ("transformers",),
+}
 
 
 def sha256_file(path, chunk=1 << 24):
@@ -38,7 +35,7 @@ def sha256_file(path, chunk=1 << 24):
 
 
 def wheel_record(wheel_path):
-    """{relative file path: sha256 hex} for the package files the wheel's RECORD lists (dist-info entries excluded)."""
+    """Return {relative path: sha256 hex} for the package files in the wheel's RECORD."""
     want = {}
     with zipfile.ZipFile(wheel_path) as z:
         record = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
@@ -56,14 +53,14 @@ def check_package(pin):
     bad, detail = [], {"name": pin["name"], "version": None, "files": 0, "pinned": False}
     wheel_path = os.path.join(HERE, pin["wheel"])
     if not os.path.isfile(wheel_path):
-        return [f"stock/{pin['wheel']}: missing (the pinned wheel must sit next to this file)"], detail
+        return [f"stock/{pin['wheel']} is missing. It is needed to check the installed package."], detail
     try:
         dist = md.distribution(pin["name"])
     except md.PackageNotFoundError:
-        return [f"{pin['name']}: not installed; want {pin['version']} from {pin['wheel']}"], detail
+        return [f"{pin['name']}: not installed, expected {pin['version']} from {pin['wheel']}"], detail
     detail["version"] = dist.version
     if dist.version != pin["version"]:
-        bad.append(f"{pin['name']} {dist.version}: want {pin['version']} ({pin['wheel']})")
+        bad.append(f"{pin['name']} {dist.version}, expected {pin['version']} ({pin['wheel']})")
     want = wheel_record(wheel_path)
     mismatched, missing = [], []
     for rel, sha in sorted(want.items()):
@@ -74,16 +71,19 @@ def check_package(pin):
             mismatched.append(rel)
     detail["files"] = len(want) - len(missing) - len(mismatched)
     if missing:
-        bad.append(f"{pin['name']}: files the wheel's RECORD lists are absent from the install: {', '.join(missing)}")
+        bad.append(f"{pin['name']}: some installed files are missing: {', '.join(missing)}")
     if mismatched:
-        bad.append(f"{pin['name']}: files differ from the wheel's bytes: {', '.join(mismatched)}")
+        bad.append(f"{pin['name']}: some installed files differ from the originals: {', '.join(mismatched)}")
     top = os.path.basename(next(iter(want)).split("/")[0])
     spec = importlib.util.find_spec(top)
     installed_dir = os.path.realpath(str(dist.locate_file(top)))
     imported_dir = os.path.realpath(os.path.dirname(spec.origin)) if spec and spec.origin else None
     detail["import_dir"] = imported_dir
     if imported_dir != installed_dir:
-        bad.append(f"{top}: `import {top}` resolves to {imported_dir}, not the pinned distribution's {installed_dir} (a shadowing copy on sys.path)")
+        bad.append(
+            f"{top}: Python imports {top} from {imported_dir} instead of the installed copy in {installed_dir}. Check "
+            "PYTHONPATH and the working directory."
+        )
     detail["pinned"] = not bad
     return bad, detail
 
@@ -93,7 +93,7 @@ def check_stack(pin):
     py = f"{sys.version_info.major}.{sys.version_info.minor}"
     detail["python"] = sys.version.split()[0]
     if py != pin["python"]:
-        bad.append(f"python {detail['python']}: want {pin['python']}")
+        bad.append(f"python {detail['python']}, expected {pin['python']}")
     for key, names in STACK_DISTS.items():
         have = None
         for n in names:
@@ -104,48 +104,70 @@ def check_stack(pin):
                 continue
         detail[key] = have
         if have is None:
-            bad.append(f"{key}: not installed; want {pin[key]}")
+            bad.append(f"{key}: not installed, expected {pin[key]}")
         elif have.split("+", 1)[0] != pin[key]:
-            bad.append(f"{key} {have}: want {pin[key]}")
+            bad.append(f"{key} {have}, expected {pin[key]}")
     return bad, detail
 
 
 def hub_cache_dir(hf_home=None):
-    """The hub cache directory as huggingface_hub resolves it: HF_HUB_CACHE when set, else <HF_HOME or --hf-home>/hub, else None."""
+    """Return the configured Hugging Face hub cache directory, or None."""
     if os.environ.get("HF_HUB_CACHE"):
         return os.environ["HF_HUB_CACHE"]
     home = hf_home or os.environ.get("HF_HOME")
     return os.path.join(home, "hub") if home else None
 
 
+def unexpected(snapshot):
+    """Return the paths of any other default revision and any extra JSON files."""
+    repo, revision = snapshot.parents[1], snapshot.name
+    # The .json check ignores macOS ._ attribute files.
+    return [
+        *(p for p in [repo / "refs" / "main"] if p.is_file() and p.read_bytes() != revision.encode()),
+        *filter(os.path.lexists, [repo / "snapshots" / "main"]),
+        *(
+            p
+            for p in sorted(snapshot.iterdir())
+            if p.suffix == ".json" and p.name != "config.json" and not p.name.startswith("._")
+        ),
+    ]
+
+
 def check_weights(pins, hf_home):
     bad, detail = [], {}
     cache = hub_cache_dir(hf_home)
     if not cache:
-        return ["weights: neither HF_HUB_CACHE nor HF_HOME is set and no --hf-home given"], detail
+        return ["weights: set HF_HUB_CACHE or HF_HOME, or pass --hf-home"], detail
     detail["hub_cache"] = cache
     for repo, pin in pins["weights"].items():
         snap = os.path.join(cache, "models--" + repo.replace("/", "--"), "snapshots", pin["revision"])
         d = detail[repo] = {"snapshot": snap, "pinned": False}
         st, cfg = os.path.join(snap, "model.safetensors"), os.path.join(snap, "config.json")
         if not (os.path.isfile(st) and os.path.isfile(cfg)):
-            bad.append(f"{repo}: no model.safetensors + config.json under {snap}")
+            bad.append(f"{repo}: model.safetensors or config.json is missing from {snap}")
             continue
         size = os.path.getsize(st)
         if size != pin["bytes"]:
-            bad.append(f"{repo}: model.safetensors is {size} bytes; want {pin['bytes']}")
+            bad.append(f"{repo}: model.safetensors is {size} bytes, expected {pin['bytes']} (in {snap})")
             continue
         st_sha, cfg_sha = sha256_file(st), sha256_file(cfg)
         if st_sha != pin["model.safetensors_sha256"]:
-            bad.append(f"{repo}: model.safetensors sha256 {st_sha[:12]}…; want {pin['model.safetensors_sha256'][:12]}…")
+            bad.append(
+                f"{repo}: model.safetensors sha256 {st_sha[:12]}…, expected "
+                f"{pin['model.safetensors_sha256'][:12]}… (in {snap})"
+            )
         if cfg_sha != pins["config_json_sha256"]:
-            bad.append(f"{repo}: config.json sha256 {cfg_sha[:12]}…; want {pins['config_json_sha256'][:12]}…")
-        d["pinned"] = st_sha == pin["model.safetensors_sha256"] and cfg_sha == pins["config_json_sha256"]
+            bad.append(
+                f"{repo}: config.json sha256 {cfg_sha[:12]}…, expected {pins['config_json_sha256'][:12]}… (in {snap})"
+            )
+        others = unexpected(pathlib.Path(snap))
+        bad += [f"{repo}: {p} is unexpected. Move it elsewhere, or install into an empty folder" for p in others]
+        d["pinned"] = st_sha == pin["model.safetensors_sha256"] and cfg_sha == pins["config_json_sha256"] and not others
     return bad, detail
 
 
 def check(pins, package_only=False, weights=False, hf_home=None):
-    """(bad, detail): every mismatch as one named line; detail per section for the package's report."""
+    """Run the selected checks and return (mismatch lines, per-section details)."""
     bad, detail = check_package(pins["package"])
     detail = {"package": detail}
     if not package_only:
@@ -168,7 +190,7 @@ def main(argv):
             print("usage: check_pins.py [--package-only] [--weights] [--hf-home <dir>] [--quiet]", file=sys.stderr)
             return 2
         hf_home = args[i + 1]
-        del args[i:i + 2]
+        del args[i : i + 2]
     unknown = [a for a in args if a not in ("--package-only", "--weights", "--quiet")]
     if unknown:
         print(f"check_pins: unknown option(s) {unknown}", file=sys.stderr)
@@ -178,13 +200,13 @@ def main(argv):
     if "--quiet" not in args:
         p = detail["package"]
         if p["pinned"]:
-            print(f"{p['name']} {p['version']}: pinned ({p['files']} files == the wheel's RECORD)")
+            print(f"{p['name']} {p['version']}: OK ({p['files']} files match the originals)")
         if detail.get("stack") and not any(b.split(":")[0].split(" ")[0] in ("python", *STACK_DISTS) for b in bad):
             s = detail["stack"]
-            print("stack: pinned (" + ", ".join(f"{k} {v}" for k, v in s.items()) + ")")
+            print("dependencies: OK (" + ", ".join(f"{k} {v}" for k, v in s.items()) + ")")
         for repo, d in (detail.get("weights") or {}).items():
             if isinstance(d, dict) and d["pinned"]:
-                print(f"{repo}: pinned ({d['snapshot']})")
+                print(f"{repo}: OK ({d['snapshot']})")
     for b in bad:
         print(f"check_pins: {b}", file=sys.stderr)
     return 3 if bad else 0

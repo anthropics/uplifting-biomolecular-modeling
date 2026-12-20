@@ -1,3 +1,5 @@
+# From fused_attention_pair_bias.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17): uses 64-bit offsets in the pair-bias kernels.
 diff --git a/src/transformers/models/esmfold2/kernels/fused_attention_pair_bias.py b/src/transformers/models/esmfold2/kernels/fused_attention_pair_bias.py
 index 98b7223..f80c8ca 100644
 --- a/src/transformers/models/esmfold2/kernels/fused_attention_pair_bias.py

@@ -1,21 +1,9 @@
-"""The pin check of the gpnstar tree (stdlib only; CPU; runnable alone):
+"""Check the installed gpn, library versions and checkpoint files against stock/PINS.json.
 
-    python stock/check_pins.py [--weights DIR [--variant v100-200m|ce11-25m|m447-200m|p243-200m|tair10-25m|all]] [--gpu] [--quiet]
-
-(1) gpn is installed at the version AND from the commit stock/PINS.json pins (the dist-info direct_url.json of a
-    `pip install "gpn[inference] @ git+...@<commit>"` records the commit), and its installed modules are byte-identical
-    to the sources carried in stock/gpn-6f28c81b.tar.gz (src/gpn/*) — anything else is another stock: REFUSED, exit 3;
-    transformers off upstream's own hard pin (pyproject: transformers==5.15.0) is also another stock: REFUSED;
-(2) the library stack (torch / triton / huggingface_hub / safetensors / accelerate / numpy / zarr / cuDNN) against
-    `pins`: a distribution absent or off its pinned version is REFUSED here, at install time (the pinned stack underwrites the
-    kit's bitwise statement); at run time the kit names such drift on its ACTIVE line and proceeds;
-(3) --weights DIR: every pinned checkpoint file under DIR against weights.<repo>.files (sha256 and size). DIR may be
-    an HF_HOME (DIR/hub/models--songlab--<name>/snapshots/<commit>/), a hub cache directory (DIR/models--...), or one
-    snapshot directory itself. The files the model loader reads (weights_layout.required_files) must be present and
-    match: REFUSED otherwise; the other files of the snapshot are checked when present and named when absent;
-(4) --gpu: the visible device against gpus (named listed / unlisted).
-Exit status: 0 all pinned; 3 REFUSED (another stock, or checkpoint bytes off the pin); 2 usage error.
+Usage:
+    python stock/check_pins.py [--weights DIR [--variant NAME|all]] [--gpu] [--quiet] [--skip-package]
 """
+
 import argparse
 import fnmatch
 import hashlib
@@ -26,8 +14,9 @@ import tarfile
 from importlib import metadata as md
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PINNED_STACK = ("torch", "triton", "huggingface_hub", "safetensors", "accelerate", "numpy", "zarr", "nvidia_cudnn_cu13")   # refused when absent or off the pin
-REFUSED_IF_OFF = ("transformers",)                                                                                    # upstream's own hard pin: another stock when off
+# Libraries whose installed versions are checked against PINS.json.
+PINNED_STACK = ("torch", "triton", "huggingface_hub", "safetensors", "accelerate", "numpy", "zarr", "nvidia_cudnn_cu13")
+REFUSED_IF_OFF = ("transformers",)  # Upstream pins transformers to an exact version.
 
 
 def sha256_file(path, chunk=16 << 20):
@@ -48,7 +37,7 @@ def dist_version(name):
 
 
 def archive_sources(archive_path, package_dir="src/gpn"):
-    """{path relative to site-packages (gpn/...): sha256} of every file under <prefix>/src/gpn in the carried archive."""
+    """Return {path under site-packages: sha256} for files under src/gpn in the bundled archive."""
     out = {}
     with tarfile.open(archive_path, "r:gz") as t:
         for m in t.getmembers():
@@ -57,21 +46,21 @@ def archive_sources(archive_path, package_dir="src/gpn"):
             parts = m.name.split("/", 1)
             if len(parts) < 2 or not parts[1].startswith(package_dir + "/"):
                 continue
-            rel = "gpn/" + parts[1][len(package_dir) + 1:]
+            rel = "gpn/" + parts[1][len(package_dir) + 1 :]
             out[rel] = hashlib.sha256(t.extractfile(m).read()).hexdigest()
     return out
 
 
 def check_gpn(pins):
-    """(1): version, commit and byte equality of the installed package against the pin and the carried archive."""
+    """Check gpn's version, commit and files against the pin and the bundled archive."""
     up = pins["upstream"]["gpn"]
     try:
         dist = md.distribution("gpn")
     except md.PackageNotFoundError:
-        return [f"gpn: not installed (the stock is gpn {up['version']} from {up['repo']} @ {up['commit']})"], None
+        return [f"gpn is not installed. Install gpn {up['version']} from {up['repo']} at commit {up['commit']}"], None
     bad = []
     if dist.version != up["version"]:
-        bad.append(f"gpn {dist.version} is installed: the stock is {up['version']} @ {up['commit'][:8]}")
+        bad.append(f"gpn {dist.version} is installed, but {up['version']} (commit {up['commit'][:8]}) is required")
     commit = None
     try:
         raw = dist.read_text("direct_url.json")
@@ -80,18 +69,24 @@ def check_gpn(pins):
     except (OSError, ValueError):
         commit = None
     if commit is None:
-        commit_note = f"installed from the stock archive (files byte-identical), commit {up['commit'][:8]} per PINS"   # printed only when the byte comparison below passes
+        # This note is printed only if the file comparison below passes.
+        commit_note = f"same files as commit {up['commit'][:8]}"
     elif commit != up["commit"]:
-        bad.append(f"gpn was installed from commit {commit}: the stock is {up['commit']}")
-        commit_note = f"commit {commit[:8]} (off the pin)"
+        bad.append(f"gpn was installed from commit {commit}, but {up['commit']} is required")
+        commit_note = f"commit {commit[:8]} (unsupported)"
     else:
-        commit_note = f"commit {commit[:8]} == the pin"
+        commit_note = f"commit {commit[:8]}"
     archive = os.path.join(HERE, os.path.basename(up["archive"]))
     if not os.path.exists(archive):
-        return bad + [f"gpn: the carried archive {archive} is absent from stock/"], None
+        return bad + [f"cannot verify gpn: {archive} was not found"], None
     got = sha256_file(archive)
     if got != pins["archive"]["sha256"]:
-        return bad + [f"gpn: {os.path.basename(archive)} sha256 {got[:16]}... is not archive.sha256 {pins['archive']['sha256'][:16]}..."], None
+        return bad + [
+            (
+                f"cannot verify gpn: the sha256 of {os.path.basename(archive)} is {got[:16]}..., expected "
+                f"{pins['archive']['sha256'][:16]}..."
+            )
+        ], None
     n_ok, modified, missing = 0, [], []
     for rel, want in sorted(archive_sources(archive, up.get("package_dir", "src/gpn")).items()):
         p = dist.locate_file(rel)
@@ -102,37 +97,48 @@ def check_gpn(pins):
         else:
             modified.append(rel)
     if modified or missing:
-        bad.append(f"gpn: installed files differ from the carried archive — modified {modified[:5]}, missing {missing[:5]}")
-    return bad, f"gpn {dist.version}: pinned ({commit_note}; {n_ok} installed files byte-identical to {os.path.basename(archive)})"
+        bad.append(
+            f"the installed gpn differs from the original (modified: {modified[:5]}, missing: {missing[:5]}). "
+            "Reinstall it from the archive in gpnstar/stock/ with pip install --no-deps (this discards any edits)"
+        )
+    return (
+        bad,
+        (
+            f"gpn {dist.version}: correct version ({commit_note}; {n_ok} installed files match "
+            f"{os.path.basename(archive)})"
+        ),
+    )
 
 
 def check_stack(pins):
-    """(1)+(2): transformers against upstream's hard pin, then every pinned distribution of the stack against pins — absent or off its
-    version: refused (exit 3); at its version: named as pinned."""
+    """Check transformers and the pinned library versions against PINS.json."""
     bad, notes = [], []
     for name in REFUSED_IF_OFF:
         want, got = pins["pins"].get(name), dist_version(name)
         if got is None:
-            bad.append(f"{name}: not installed (the stock is {name}=={want})")
+            bad.append(f"{name} is not installed. Install {name}=={want}")
         elif str(got).split("+")[0] != str(want):
-            bad.append(f"{name} {got} is installed: upstream pins {name}=={want} — another stock")
+            bad.append(f"{name} {got} is installed, but gpn requires {name}=={want}")
         else:
-            notes.append(f"{name} {got}: pinned")
+            notes.append(f"{name} {got}: correct version")
     for name in PINNED_STACK:
         want, got = pins["pins"].get(name), dist_version(name)
         if want is None:
             continue
         if got is None:
-            bad.append(f"{name}: not installed (the pin is {want})")
+            bad.append(f"{name} is not installed. Install version {want}")
         elif str(got).split("+")[0] != str(want).split("+")[0]:
-            bad.append(f"{name} {got} is installed: the pin is {want} (pins) — install the pinned stack (environment/requirements.lock)")
+            bad.append(
+                f"{name} {got} is installed, but {want} is required. Install the versions in "
+                "environment/requirements.lock"
+            )
         else:
-            notes.append(f"{name} {got}: pinned")
+            notes.append(f"{name} {got}: correct version")
     return bad, notes
 
 
 def snapshot_dir(root, repo, commit):
-    """The snapshot directory of repo@commit under root (an HF_HOME, a hub cache dir, or the snapshot dir itself), or None."""
+    """Return the snapshot directory of repo@commit under root, or None."""
     name = "models--" + repo.replace("/", "--")
     for cand in (os.path.join(root, "hub", name, "snapshots", commit), os.path.join(root, name, "snapshots", commit)):
         if os.path.isdir(cand):
@@ -142,42 +148,80 @@ def snapshot_dir(root, repo, commit):
     return None
 
 
+def has_other_default(snap) -> bool:
+    """Return whether the cache's default revision differs from `snap`."""
+    snapshots, commit = os.path.split(snap)
+    try:
+        with open(os.path.join(os.path.dirname(snapshots), "refs", "main"), "rb") as fh:
+            return fh.read(100) != commit.encode()
+    except OSError:
+        return os.path.exists(os.path.join(snapshots, "main"))
+
+
+def has_other_settings(snap) -> bool:
+    """Return whether `snap` has JSON files besides config.json, or is unreadable."""
+    try:
+        return any(
+            name.endswith(".json") and name != "config.json" and not name.startswith("._") for name in os.listdir(snap)
+        )
+    except OSError:
+        return True
+
+
 def check_weights(root, keys, pins):
     bad, notes = [], []
-    required = pins.get("weights_layout", {}).get("required_files") or ["config.json", "*.safetensors", "phylo_dist/pairwise.npy", "phylo_dist/in_clade.npy"]
+    required = pins.get("weights_layout", {}).get("required_files") or [
+        "config.json",
+        "*.safetensors",
+        "phylo_dist/pairwise.npy",
+        "phylo_dist/in_clade.npy",
+    ]
     for key in keys:
         var = pins["variants"].get(key)
         if var is None:
-            bad.append(f"--variant {key}: no variants.{key} pin (pinned: {sorted(pins['variants'])})")
+            bad.append(f"unknown --variant {key}. Choose from: {sorted(pins['variants'])}")
             continue
         repo, commit = var["hf_repo"], var["snapshot_commit"]
         files = (pins["weights"].get(repo) or {}).get("files")
         if not files:
-            notes.append(f"{key}: weights.{repo} carries no digests (optional model) — nothing to check")
+            notes.append(f"{key}: skipped, because there are no checksums for {repo}")
             continue
         snap = snapshot_dir(root, repo, commit)
         if snap is None:
-            bad.append(f"{key}: no snapshot of {repo} @ {commit[:8]} under {root} (expected hub/models--{repo.replace('/', '--')}/snapshots/{commit}/)")
+            bad.append(
+                f"{key}: {repo} (revision {commit[:8]}) was not found in {root} (expected "
+                f"hub/models--{repo.replace('/', '--')}/snapshots/{commit}/)"
+            )
             continue
+        if snap != root and has_other_default(snap):
+            print(
+                f"check_pins: WARNING {key}: in this cache, the repository ID may refer to a different revision than "
+                f"the one checked. Load the model from {snap} instead.",
+                file=sys.stderr,
+            )
+        if has_other_settings(snap):
+            bad.append(f"{key}: {snap} contains a JSON file other than config.json, or cannot be read")
         n_ok, absent_optional = 0, []
         for rel, want in sorted(files.items()):
             p = os.path.join(snap, rel)
             is_required = any(fnmatch.fnmatch(rel, pat) for pat in required)
             if not os.path.exists(p):
                 if is_required:
-                    bad.append(f"{key}: {rel} is absent from {snap} (read at load)")
+                    bad.append(f"{key}: the required file {rel} was not found in {snap}")
                 else:
                     absent_optional.append(rel)
                 continue
-            real = os.path.realpath(p)
-            size, got = os.path.getsize(real), sha256_file(real)
+            size, got = os.path.getsize(p), sha256_file(p)
             if got != want["sha256"] or size != want["size_bytes"]:
-                bad.append(f"{key}: {rel} sha256 {got[:16]}... / {size} bytes is not the pin's {want['sha256'][:16]}... / {want['size_bytes']} bytes (weights.{repo})")
+                bad.append(
+                    f"{key}: {rel} has sha256 {got[:16]}... ({size} bytes), expected {want['sha256'][:16]}... "
+                    f"({want['size_bytes']} bytes) for {repo}"
+                )
             else:
                 n_ok += 1
-        note = f"{key}: {snap} — {n_ok}/{len(files)} pinned files present and identical (weights.{repo} @ {commit[:8]})"
+        note = f"{key}: {snap}: {n_ok}/{len(files)} files verified ({repo}, revision {commit[:8]})"
         if absent_optional:
-            note += f"; absent, not read at load: {absent_optional}"
+            note += f"; optional files not found: {absent_optional}"
         notes.append(note)
     return bad, notes
 
@@ -186,25 +230,50 @@ def check_gpu(pins):
     try:
         import torch
     except ImportError:
-        return ["--gpu: torch is not importable"]
+        return ["--gpu: could not import torch"]
     if not torch.cuda.is_available():
-        return ["--gpu: no CUDA device visible"]
+        return ["--gpu: no CUDA device was found"]
     notes = []
     for i in range(torch.cuda.device_count()):
-        cc = torch.cuda.get_device_capability(i); sm = f"sm_{cc[0]}{cc[1]}"
+        cc = torch.cuda.get_device_capability(i)
+        sm = f"sm_{cc[0]}{cc[1]}"
         mib = torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)
-        cls = next((k for k, v in pins.get("gpus", {}).items() if v["sm"] == sm and abs(mib - v["memory_mib"]) <= 0.1 * v["memory_mib"]), None)
-        notes.append(f"gpu {i}: {torch.cuda.get_device_name(i)} {sm} {mib} MiB — " + (f"listed ({cls})" if cls else "unlisted (not a class the kit was measured on: engaged and named)"))
+        cls = next(
+            (
+                k
+                for k, v in pins.get("gpus", {}).items()
+                if v["sm"] == sm and abs(mib - v["memory_mib"]) <= 0.1 * v["memory_mib"]
+            ),
+            None,
+        )
+        notes.append(
+            f"GPU {i}: {torch.cuda.get_device_name(i)} {sm} {mib} MiB, "
+            + (f"tested ({cls})" if cls else "untested (the optimizations will still be applied)")
+        )
     return notes
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Check the installed gpn, the library stack and (optionally) the checkpoint files against stock/PINS.json.")
-    ap.add_argument("--weights", default=None, help="HF_HOME, hub cache dir, or a snapshot dir holding the pinned checkpoints")
-    ap.add_argument("--variant", default="v100-200m", help="a variants key of PINS.json, a comma list, or 'all' (with --weights)")
+    ap = argparse.ArgumentParser(
+        description=(
+            "Check that gpn, its dependencies and (optionally) the model weights match the versions in stock/PINS.json."
+        )
+    )
+    ap.add_argument(
+        "--weights",
+        default=None,
+        help="also verify the weights in this directory (HF_HOME, a Hub cache or a model snapshot)",
+    )
+    ap.add_argument(
+        "--variant",
+        default="v100-200m",
+        help="models to verify with --weights: a name, a comma-separated list or 'all' (default: v100-200m)",
+    )
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--skip-package", action="store_true", help="skip (1)/(2): check only --weights / --gpu (e.g. before the stack is installed)")
+    ap.add_argument(
+        "--skip-package", action="store_true", help="skip the package checks and run only --weights or --gpu"
+    )
     a = ap.parse_args()
     pins = json.load(open(os.path.join(HERE, "PINS.json")))
     bad, notes = [], []
@@ -214,11 +283,15 @@ def main():
         if note and not b:
             notes.append(note)
         b, n = check_stack(pins)
-        bad += b; notes += n
+        bad += b
+        notes += n
     if a.weights:
-        keys = sorted(pins["variants"]) if a.variant == "all" else [k.strip() for k in a.variant.split(",") if k.strip()]
+        keys = (
+            sorted(pins["variants"]) if a.variant == "all" else [k.strip() for k in a.variant.split(",") if k.strip()]
+        )
         b, n = check_weights(a.weights, keys, pins)
-        bad += b; notes += n
+        bad += b
+        notes += n
     if a.gpu:
         notes += check_gpu(pins)
     if not a.quiet:
@@ -226,7 +299,7 @@ def main():
             print(f"check_pins: {n}")
     if bad:
         for b in bad:
-            print(f"check_pins: REFUSED {b}", file=sys.stderr)
+            print(f"check_pins: ERROR: {b}", file=sys.stderr)
         sys.exit(3)
     print("check_pins: OK")
 

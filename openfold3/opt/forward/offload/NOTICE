@@ -11,10 +11,11 @@ The three modules are modified works of those statements, distributed under the 
 This add-on contains:
     of3o/of3o_confidence.py — a modified copy of OpenFold3 0.4.1 confidence-scoring statements (row-chunked); its header keeps the
     upstream copyright line and marks the change.
-    of3o/of3o_blockreduce.py — row-block reductions that apply OpenFold3 0.4.1's single-device finishing statements verbatim on
-    row-block tensors; marked in the source.
+    of3o/of3o_blockreduce.py — row-block reductions that let of3o_confidence.py apply OpenFold3 0.4.1's single-device finishing statements verbatim on
+    row-block tensors; marked in the source. of3o_blockreduce.py itself holds statements of Protenix's confidence head (https://github.com/bytedance/Protenix;
+    Apache License, Version 2.0; "Copyright 2024 ByteDance and/or its affiliates."), which the kit-level notices file names.
     of3o/of3_offload.py — replaces OpenFold3 0.4.1 functions at import time (installed by of3o/sitecustomize.py); the functions it
-    installs restate the stock statements with stock chunk boundaries, changing tensor residency only; marked in the source.
+    installs restate the stock statements, changing tensor residency and running some in row blocks.
   * config/stock_predict_c16.yml, config/shipped_predict_c16.yml — configuration overlays over OpenFold3's configuration keys.
-Third-party software USED (not redistributed): OpenFold3 (Apache-2.0), PyTorch (BSD-3-Clause), NVIDIA cuEquivariance (its own licence;
+Third-party software USED: OpenFold3 (Apache-2.0), PyTorch (BSD-3-Clause), NVIDIA cuEquivariance (its own licence;
 installed by the user).
