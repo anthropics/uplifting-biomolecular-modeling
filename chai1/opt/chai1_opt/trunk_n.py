@@ -1,20 +1,9 @@
-"""chai1_opt.trunk_n — the eager trunk at the live-token extent (lever ``trunk_n``, fast / big; tolerance-class).
+"""Run the Chai-1 trunk on the unpadded tokens, rounded up to a multiple of 64.
 
-Upstream pads every input to the next of its crops (256 / 384 / 512 / 768 / 1024 / 1536 / 2048 tokens; the padding trails the live tokens and
-``token_single_mask`` is False there) and every exported component runs at the padded crop.  The kit's trunk is the structured eager trunk
-(``chai1_eager.trunk``: shape-generic — the same modules at any token count), so this lever runs each trunk call (all recycles) on the leading
-``N' = min(crop, ceil(n_live / GRID) * GRID)`` token positions: the ten token-indexed inputs of ``Trunk.forward`` are narrowed to ``N'`` (single [B, N, .]
-on dim 1; pair / masks on dims 1 and 2; the MSA features and mask on their token dim; the template features and masks on both token dims) and the two
-outputs (the single and pair trunk representations, bf16) are padded back to the crop with zeros before they return to upstream's loop — the token
-embedders, the diffusion module and the confidence head (per-crop transpiles of the exports) run at the stock crop unchanged, and every consumer of
-the trunk representations masks the padded positions (token attention keys, atom<->token aggregation, the confidence head's pair operations).
-Numerics: tolerance-class — the reduction extents of the trunk's own statements (triangle-multiplication K, softmax lengths, the outer-product mean's
-token GEMMs) change with N', so outputs differ from the crop-padded run within the fast tier's tolerance (the class of ``msa_rows``); never on exact.
-GRID = 64: the tile multiple of the trunk's kernels (fpf_trimul_v4 cells, SDPA); the triangle-attention provider serves the crops its table lists and names
-its row (or the cuDNN statement) at other N' — counted on its own LEVER line.
+Outputs are zero-padded back to the crop size and differ slightly from upstream's. This relies on
+every consumer of the trunk outputs masking the padded positions.
+"""
 
-Every call books ``served`` (shape ``N<crop>-><N'>``) or a declared step-aside: ``no_pad`` (N' == crop: nothing to cut), ``layout`` (the live tokens
-are not the leading positions, or an input's token dims are not the crop's — the trunk runs at the crop)."""
 import sys
 from typing import Optional
 
@@ -24,19 +13,25 @@ GRID = 64
 STRATEGY = "LOCAL.chai1.trunk_n"
 EXPECTED_FALLBACKS = ("no_pad", "layout")
 TAG = "[chai1-opt]"
-# Trunk.forward's token-indexed inputs -> the dims that index tokens
+# Token dims of each token-indexed input to `Trunk.forward`.
 TOKEN_DIMS = {
-    "token_single_trunk_initial_repr": (1,), "token_single_trunk_repr": (1,), "token_single_mask": (1,),
-    "token_pair_trunk_initial_repr": (1, 2), "token_pair_trunk_repr": (1, 2), "token_pair_mask": (1, 2),
-    "msa_input_feats": (2,), "msa_mask": (2,),
-    "template_input_feats": (2, 3), "template_input_masks": (2, 3),
+    "token_single_trunk_initial_repr": (1,),
+    "token_single_trunk_repr": (1,),
+    "token_single_mask": (1,),
+    "token_pair_trunk_initial_repr": (1, 2),
+    "token_pair_trunk_repr": (1, 2),
+    "token_pair_mask": (1, 2),
+    "msa_input_feats": (2,),
+    "msa_mask": (2,),
+    "template_input_feats": (2, 3),
+    "template_input_masks": (2, 3),
 }
 
 
 def new_ledger(expected=EXPECTED_FALLBACKS):
     from opt_core.counters import Ledger
 
-    class TrunkNLedger(Ledger):                       # a run whose every call had nothing to cut (inputs at a crop boundary) holds the gate: declared words only
+    class TrunkNLedger(Ledger):  # Let gate() pass even if every call used the full crop size.
         def gate(self, name=None, *, require_served=False):
             return Ledger.gate(self, name, require_served=require_served)
 
@@ -44,24 +39,28 @@ def new_ledger(expected=EXPECTED_FALLBACKS):
 
 
 class TrunkN:
-    """The plan per trunk call: ``narrow(kw) -> kw'`` and ``pad(out) -> out`` (None from ``plan`` = the call runs at the crop, word booked)."""
+    """Decide per trunk call whether to narrow inputs to the unpadded tokens."""
 
     def __init__(self, ledger, grid: int = GRID):
         self.ledger, self.grid = ledger, int(grid)
         self.calls = {"served": 0, "no_pad": 0, "layout": 0}
-        self.last = None                                # (crop, N', n_live) of the last served call
-        self._mask_ref = None                           # (mask tensor, n_live, leading?) — one host read per distinct mask object (the recycles of a fold share it)
+        self.last = None
+        self._mask_ref = None  # Cache for _live(), to avoid repeated GPU syncs.
 
     chai1_opt_lever = NAME
 
     def describe(self) -> dict:
-        return {"grid": self.grid, "last": (f"N{self.last[0]}->{self.last[1]} live={self.last[2]}" if self.last else "none"), "calls": dict(self.calls)}
+        return {
+            "grid": self.grid,
+            "last": (f"N{self.last[0]}->{self.last[1]} live={self.last[2]}" if self.last else "none"),
+            "calls": dict(self.calls),
+        }
 
     def _live(self, mask):
         ref = self._mask_ref
         if ref is not None and ref[0] is mask:
             return ref[1], ref[2]
-        m = mask if mask.dim() == 1 else mask.reshape(-1, mask.shape[-1]).any(0)       # [N]: live over the batch
+        m = mask if mask.dim() == 1 else mask.reshape(-1, mask.shape[-1]).any(0)
         n_live = int(m.sum().item())
         leading = bool(m[:n_live].all().item()) if n_live else True
         self._mask_ref = (mask, n_live, leading)
@@ -69,26 +68,31 @@ class TrunkN:
 
     def plan(self, kw: dict):
         import torch
+
         mask = kw.get("token_single_mask")
         pm = kw.get("token_pair_mask")
         if mask is None or pm is None or not torch.is_tensor(mask) or mask.dim() != 2:
-            self.ledger.fallback("layout"); self.calls["layout"] += 1
+            self.ledger.fallback("layout")
+            self.calls["layout"] += 1
             return None
         N = int(mask.shape[1])
         n_live, leading = self._live(mask)
         n2 = min(N, max(self.grid, -(-n_live // self.grid) * self.grid))
         if n2 >= N:
-            self.ledger.fallback("no_pad"); self.calls["no_pad"] += 1
+            self.ledger.fallback("no_pad")
+            self.calls["no_pad"] += 1
             return None
         if not leading:
-            self.ledger.fallback("layout"); self.calls["layout"] += 1
+            self.ledger.fallback("layout")
+            self.calls["layout"] += 1
             return None
-        for k, dims in TOKEN_DIMS.items():                                             # every token dim present must be the crop's
+        for k, dims in TOKEN_DIMS.items():  # Fall back if any token dim differs from the crop size.
             v = kw.get(k)
             if v is None:
                 continue
             if not torch.is_tensor(v) or any(d >= v.dim() or int(v.shape[d]) != N for d in dims):
-                self.ledger.fallback("layout"); self.calls["layout"] += 1
+                self.ledger.fallback("layout")
+                self.calls["layout"] += 1
                 return None
         return _Plan(self, N, n2, n_live)
 
@@ -110,18 +114,20 @@ class _Plan:
 
     def pad(self, outs):
         import torch.nn.functional as F
+
         s, z = outs[0], outs[1]
         p = self.N - self.n
-        s = F.pad(s, (0, 0, 0, p))                      # [B, N', c_s]      -> [B, N, c_s]
-        z = F.pad(z, (0, 0, 0, p, 0, p))                # [B, N', N', c_z]  -> [B, N, N, c_z]
+        s = F.pad(s, (0, 0, 0, p))
+        z = F.pad(z, (0, 0, 0, p, 0, p))
         o = self.owner
-        o.ledger.serve(f"N{self.N}->{self.n}"); o.calls["served"] += 1; o.last = (self.N, self.n, self.n_live)
+        o.ledger.serve(f"N{self.N}->{self.n}")
+        o.calls["served"] += 1
+        o.last = (self.N, self.n, self.n_live)
         return (s, z) + tuple(outs[2:])
 
 
 def reclass(tw, impl: TrunkN):
-    """Give the installed trunk wrapper (``chai1_eager.stack.EagerTrunkWrapper`` or a subclass another lever made of it) a forward that narrows the
-    call to the plan's N' and pads the outputs back; cooperative with ``chai1_opt.big``'s BigTrunk (either order: both call their base's forward)."""
+    """Patch the trunk wrapper to narrow its inputs and pad outputs back to the crop."""
     base = type(tw)
     if getattr(base, "_chai1_trunk_n", False):
         return tw

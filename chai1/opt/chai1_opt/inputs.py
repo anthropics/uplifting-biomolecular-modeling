@@ -1,37 +1,28 @@
-"""Inputs for ``pred``: the items file, translated to the kit driver's own input spec (the one translation; host-side, no torch).
+"""Load prediction items from a JSON items file or a single FASTA file.
 
-The kit driver takes ``fasta:<path>`` specs, comma-joined, plus one ``--msa_dir`` of chai ``.aligned.pqt`` files matched by sequence
-(``chai_worker.py`` usage; ``chai_proto.input_spec`` / ``fasta_spec``); every FASTA is folded verbatim, as chai-lab reads it. The package's
-items file is a JSON document of the same facts:
-
-    {"msa_dir": "msas/",                                   # optional: the run's .aligned.pqt directory (every route folds an item with msa_directory=<it> only when
-                                                          # a chain's .aligned.pqt is there, else None — chai-lab's default; absent: None for every item)
-     "items": [{"id": "1BRS_1to1", "fasta": "1BRS_1to1.fasta", "seeds": [0, 1, 2]}]}
-
-``id`` defaults to the FASTA stem; ``seeds`` is optional (settings.seeds_for). Also accepted: the kit's own ``tests/public_inputs/PACK.json``
-(``entries`` with ``name`` / ``fasta``), a bare JSON list of items, and a ``.fasta`` path (one item). Relative paths resolve against the items
-file. The item key — the output directory name — is the kit's own (``chai_proto.fasta_spec(...)["key"]``, the FASTA stem): the package calls
-that function, it does not restate it; two items with one stem are refused by name.
+Relative paths resolve against the items file's directory.
 """
+
 from __future__ import annotations
 
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List, Optional
 
 
 @dataclass
 class Item:
     id: str
-    fasta: str                                  # absolute path
+    fasta: str
     seeds: Optional[List[int]] = None
-    key: Optional[str] = None                   # filled by resolve_keys (the kit's rule)
+    key: Optional[str] = None
 
     @property
     def uid(self) -> str:
-        """The kit driver's input spec for this item."""
-        return f"fasta:{self.fasta}"
+        """Return the driver's input spec, percent-escaping commas, which separate specs."""
+        return "fasta:" + self.fasta.replace("%", "%25").replace(",", "%2C")
 
 
 @dataclass
@@ -41,17 +32,26 @@ class Items:
     source: Optional[str] = None
 
 
+def absolute(path: str) -> str:
+    """Like abspath, but if the path exists, follow the symlink in "link/.." as chai-lab does."""
+    plain, (folder, name) = os.path.abspath(path), os.path.split(path)
+    if ".." in str(path) and os.path.lexists(path) and os.path.realpath(path) != os.path.realpath(plain):
+        return os.path.normpath(os.path.join(os.path.realpath(folder), name))
+    return plain
+
+
 def _abs(base: str, p: str) -> str:
-    return p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p))
+    return p if os.path.isabs(p) else absolute(os.path.join(base, p))
 
 
 def load(path: str) -> Items:
-    path = os.path.abspath(path)
+    path = absolute(path)
     base = os.path.dirname(path)
-    if path.lower().endswith((".fasta", ".fa")):
+    if path.lower().endswith((".fasta", ".fa")) or (text := Path(path).read_bytes()).lstrip().startswith(b">"):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"FASTA not found: {path}")
         return Items([Item(id=os.path.splitext(os.path.basename(path))[0], fasta=path)], source=path)
-    with open(path, "r", encoding="utf-8") as fh:
-        doc = json.load(fh)
+    doc = json.loads(text)
     msa_dir = None
     if isinstance(doc, dict):
         msa_dir = doc.get("msa_dir")
@@ -74,31 +74,78 @@ def load(path: str) -> Items:
         items.append(Item(id=str(ident), fasta=fasta, seeds=([int(s) for s in seeds] if seeds else None)))
     if not items:
         raise ValueError(f"{path}: no items")
+    from .settings import FOLD_KEYS
+
+    given = {
+        key for r in [*raw, doc] if isinstance(r, dict) for key, x in r.items() if x not in (None, "", [], msa_dir)
+    }
+    if own := sorted(given & {*FOLD_KEYS, "msa_dir", "msa_directory", "seed"}):
+        raise ValueError(
+            f"pred does not support {', '.join(own)} in {path}. Use the command-line flags instead "
+            "(--template-hits-path for templates), with a separate run for each set of settings. "
+            "Nothing was sent or folded."
+        )
+    ignored = {key for r in raw for key in r} - {"fasta", "seeds", "id", "name", "source", "n_protein_tokens"}
+    if ignored := ignored | (
+        {*doc} - {"items", "entries", "msa_dir", "description"} if isinstance(doc, dict) else set()
+    ):
+        from .pitfalls import warn
+
+        warn(
+            f"pred ignores {', '.join(sorted(ignored))} in {path}. It reads only the file's msa_dir and each item's "
+            "fasta and seeds. Give other settings as flags"
+        )
     return Items(items, msa_dir=(_abs(base, msa_dir) if msa_dir else None), source=path)
 
 
 def resolve_keys(its: Items, chai_proto) -> Items:
-    """Fill ``key`` with the kit's own ``fasta_spec`` (the module object is passed in: only the pred process imports the kit). Refuses two
-    items that would share an output directory."""
+    """Set each item's output key with the kit's `fasta_spec`, rejecting duplicate keys."""
     seen = {}
     for it in its.items:
         it.key = chai_proto.fasta_spec(it.fasta)["key"]
         if it.key in seen:
-            raise ValueError(f"items {seen[it.key]!r} and {it.id!r} share the kit key {it.key!r} (the same FASTA stem: one output directory)")
+            raise ValueError(
+                f"items {seen[it.key]!r} and {it.id!r} have the same FASTA stem {it.key!r}, so they would write to "
+                "the same output directory"
+            )
         seen[it.key] = it.id
     return its
 
 
 def uids_arg(items: List[Item]) -> str:
-    """The driver's first positional argument: comma-joined specs (the kit driver's own ``uids`` grammar, ``chai_worker.py`` argparse)."""
     return ",".join(it.uid for it in items)
 
 
-def to_plan(its: Items, items: List[Item], seeds_by_item: dict, st: dict, det_level: int, msa_dir: Optional[str]) -> dict:
-    """The stock caller's input (one process per invocation, every item): everything it needs without importing the kit — the fold
-    keywords (settings.from_args ``fold``), the knobs given a non-default value (``non_default``: the pass-through gate's allowance), ``device``
-    (None = stock's default), det, MSAs, items (``seeds`` None = no seed named: stock's unseeded call)."""
-    return {"schema": "chai1_opt.plan/2", "fold": dict(st["fold"]), "non_default": dict(st.get("non_default") or {}), "device": st.get("device"),
-            "det": int(det_level), "msa_dir": msa_dir,
-            "items": [{"id": it.id, "key": it.key, "fasta": it.fasta, "seeds": (list(seeds_by_item[it.key]) if seeds_by_item[it.key] else None)}
-                      for it in items]}
+def batches(items: List[Item]) -> List[List[Item]]:
+    """Split items into batches that fit Linux's 128 KiB limit per command-line argument."""
+    made, used = [], 0
+    for it in items:
+        size = len(os.fsencode(it.uid)) + 1
+        if not made or used + size > 120_000:
+            made, used = made + [[]], 0
+        made[-1].append(it)
+        used += size
+    return made
+
+
+def to_plan(
+    its: Items, items: List[Item], seeds_by_item: dict, st: dict, det_level: int, msa_dir: Optional[str]
+) -> dict:
+    """Return the inputs and settings for the subprocess that runs upstream in mode `off`."""
+    return {
+        "schema": "chai1_opt.plan/2",
+        "fold": dict(st["fold"]),
+        "non_default": dict(st.get("non_default") or {}),
+        "device": st.get("device"),
+        "det": int(det_level),
+        "msa_dir": msa_dir,
+        "items": [
+            {
+                "id": it.id,
+                "key": it.key,
+                "fasta": it.fasta,
+                "seeds": (list(seeds_by_item[it.key]) if seeds_by_item[it.key] else None),
+            }
+            for it in items
+        ],
+    }

@@ -1,13 +1,10 @@
-# ColabDesign optimization kit — the tested stack's conda environment as an explicit package list: every package of the environment at /opt/conda,
-# each as its conda-forge URL and md5 (336 packages, linux-64 + noarch; nothing is solved at install). CPython 3.10.18 (/opt/conda/bin/python),
-# jax 0.6.0 with jaxlib 0.6.0 in conda-forge's CUDA 12 build (cuda126py310hec873cc_200: it carries the jax-cuda12-plugin / jax-cuda12-pjrt 0.6.0 entries and
-# the xla_cuda12 plugin), dm-haiku 0.0.17, numpy 1.26.4, scipy 1.15.2, and the CUDA 12.9 libraries the plugin loads from /opt/conda/lib (LD_LIBRARY_PATH;
-# cudart 12.9.79, cuBLAS 12.9.2.10, cuDNN 9.10.2.21, NCCL 2.30.7.1) with cuda-nvcc 12.9.86 for ptxas, plus the rest of BindCraft's package list
-# (biopython, pandas, matplotlib, seaborn, openmm 8.6.0, pdbfixer 1.12, ffmpeg, py3dmol …) and the environment's own pip 25.1.1 / setuptools 80.9.0.
-# micromamba, mamba and conda install this file as it stands, at any prefix:
-#   micromamba create -y -n colabdesign-kit -f colabdesign/environment/conda-linux-64.lock     (README.md 'Setup' route C; environment/Dockerfile installs it at /opt/conda)
-# pip then adds stock ColabDesign from colabdesign/stock/ and the entries of requirements.lock, and `run.sh install` adds the kit (README.md 'Setup').
-# The GPU driver is the host's and must load these CUDA 12.9 libraries (tested with driver 575; CUDA 12 minor-version compatibility from R525 on, untested here).
+# Explicit conda environment for the ColabDesign kit (linux-64), pinned by URL and md5.
+# It has JAX and its CUDA libraries, plus the rest of BindCraft's package list.
+#
+# Create it with:
+#     micromamba create -y -n colabdesign-kit -f colabdesign/environment/conda-linux-64.lock
+# Then pip install the packages in requirements.lock and run `run.sh install`.
+# The host's GPU driver must support the CUDA 12.9 libraries installed here.
 @EXPLICIT
 https://conda.anaconda.org/conda-forge/linux-64/_libgcc_mutex-0.1-conda_forge.tar.bz2#d7c89558ba9fa0495403155b64376d81
 https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-2_gnu.tar.bz2#73aaf86a425cc6e73fcf236a5a46396d
@@ -24,7 +21,7 @@ https://conda.anaconda.org/conda-forge/linux-64/brotli-1.2.0-h505cf86_3.conda#6f
 https://conda.anaconda.org/conda-forge/linux-64/brotli-bin-1.2.0-h9908984_3.conda#8929291d9efc59715df1cfa7daf5e3ed
 https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-h4bc722e_7.conda#62ee74e96c5ebb0af99386de58cf9553
 https://conda.anaconda.org/conda-forge/linux-64/c-ares-1.34.8-hebe6cf0_2.conda#3ad2b403be8fc5612b9159e2ce621f69
-https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2025.7.9-hbd8a1cb_0.conda#54521bf3b59c86e2f55b7294b40a04dc
+https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.10.18-hbd8a1cb_0.conda#f9f6a9cf041f31438b034dac016e6429
 https://conda.anaconda.org/conda-forge/linux-64/cairo-1.18.4-h3394656_0.conda#09262e66b19567aff4f592fb53b28760
 https://conda.anaconda.org/conda-forge/noarch/chex-0.1.90-pyhd8ed1ab_0.conda#16d1408b8727d5cabb745b37b6a05207
 https://conda.anaconda.org/conda-forge/linux-64/contourpy-1.3.2-py310h3788b33_0.conda#b6420d29123c7c823de168f49ccdfe6a
@@ -316,7 +313,7 @@ https://conda.anaconda.org/conda-forge/noarch/wayland-protocols-1.49-hd8ed1ab_0.
 https://conda.anaconda.org/conda-forge/noarch/wcwidth-0.8.2-pyhd8ed1ab_0.conda#99f7755ec8648a042b0dbe906234f888
 https://conda.anaconda.org/conda-forge/noarch/wheel-0.45.1-pyhd8ed1ab_1.conda#75cb7132eb58d97896e173ef12ac9986
 https://conda.anaconda.org/conda-forge/linux-64/wrapt-2.3.0-py310h7c4b9e2_0.conda#e0a8147046580d292fb9718904737688
-https://conda.anaconda.org/conda-forge/linux-64/x264-1%21164.3095-h166bdaf_2.tar.bz2#6c99772d483f566d59e25037fea2c4b1
+https://conda.anaconda.org/conda-forge/linux-64/x264-1!164.3095-h166bdaf_2.tar.bz2#6c99772d483f566d59e25037fea2c4b1
 https://conda.anaconda.org/conda-forge/linux-64/x265-3.5-h924138e_3.tar.bz2#e7f6ed84d4623d52ee581325c1587a6b
 https://conda.anaconda.org/conda-forge/linux-64/xcb-util-0.4.1-h4f16b4b_2.conda#fdc27cb255a7a2cc73b7919a968b48f0
 https://conda.anaconda.org/conda-forge/linux-64/xcb-util-cursor-0.1.6-hb03c661_0.conda#4d1fc190b99912ed557a8236e958c559

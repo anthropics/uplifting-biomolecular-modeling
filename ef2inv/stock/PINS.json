@@ -1,6 +1,6 @@
 {
  "engine": "ef2inv",
- "model": "ESMFold2 binder inversion (hallucination): the ESM cookbook's gradient-guided binder design through ESMFold2-Experimental-Fast(-Cutoff2025) distograms with an ESMC-6B pseudo-perplexity term, scored by four hero critics (the file's own docstring: 'Algorithm 11 Gradient-Guided Binder Sequence Optimization', l.982)",
+ "model": "ESMFold2 binder inversion (hallucination): the ESM cookbook's gradient-guided binder design",
  "upstream": {
   "repo": "https://github.com/Biohub/esm",
   "commit": "d0207ea3c8cbf072679ece3bb332787d25e06852",
@@ -9,7 +9,7 @@
   "commit_subject": "Oss sync: esm 3.4.0 (#382)",
   "commit_date": "2026-08-21T18:24:15-07:00",
   "file": "cookbook/tutorials/binder_design.py",
-  "install": "an editable checkout of the repo at the commit (pip install -e; direct_url.json dir_info.editable; git HEAD d0207ea3, porcelain clean); the file is read from <esm package dir>/../cookbook/tutorials/binder_design.py, or from EF2INV_COOKBOOK_STOCK when set (README.md §Variables)",
+  "install": "An editable install (pip install -e) of this commit. The script is read from that checkout, or from EF2INV_COOKBOOK_STOCK if set.",
   "archive": "stock/esm-d0207ea3.tar.gz",
   "git_describe": "v3.2.3-27-gd0207ea (no tag at the commit)",
   "file_last_changed_by": "1b52073 2026-08-20T13:44:59-07:00 'OSS sync: esm 4.0.0 (#376)' (the last commit touching cookbook/tutorials/binder_design.py at or before d0207ea3)",
@@ -18,7 +18,7 @@
  "archive_recipe": "git archive --format=tar --prefix=esm-d0207ea3/ d0207ea3c8cbf072679ece3bb332787d25e06852 -- cookbook/tutorials/binder_design.py esm/models/esmfold2 esm/utils/structure esm/utils/constants pyproject.toml LICENSE.md README.md | gzip -n -9",
  "python": "3.12.14",
  "pinned_stack": {
-  "tested_on": "the pinned stack: the base environment below + the two wheels of image_recipe; a documentation line — nothing compares against it",
+  "tested_on": "the pinned stack: the base environment below + the two wheels of image_recipe",
   "python": "3.12.14",
   "torch": "2.11.0+cu128",
   "triton": "3.6.0",
@@ -33,17 +33,17 @@
   "transformers": "4.57.6 @ ef32577f55da19a4989cd7b22e004dc43a4998cb (pip VCS install, direct_url.json vcs_info.commit_id)",
   "arch_variants": {
    "sm80": {
-    "for_cards": "compute capability 8.0 — the A100, 80 GB or 40 GB (`NVIDIA A100-SXM4-80GB` / `NVIDIA A100 80GB PCIe`: nvidia-smi 81920 MiB; `NVIDIA A100-SXM4-40GB`: 40960 MiB); configs/a100.env",
-    "what_differs": "only the two compiled wheels of image_recipe, built from the SAME sources (flash-attn 2.8.3 PyPI sdist sha256 1e71dd64…; NVIDIA/TransformerEngine @ 42b840051647) against the same torch 2.11.0+cu128 / CUDA 12.8 / python 3.12.14 for CUDA archs 80;90 (sm_80 added, sm_90 kept: the variant also runs on the H100) — every other package, version string and environment variable of pinned_stack is identical, so stock/check_pins.py's version comparison holds unchanged on this variant",
-    "built": "by environment/Dockerfile with `--build-arg STACK=img_ef2inv_a100` (README.md Setup): the file's one arch table gives this stack FLASH_ATTN_CUDA_ARCHS=80;90, NVTE_CUDA_ARCHS=80;90 and TORCH_CUDA_ARCH_LIST=8.0;9.0, and its build route (WHEELS_FROM=build — the only route for this stack; WHEELS_FROM=prebuilt is refused by name) compiles both wheels inside the image with every other setting of image_recipe (sources, compiler, MAX_JOBS rule, transformer_engine's python dependencies, image_env) — the two wheel files are that build's own product: no published sm_80 wheel pair exists, so no wheel sha256 is pinned for this variant (image_recipe's shas are the sm_90 pair's and name STACK=img_ef2inv only)"
+    "for_cards": "A100, 80 GB or 40 GB (configs/a100.env)",
+    "what_differs": "flash-attn and transformer_engine are compiled from the same sources for sm_80 and sm_90, so the image also runs on the H100.",
+    "built": "From source only, by environment/Dockerfile with --build-arg STACK=img_ef2inv_a100. These wheels have no pinned sha256."
    }
   },
   "image_recipe": {
-   "layer": "on the base environment (python / torch / triton / cuequivariance / xformers / numpy / esm / transformers as above): `sha256sum -c` of both wheels against the shas below, then `pip install --no-deps --no-cache-dir <flash-attn wheel> <transformer_engine wheel>`, then `pip install --no-deps` of transformer_engine's pure-python dependencies pinned below, with image_env exported; nothing else installed, nothing up- or downgraded (the base + exactly these 14 distributions), no torch / CUDA / python change",
+   "layer": "The two wheels and transformer_engine's Python dependencies are installed with pip install --no-deps.",
    "flash_attn_wheel": {
     "file": "flash_attn-2.8.3-cp312-cp312-linux_x86_64.whl",
     "sha256": "bed264468d7e1764cabbdc10402fe52b21fac12024f646487937ed462d50d368",
-    "source": "PyPI sdist flash_attn-2.8.3.tar.gz sha256 1e71dd64a9e0280e0447b8a0c2541bad4bf6ac65bdeaa2f90e51a9e57de0370d = the cookbook script's own image pin (stock file l.1377: flash-attn==2.8.3, written against torch 2.8.0); esm 3.4.0's `accel` extra pins flash-attn==2.7.4.post1 (stock/src/pyproject.toml l.63; its pixi feature l.141 pulls a prebuilt py312/torch2.11/cu13 wheel that does not fit this cu128 stack) — the same flash_attn_func / rotary API; no prebuilt 2.8.x wheel exists for torch 2.11 (the Dao-AILab release wheels of 2.8.3 stop at torch 2.9 for cu12/cp312)",
+    "source": "PyPI sdist flash_attn-2.8.3.tar.gz sha256 1e71dd64a9e0280e0447b8a0c2541bad4bf6ac65bdeaa2f90e51a9e57de0370d = the cookbook script's own image pin (stock file l.1377: flash-attn==2.8.3, written against torch 2.8.0)",
     "built": "from that sdist against the base image's own torch 2.11.0+cu128 / python 3.12.14 (CPU-only build on the base image itself; cxx11 ABI as torch's; g++ 11.4.0), nvcc 12.8.93 (cuda-compiler-12-8 + cuda-libraries-dev-12-8 from NVIDIA's apt repository, installed for the build only — not in the image), ninja 1.11.1.4 (MAX_JOBS=80, NVCC_THREADS=4), FLASH_ATTN_CUDA_ARCHS=90 (sm90: H100 only), FLASH_ATTENTION_FORCE_BUILD=TRUE"
    },
    "transformer_engine_wheels": {
@@ -70,26 +70,23 @@
      "zipp==4.1.0"
     ]
    },
-   "attention_dispatch": "with flash-attn and transformer_engine importable the fork binds them at import / model build: modeling_esmfold2_common.FLASH_ATTN_AVAILABLE (l.25-41: the folds' atom sliding-window attention -> flash_attn_varlen_func / flash_attn_func, l.578-613), modeling_esmc._te_available (l.64-75: the ESM-C blocks are BUILT from te.LayerNormMLP / te.LayerNormLinear / te.Linear, l.543-577), _xformers_available (l.76-87: ESM-C attention stays on xformers, its first choice, l.629-637), _flash_attn_rotary_available (l.56-62: ESM-C's RoPE takes flash-attn's Triton kernel, l.424-426, a launcher outside autograd — left as imported unless the run carries --upstream-fix EF2INV-0003, which rebinds it to the torch branch, upstream_issues/EF2INV-0003_esmc_rope_autograd.py); the words esmc_mlp / esmc_attn / esmc_rope / fold_atom_attn on every route read the bound classes, flags and callables back (opt/ef2inv_opt/attention.py; FAST_ENV = te / xformers / flash_triton (torch exempt under EF2INV-0003) / flash_attn, enforced by EF2INV_REQUIRE_FAST_ENV=1)",
    "image_env": {
     "XFORMERS_IGNORE_FLASH_VERSION_CHECK": "1",
     "NVTE_FRAMEWORK": "pytorch",
-    "why": "the cookbook script's own image sets both (stock file l.1394, l.1403-1405): xformers accepts the installed flash-attn build for its flash forward op; transformer_engine loads its pytorch framework binding"
+    "why": "The original script's image sets both. They make xformers accept the installed flash-attn, and transformer_engine load its PyTorch binding."
    }
   },
   "gpu": {
    "name": "NVIDIA H100 80GB HBM3",
    "nvidia_smi_memory_total_mib": 81559,
-   "torch_total_mib": 81079,
-   "rule": "the gate compares `nvidia-smi --query-gpu=name,memory.total` to name + nvidia_smi_memory_total_mib before any pass (opt/ef2inv_opt/hardware.py); torch's total_memory is recorded beside it, never gated on"
+   "torch_total_mib": 81079
   }
  },
  "transformers_fork": {
   "repo": "https://github.com/Biohub/transformers",
   "commit": "ef32577f55da19a4989cd7b22e004dc43a4998cb",
   "version": "4.57.6",
-  "archive": "none in this tree: environment/requirements.lock installs this commit (its `transformers @ git+…@ef32577f…` line) from github.com/huggingface/transformers, which serves the fork's commits unchanged; the Biohub/transformers repository itself is no longer public",
-  "gap": "the design kit pins no fork commit of its own: the pin is the commit the pinned stack's installed package carries plus the sha256 of the installed modeling files below",
+  "archive": "none in this kit: environment/requirements.lock installs this commit (its `transformers @ git+…@ef32577f…` line) from github.com/huggingface/transformers, which serves the fork's commits unchanged; the Biohub/transformers repository itself is no longer public",
   "installed_files_sha256": {
    "src/transformers/models/esmfold2/modeling_esmfold2_experimental.py": "ca15778cceb69e8c018d1b933952971677c9787692f4807cd1a8df62eda18e6c",
    "src/transformers/models/esmfold2/modeling_esmfold2_common.py": "1fdb0449cb10c9c7d6b8aecaa4bbb05e0471a4f06f7babc5b1e23409f6213c60",
@@ -106,7 +103,7 @@
   "biohub/ESMFold2": {
    "snapshot_commit": "1ebf0e3481a5184eb6171d40615c79e384b48796",
    "refs_main": "1ebf0e3481a5184eb6171d40615c79e384b48796",
-   "role": "the CCD pickle only (ccd.pkl, l.642-644 _ensure_ccd_loaded); not a model of the loop",
+   "role": "only its ccd.pkl (the Chemical Component Dictionary) is used",
    "config": {
     "architectures": [
      "ESMFold2Model"
@@ -233,7 +230,7 @@
   "biohub/ESMFold2-Experimental-Fast": {
    "snapshot_commit": "04dec820ede9283c9893e318e5ca5a9ac2ab93bc",
    "refs_main": "04dec820ede9283c9893e318e5ca5a9ac2ab93bc",
-   "role": "inversion model 1 (the gradient flows through it) + hero critic 1 (stock file l.1273-1282)",
+   "role": "inversion model 1 + hero critic 1",
    "config": {
     "architectures": [
      "ESMFold2ExperimentalModel"
@@ -309,7 +306,7 @@
   "biohub/ESMC-6B": {
    "snapshot_commit": "45b0fa5d7fb06faefbd5e3b89bdcef35d564e79a",
    "refs_main": "45b0fa5d7fb06faefbd5e3b89bdcef35d564e79a",
-   "role": "the LM: ESMC trunk shared by the fold models (esmc_id) and the pPPL loss head (l.1272, l.1338)",
+   "role": "the language model, shared by the folding models and the pseudo-perplexity loss",
    "config": {
     "architectures": [
      "ESMCForMaskedLM"
@@ -374,13 +371,6 @@
    }
   }
  },
- "entry_point": {
-  "class": "ESMFold2Design (stock file l.1271)",
-  "load": "load(use_scaling_critics) l.1285-1323: the 2 inversion models (lm_dropout 0.5, l.1296), the 4 hero critics (lm_dropout 0.25, l.1305-1308), the ESMC-6B LM head in float32 (l.1311)",
-  "design": "design(target_name, target_sequence, binder_name, binder_sequence, is_antibody, seed, batch_size, target_hotspot_ids, epitope_contact_distance) l.1325-1355 -> design_binder l.966",
-  "implementation": "the transformers fork's ESMFold2ExperimentalModel (transformers.models.esmfold2.modeling_esmfold2_experimental, l.45-49, from_pretrained l.1238) and ESMCForMaskedLM (transformers.models.esmc, l.33-34); esm.models.esmfold2 for input building and constants only (l.51-64); kernel backend fused when the fork's Triton kernels are available (l.1247-1252)",
-  "confidence": "calculate_confidence=temperature<0.05 is passed per design step (l.1139); the fork's experimental model ignores the flag and runs the confidence head on every step"
- },
  "library_defaults": {
   "STEPS": 150,
   "LOG_INTERVAL": 5,
@@ -405,14 +395,13 @@
    "HF_HOME",
    "HF_HUB_OFFLINE",
    "ESMCFOLD_CCD_PATH",
-   "XFORMERS_IGNORE_FLASH_VERSION_CHECK (the file's own cloud image env, `modal.Image`, never the local route)"
+   "XFORMERS_IGNORE_FLASH_VERSION_CHECK (the original script sets it only for its cloud image)"
   ],
   "kit_reads": {
-   "EF2_FAST_KIT": "the design kit's switch: a kit arm's environment (launch.py), installed on the module by opt/ef2inv_opt/fastkit.py, read by the k/ modules",
-   "EF2_FAST_KIT_D59": "opt/ef2inv_opt/fastkit.py enable (guard mode)",
+   "EF2_FAST_KIT": "selects the set of optimizations (set by the launcher)",
+   "EF2_FAST_KIT_GUARD": "opt/ef2inv_opt/fastkit.py enable (guard mode)",
    "EF2_FAST_KIT_PPPL": "opt/ef2inv_opt/fastkit.py enable (pPPL graph on/off)",
-   "EF2_FAST_KIT_CKPT": "k/ef2_autograd_kernels.py l.783 (checkpoint policy override)",
-   "MODEL_OPT_LEVERS_OFF": "the ablation word (a comma list of LEVER census names): resolved by name in the launcher (cli.launch_context) and once at install in a kit arm (opt/ef2inv_opt/fastkit.py resolve_levers_off); a kit arm's second allowed variable, stripped from the stock arm"
+   "MODEL_OPT_LEVERS_OFF": "comma-separated names of optimizations to turn off (removed in mode off)"
   },
   "must_be_absent_prefixes": [
    "EF2_",
@@ -420,15 +409,10 @@
    "ESMFOLD2_",
    "CUBLAS_WORKSPACE_CONFIG",
    "NVIDIA_TF32_OVERRIDE",
-   "CUDA_MPS_",
    "TORCH_COMPILE_DISABLE",
    "TORCHDYNAMO_DISABLE",
    "MODEL_OPT_LEVERS_OFF"
   ],
-  "allowed_exceptions": [
-   "EF2_HF_HOME",
-   "EF2_CCD_PATH"
-  ],
-  "kit_arm_exception": "EF2_FAST_KIT=<the mode's value>, exactly, and MODEL_OPT_LEVERS_OFF=<the operator's word> when set (launch.py)"
+  "kit_arm_exception": "EF2_FAST_KIT (the mode's value) and MODEL_OPT_LEVERS_OFF are allowed in every mode except off."
  }
 }

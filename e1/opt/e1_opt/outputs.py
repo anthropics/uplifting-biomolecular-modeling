@@ -1,8 +1,5 @@
-"""Outputs of the wrapper command: the tool's own file only — `score` writes upstream's `--output-path` (columns as the tool writes
-them); the kit writes no file of its own beside it. `scores_path(out_dir, item)` is the per-item layout `<out_dir>/<item>/scores.csv`.
+"""Helpers to locate and summarize scores.csv files."""
 
-`listing(path)` reads a scores.csv back: sha256, byte size, the header and the number of data rows (lines after the header).
-"""
 from __future__ import annotations
 
 import hashlib
@@ -29,7 +26,7 @@ def sha256_file(path: str) -> str:
 
 
 def listing(path: str) -> Dict:
-    """{present, path, sha256, bytes, header, n_rows}: n_rows counts the non-empty lines after the header."""
+    """Summarize a scores file: hash, size, header, and count of non-empty data rows."""
     if not os.path.isfile(path):
         return {"present": False, "path": path, "sha256": None, "bytes": None, "header": None, "n_rows": 0}
     header, n = None, 0
@@ -40,4 +37,11 @@ def listing(path: str) -> Dict:
                 continue
             if line.strip():
                 n += 1
-    return {"present": True, "path": path, "sha256": sha256_file(path), "bytes": os.path.getsize(path), "header": header, "n_rows": n}
+    return {
+        "present": True,
+        "path": path,
+        "sha256": sha256_file(path),
+        "bytes": os.path.getsize(path),
+        "header": header,
+        "n_rows": n,
+    }

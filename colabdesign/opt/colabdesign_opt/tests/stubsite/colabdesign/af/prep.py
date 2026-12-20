@@ -1,4 +1,8 @@
-"""stand-in colabdesign.af.prep (tests only): what nosub.py's _prep_model replacement reads."""
+# From ColabDesign's colabdesign/af/prep.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): cut down to a
+# simpler `_prep_model`, for the tests.
+"""Test stub of `colabdesign.af.prep` for the `_prep_model` replacement in nosub.py."""
+
 import copy
 
 

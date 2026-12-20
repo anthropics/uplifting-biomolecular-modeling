@@ -1,4 +1,5 @@
-"""``python -m chrombpnet_opt ...`` -> :func:`chrombpnet_opt.cli.main`."""
+"""Entry point for `python -m chrombpnet_opt`."""
+
 import sys
 
 from .cli import main

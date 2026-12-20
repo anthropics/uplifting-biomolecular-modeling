@@ -1,13 +1,5 @@
-"""On-disk memo of weights sha256 digests (kit-local module).
+"""Cache of weight file sha256 digests, keyed by path and stat fields."""
 
-The digest alone says which file it is. The memo maps a file's
-(realpath, st_size, st_mtime_ns, st_ino) to the sha256 computed from the
-file's full contents; those stat fields select a memo entry, they never
-stand in for the digest. An entry is written only after a full sha256 completes,
-atomically (temporary file + os.replace). `check` passes refresh=True: the
-file is hashed afresh and its entry rewritten. `--n_gpu P` runs one
-process: the digest is computed once, by the process that launches the run.
-"""
 import hashlib
 import json
 import os
@@ -26,9 +18,9 @@ def sha256_file(path, chunk=CHUNK):
 
 
 def stat_key(path):
-    real = os.path.realpath(path)
-    st = os.stat(real)
-    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino])
+    real = os.path.realpath(path, strict=True)
+    st = os.stat(path)
+    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino])
 
 
 def _load(memo_path):
@@ -49,20 +41,14 @@ def _store(memo_path, table):
 
 
 def digest(path, memo_dir, refresh=False, hasher=sha256_file):
-    """Return (sha256_hex, cached_utc).
-
-    cached_utc is None when the digest was computed by this call (refresh=True,
-    or no entry for the file's stat key); otherwise the UTC time at which the
-    memoised digest was computed. A hasher exception propagates and nothing
-    is written.
-    """
+    """Return (hexdigest, cached_utc), with cached_utc None if just hashed."""
     key = stat_key(path)
     memo_path = os.path.join(memo_dir, MEMO_NAME)
     if not refresh:
         entry = _load(memo_path).get(key)
         if isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64:
             return entry["sha256"], entry.get("utc") or "unknown-time"
-    hexdigest = hasher(os.path.realpath(path))
+    hexdigest = hasher(path)
     if not (isinstance(hexdigest, str) and len(hexdigest) == 64):
         raise ValueError("hasher returned %r, not a sha256 hex digest" % (hexdigest,))
     utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -73,5 +59,5 @@ def digest(path, memo_dir, refresh=False, hasher=sha256_file):
 
 
 def word(state, cached_utc):
-    """state ('pinned' | 'unknown' | the kit's own word) + ' (cached digest <utc>)' when served from the memo."""
+    """Append the cache time to `state` if the digest came from the cache."""
     return state if cached_utc is None else "%s (cached digest %s)" % (state, cached_utc)

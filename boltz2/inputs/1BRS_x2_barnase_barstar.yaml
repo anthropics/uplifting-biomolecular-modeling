@@ -1,5 +1,4 @@
-# Two barnase + barstar complexes from PDB 1BRS (its asymmetric unit holds three): barnase (chains A, B; 110 aa) + barstar (chains C, D; 89 aa)
-# in single-sequence mode: 398 tokens — above every fused kernel's token floor (300). The `warm` verb's input.
+# Two barnase-barstar complexes (PDB 1BRS): 398 tokens, no MSA.
 version: 1
 sequences:
   - protein:

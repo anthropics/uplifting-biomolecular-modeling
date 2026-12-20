@@ -1,14 +1,14 @@
-# Architecture and weights: Chai-1 (chai_lab 0.6.1), Copyright 2024 Chai Discovery, Inc., Apache-2.0 — this file re-expresses the
-# exported TorchScript graph `models_v2/trunk.pt` as structured eager nn.Modules (same op order, same dtype casts).
-"""Structured eager Chai-1 trunk.
+# Eager Chai-1 trunk: this file re-expresses the exported TorchScript graph `models_v2/trunk.pt` as
+# structured eager nn.Modules, keeping its op order and dtype casts.
+#
+# Architecture and weights: Chai-1 (chai_lab 0.6.1), Copyright 2024 Chai Discovery, Inc., Apache-2.0.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): rewritten as
+# eager PyTorch modules, with hooks for faster kernels.
+"""Chai-1 trunk in eager PyTorch.
 
-Numerics policy of the export (mirrored here exactly):
-  * interface tensors bf16; every LayerNorm runs in fp32 (`x.to(float32)` first, eps 1e-5 except OPM ln_out eps 0.1);
-  * every Linear/EinMix runs in bf16 (fp32 weight cast to bf16 at use; activations cast to bf16);
-  * einsum / SDPA / softmax(dtype=fp32) exactly as traced; masks applied with masked_fill(-10000 / 0);
-  * row-wise ops are chunked exactly like the trace (Transition: ceil(numel*expansion/2^30) chunks on dim -2; OPM: MSA depth in
-    slices of 4096; pair-weighted averaging: slices of 8192) so GEMM shapes match the scripted module.
-State-dict keys are identical to `torch.jit.load('trunk.pt').state_dict()` (1398 tensors)."""
+State-dict keys match those of the TorchScript export.
+"""
+
 import contextlib
 import torch
 import torch.nn as nn
@@ -18,34 +18,25 @@ BF = torch.bfloat16
 F32 = torch.float32
 TWO30 = 1 << 30
 
-# ---- runtime switches -------------------------------------------------------------------------------------------------------
+# Runtime options. `*_impl` hooks may return NotImplemented to fall back to eager code.
 CFG = dict(
-    precast_bf16=True,      # cache bf16 copies of fp32 weights (the cast is deterministic -> bitwise identical; saves one cast kernel per weight use)
-    record_ranges=False,    # emit torch.profiler record_function ranges per op class
-    trimul_impl=None,       # None = stock eager; else callable(module, z, mask) -> update | NotImplemented (NotImplemented = the statement runs)
-    triattn_impl=None,      # None = stock eager; else callable(module, zn_bf16, mask) -> cat(out dirs) before linear_out | NotImplemented (the statement runs)
-    ln_impl=None,           # None = the export's LayerNorm statements; else callable(kind, x, c, w, b, eps) -> tensor | NotImplemented (chai1_opt.pairtrack
-                            # `exactln`, chai1_exactln.serve: the shared core's LayerNorm provider row for the mode's tier word — under `exact` an ATen
-                            # replica of the SAME statement, bit for bit, the bf16 casts fused; NotImplemented = the statement runs)
-    msa_impl=None,          # None = the export's MSA-module statement on every padded MSA row; else callable(module, s, z, msa_input_feats, msa_mask, pair_mask)
-                            # -> z | NotImplemented (chai1_opt.pairtrack `msa_pad`, chai1_eager.msa_kernels: the SAME statement on the leading row blocks that
-                            # carry any mask position — the export's own 4096 / 8192-row slice grid kept, so every GEMM of a kept slice is the whole
-                            # statement's GEMM; bit-compared per shape class at its first call; NotImplemented = the statement runs whole)
-    transition_impl=None,   # None = the export's Transition statement; else callable(module, x) -> y | NotImplemented (chai1_opt.pairtrack `transition`,
-                            # chai1_eager.transition_core: the statement bound BY WORD to opt_core.kernels.transition — exact: the provider's exact-class rows fed
-                            # the statement's own LayerNorm output and bit-compared per class at the first call; fast / big: the provider's fast-class rows, LayerNorm fused)
+    as_traced=False,  # Use the traced export's own matmuls in triangle multiplication and MSA pair-weighted averaging.
+    precast_bf16=True,  # Cache bf16 weight copies, bit-identical to casting at use.
+    record_ranges=False,
+    trimul_impl=None,
+    triattn_impl=None,
+    ln_impl=None,
+    msa_impl=None,
+    transition_impl=None,
 )
 _BFCACHE = {}
 
 
 def bfw(p):
-    """fp32 parameter -> bf16 tensor (cached when CFG['precast_bf16']).
+    """Return `p` as bf16, caching the cast if `p` is an nn.Parameter and `precast_bf16` is set.
 
-    The cache is keyed by id(p); every entry HOLDS `p` and is served only when `entry[0] is p`, and only long-lived nn.Parameter
-    objects are inserted. Hazard this guards against: a per-call temporary (e.g. an unbind view of a weight) passed through an
-    id()-keyed cache has its id recycled by CPython after the call, so a later lookup could return another tensor's bf16 copy
-    (wrong weights, run-to-run nondeterministic output — invisible when the operand it multiplies is all-masked zeros). Per-call
-    weight views are therefore cached under their Parameter's id by the module itself (OuterProductMean._weights_bf16, _scaled_out_w)."""
+    Cache entries hold `p` and are checked with `is` because ids of freed tensors get reused.
+    """
     if p.dtype == BF:
         return p
     if not CFG["precast_bf16"]:
@@ -55,7 +46,7 @@ def bfw(p):
     if e is not None and e[0] is p and e[1].device == p.device:
         return e[1]
     t = p.detach().to(BF)
-    if isinstance(p, nn.Parameter):          # stable id for the module's lifetime; the strong ref pins it anyway
+    if isinstance(p, nn.Parameter):
         _BFCACHE[k] = (p, t)
     return t
 
@@ -65,9 +56,7 @@ def clear_cache():
 
 
 def ln_bf16(x, c, w=None, b=None, eps=1e-5):
-    """The export's LayerNorm statement on a bf16 activation feeding a bf16 Linear: ``F.layer_norm(x.to(float32), (c,), w, b, eps).to(bfloat16)``
-    (fp32 arithmetic and affine on the widened tensor, the result cast for the following EinMix).  ``CFG['ln_impl']`` may serve it (same bits, one
-    kernel); ``NotImplemented`` from it (or no plug) runs the statement itself."""
+    """Apply the export's fp32 LayerNorm to a bf16 input and return bf16."""
     f = CFG["ln_impl"]
     if f is not None:
         r = f("bf16", x, c, w, b, eps)
@@ -77,7 +66,6 @@ def ln_bf16(x, c, w=None, b=None, eps=1e-5):
 
 
 def ln_f32(x, c, w=None, b=None, eps=1e-5):
-    """``F.layer_norm(x, (c,), w, b, eps)`` on an fp32 tensor (TriMul's affine-free output LayerNorms); ``CFG['ln_impl']`` may serve it (same bits)."""
     f = CFG["ln_impl"]
     if f is not None:
         r = f("f32", x, c, w, b, eps)
@@ -91,13 +79,12 @@ def rng(name):
 
 
 def n_chunks_for(x, w_ab):
-    """Trace formula: ceil(numel(x) * (out_features // in_features) / 2^30) (computed with floor-divides by -2^30 and -1)."""
+    """Return the export's chunk count: ceil(numel(x) * (out_features // in_features) / 2**30)."""
     a = x.numel() * (w_ab.shape[0] // w_ab.shape[1])
     return (a // -TWO30) // -1
 
 
-# ---- blocks -----------------------------------------------------------------------------------------------------------------
-class Transition(nn.Module):                      # TransitionLayer_v1
+class Transition(nn.Module):  # Eager version of TransitionLayer_v1.
     def __init__(self, c, hidden):
         super().__init__()
         self.layer_norm = nn.LayerNorm(c)
@@ -108,19 +95,18 @@ class Transition(nn.Module):                      # TransitionLayer_v1
     def forward(self, x):
         f = CFG["transition_impl"]
         if f is not None:
-            r = f(self, x)                                    # a binding may decline a class (NotImplemented): the statement below
+            r = f(self, x)
             if r is not NotImplemented:
                 return r
         return self.forward_statement(x)
 
     def forward_statement(self, x):
-        """The export's statement: per row chunk (ceil(numel * 2h/c / 2^30) chunks on dim -2) LayerNorm (fp32, affine) -> bf16, ONE [c -> 2h] projection
-        a|b, silu(a) * b, the [h -> c] projection; chunks concatenated."""
+        """Run the export's chunked Transition: LayerNorm, SwiGLU, output projection."""
         with rng("transition"):
             n = n_chunks_for(x, self.linear_no_bias_ab.weight)
             outs = []
             for ch in torch.chunk(x, n, -2):
-                xn = ln_bf16(ch, self.c, self.layer_norm.weight, self.layer_norm.bias)      # LN(ch.to(f32)).to(bf16), served fused when plugged
+                xn = ln_bf16(ch, self.c, self.layer_norm.weight, self.layer_norm.bias)
                 ab = F.linear(xn, bfw(self.linear_no_bias_ab.weight))
                 del xn
                 a, b = torch.chunk(ab, 2, -1)
@@ -131,31 +117,32 @@ class Transition(nn.Module):                      # TransitionLayer_v1
             return outs[0] if len(outs) == 1 else torch.concatenate(outs, -2)
 
 
-class TriangleMultiplication(nn.Module):          # TriangleMultiplicativeUpdateFastv2r (outgoing+incoming merged)
+class TriangleMultiplication(nn.Module):
+    # Eager version of TriangleMultiplicativeUpdateFastv2r, with outgoing and incoming updates merged.
     def __init__(self, c, d=None):
         super().__init__()
         d = d or c
         self.c, self.d = c, d
         self.layernorm_z_in = nn.LayerNorm(c)
-        self.merged_linear_p = nn.Linear(c, 4 * d, bias=False)          # [a1 | b1 | a2 | b2]
-        self.merged_linear_g = nn.Linear(c, 4 * d + c, bias=False)      # [gates(4d) | out_gate(c)]
+        self.merged_linear_p = nn.Linear(c, 4 * d, bias=False)  # [a1 | b1 | a2 | b2]
+        self.merged_linear_g = nn.Linear(c, 4 * d + c, bias=False)  # [gates(4d) | out_gate(c)]
         self.linear_z_out = nn.Linear(d, c, bias=False)
 
     def forward(self, z, mask):
-        """returns the residual update (caller adds)."""
+        """Return the residual update for the caller to add."""
         with rng("trimul"):
             if CFG["trimul_impl"] is not None:
-                r = CFG["trimul_impl"](self, z, mask)      # adapters return NotImplemented for shapes they do not serve (e.g. template blocks, c=64)
+                r = CFG["trimul_impl"](self, z, mask)
                 if r is not NotImplemented:
                     return r
             c = self.c
-            zn = ln_bf16(z, c, self.layernorm_z_in.weight, self.layernorm_z_in.bias)      # the two `.to(bf16)` reads of one fp32 LN result are one bf16 tensor (same values)
+            zn = ln_bf16(z, c, self.layernorm_z_in.weight, self.layernorm_z_in.bias)
             p = F.linear(zn, bfw(self.merged_linear_p.weight))
             g = torch.sigmoid(F.linear(zn, bfw(self.merged_linear_g.weight)))
             del zn
             ab = torch.mul(p, g[..., :-c])
             del p
-            out_gate = g[..., -c:].clone()     # keep only the C out-gate channels alive (values identical)
+            out_gate = g[..., -c:].clone()
             del g
             a1b1, a2b2 = torch.chunk(ab, 2, -1)
             a1b1 = a1b1.masked_fill(torch.bitwise_not(mask.unsqueeze(3)), 0)
@@ -174,7 +161,8 @@ class TriangleMultiplication(nn.Module):          # TriangleMultiplicativeUpdate
             return torch.mul(x, out_gate)
 
 
-class TriangleAttention(nn.Module):               # TriangleAttentionUpdate_v2a (starting+ending, 4 heads)
+class TriangleAttention(nn.Module):
+    # Eager version of TriangleAttentionUpdate_v2a, for starting and ending nodes, 4 heads each.
     H = 4
 
     def __init__(self, c, dh):
@@ -188,19 +176,20 @@ class TriangleAttention(nn.Module):               # TriangleAttentionUpdate_v2a 
         self.out_scalers = nn.Parameter(torch.ones(c))
 
     def forward(self, z, mask):
-        """returns the residual update (caller adds)."""
         with rng("triattn"):
             B, N = mask.shape[0], mask.shape[1]
             H, dh, c = self.H, self.dh, self.c
-            zn = ln_bf16(z, c)                        # affine-free LN; every consumer reads `zn.to(bf16)` (the transposed read: transpose and cast commute exactly)
-            out = CFG["triattn_impl"](self, zn, mask) if CFG["triattn_impl"] is not None else NotImplemented   # a plug may decline (NotImplemented): the own statement
+            zn = ln_bf16(z, c)
+            out = CFG["triattn_impl"](self, zn, mask) if CFG["triattn_impl"] is not None else NotImplemented
             if out is NotImplemented:
                 b = F.linear(zn, bfw(self.pair2b.weight))
                 b = b.reshape(B, N, N, 2, H).permute(0, 3, 4, 1, 2).reshape(B, 2, H, 1, N, N)
                 b = b.masked_fill(torch.bitwise_not(mask.reshape(B, 1, 1, 1, N, N)), -10000)
                 b = b.reshape(B, 2, H, N, N).permute(1, 0, 2, 3, 4).reshape(2, B * H, 1, N, N)
                 outs = []
-                for d, (W, zin) in enumerate(((self.pair2qkvg1.weight, zn), (self.pair2qkvg2.weight, zn.transpose(1, 2)))):
+                for d, (W, zin) in enumerate(
+                    ((self.pair2qkvg1.weight, zn), (self.pair2qkvg2.weight, zn.transpose(1, 2)))
+                ):
                     x = F.linear(zin, bfw(W))
                     x = x.reshape(B, N, N, H, 4, dh).permute(4, 0, 3, 1, 2, 5).reshape(4, B * H, N, N, dh)
                     q, k, v, g = torch.unbind(x)
@@ -219,7 +208,7 @@ class TriangleAttention(nn.Module):               # TriangleAttentionUpdate_v2a 
 
 
 def _scaled_out_w(mod, W):
-    p = mod.linear_out.weight                 # long-lived Parameter -> stable key; entry pins it and is checked with `is` (see bfw)
+    p = mod.linear_out.weight
     k = ("outw", id(p))
     e = _BFCACHE.get(k)
     if e is not None and e[0] is p and e[1].device == W.device:
@@ -229,7 +218,7 @@ def _scaled_out_w(mod, W):
     return t
 
 
-class AttentionPairBias(nn.Module):              # single-track attention with pair bias (16 heads x 24)
+class AttentionPairBias(nn.Module):  # Attention on the single representation with pair bias.
     def __init__(self, c_s=384, c_z=256, H=16, dh=24):
         super().__init__()
         self.H, self.dh, self.c_s, self.c_z = H, dh, c_s, c_z
@@ -244,7 +233,6 @@ class AttentionPairBias(nn.Module):              # single-track attention with p
         self.attention.output_proj.weight = nn.Parameter(torch.zeros(H, dh, c_s))
 
     def forward(self, s, z, pair_mask, single_mask):
-        """returns masked residual update (caller adds)."""
         with rng("single_attn"):
             B, N = pair_mask.shape[0], pair_mask.shape[1]
             H, dh = self.H, self.dh
@@ -274,7 +262,7 @@ class PairformerBlock(nn.Module):
             self.attention_pair_bias = AttentionPairBias(c_s, c_z)
 
     def forward(self, s, z, pair_mask, single_mask=None):
-        # all three pair updates read the block-input z (parallel branches), exactly as traced
+        # All three pair updates read the block input z, as in the trace.
         z1 = torch.add(z, self.triangle_multiplication(z, pair_mask))
         z2 = torch.add(z1, self.triangle_attention(z, pair_mask))
         z_out = torch.add(z2, self.transition_pair(z))
@@ -309,7 +297,9 @@ class TemplateEmbedder(nn.Module):
         with rng("template"):
             B, N = token_pair_mask.shape[0], token_pair_mask.shape[1]
             n_templates = torch.sum(torch.any(template_input_masks, [-2, -1]), [1])
-            p = F.linear(ln_bf16(z, z.shape[-1], self.proj_in[0].weight, self.proj_in[0].bias), bfw(self.proj_in[1].weight))
+            p = F.linear(
+                ln_bf16(z, z.shape[-1], self.proj_in[0].weight, self.proj_in[0].bias), bfw(self.proj_in[1].weight)
+            )
             template_mask = template_input_masks.__and__(token_pair_mask.reshape(B, 1, N, N))
             outs = []
             for t in range(template_input_feats.shape[1]):
@@ -337,8 +327,6 @@ class OuterProductMean(nn.Module):
         self.c_m = c_m
 
     def _weights_bf16(self):
-        """(wa, wb) bf16 slices of weight_ab — same values as the traced `unbind(weight_ab.contiguous()) -> .to(bf16)`;
-        cached under the Parameter's (stable) id with a same-object (`is`) check when CFG['precast_bf16'] (see bfw)."""
         p = self.weight_ab
         if CFG["precast_bf16"]:
             k = ("opm_ab", id(p))
@@ -354,11 +342,11 @@ class OuterProductMean(nn.Module):
     def forward(self, msa, msa_mask):
         with rng("msa.opm"):
             B, S, N = msa.shape[0], msa.shape[1], msa.shape[2]
-            wa, wb = self._weights_bf16()          # cached under the Parameter's stable id: per-call unbind temporaries must never enter the id()-keyed _BFCACHE (see bfw)
+            wa, wb = self._weights_bf16()
             acc = None
             for s0 in range(0, S, self.CH):
-                ch, mk = msa[:, s0:s0 + self.CH], msa_mask[:, s0:s0 + self.CH]
-                xb = ln_bf16(ch, self.c_m)                                                  # LN(ch.to(f32)).to(bf16); the mask's zeros commute with the cast exactly
+                ch, mk = msa[:, s0 : s0 + self.CH], msa_mask[:, s0 : s0 + self.CH]
+                xb = ln_bf16(ch, self.c_m)
                 xb.masked_fill_(torch.bitwise_not(mk.reshape(B, mk.shape[1], N, 1)), 0)
                 with rng("msa.opm.einsum"):
                     A = torch.einsum("abc,defc->abdef", wa, xb)
@@ -385,6 +373,10 @@ class MSAPairWeightedAveraging(nn.Module):
         self.linear_pair = nn.Linear(c_z, H, bias=False)
         self.linear_out_no_bias = nn.Linear(H * dv, c_m, bias=False)
 
+    @staticmethod
+    def rows_at_once(usual):
+        return 2048 if CFG["as_traced"] else usual
+
     def forward(self, msa, z, pair_mask, msa_mask):
         with rng("msa.pwa"):
             B, S, N = msa.shape[0], msa.shape[1], msa.shape[2]
@@ -393,9 +385,9 @@ class MSAPairWeightedAveraging(nn.Module):
             b = F.linear(y, bfw(self.linear_pair.weight)).permute(0, 3, 1, 2)
             b = b.masked_fill(torch.bitwise_not(pair_mask.reshape(B, 1, N, N)), -10000)
             w = torch.softmax(b, -1, dtype=F32).to(BF)
-            outs = []
-            for s0 in range(0, S, self.CH):
-                ch, mk = msa[:, s0:s0 + self.CH], msa_mask[:, s0:s0 + self.CH]
+            outs, rows = [], self.rows_at_once(self.CH)
+            for s0 in range(0, S, rows):
+                ch, mk = msa[:, s0 : s0 + rows], msa_mask[:, s0 : s0 + rows]
                 Sc = ch.shape[1]
                 y0 = ln_bf16(ch, self.c_m, self.layernorm_msa.weight, self.layernorm_msa.bias)
                 vg = F.linear(y0, bfw(self.linear_msa2vg.weight)).reshape(B, Sc, N, 2, H, dv).permute(3, 0, 1, 2, 4, 5)
@@ -419,7 +411,9 @@ class MSAModule(nn.Module):
         super().__init__()
         self.linear_s2m = nn.Linear(c_s, c_m, bias=False)
         self.outer_product_mean = nn.ModuleList([OuterProductMean(c_m, c_z) for _ in range(n_blocks)])
-        self.msa_pair_weighted_averaging = nn.ModuleList([MSAPairWeightedAveraging(c_m, c_z) for _ in range(n_blocks - 1)])
+        self.msa_pair_weighted_averaging = nn.ModuleList(
+            [MSAPairWeightedAveraging(c_m, c_z) for _ in range(n_blocks - 1)]
+        )
         self.msa_transition = nn.ModuleList([Transition(c_m, 4 * c_m) for _ in range(n_blocks - 1)])
         self.pair_transition = nn.ModuleList([Transition(c_z, 4 * c_z) for _ in range(n_blocks)])
         self.triangular_multiplication = nn.ModuleList([TriangleMultiplication(c_z) for _ in range(n_blocks)])
@@ -429,14 +423,17 @@ class MSAModule(nn.Module):
     def forward(self, s, z, msa_input_feats, msa_mask, pair_mask):
         f = CFG["msa_impl"]
         if f is not None:
-            r = f(self, s, z, msa_input_feats, msa_mask, pair_mask)      # a plug may decline (NotImplemented): the statement on every row
+            r = f(self, s, z, msa_input_feats, msa_mask, pair_mask)
             if r is not NotImplemented:
                 return r
         return self.forward_rows(s, z, msa_input_feats, msa_mask, pair_mask)
 
     def forward_rows(self, s, z, msa_input_feats, msa_mask, pair_mask, s_opm=None):
-        """The export's statement on the MSA rows handed in; ``s_opm`` (None = all of them, else a multiple of ``OuterProductMean.CH``) = the leading
-        rows the outer-product means read (chai1_eager.msa_kernels.msa_pad: the rows past it are whole all-masked 4096-row slices, exact zeros there)."""
+        """Run the export's MSA module and return the pair tensor.
+
+        `s_opm`, if set, is a multiple of `OuterProductMean.CH` and limits the MSA rows passed to
+        OuterProductMean. Rows past it are expected to be fully masked.
+        """
         with rng("msa_module"):
             B, N = pair_mask.shape[0], pair_mask.shape[1]
             msa = torch.add(msa_input_feats, F.linear(s.to(BF), bfw(self.linear_s2m.weight)).reshape(B, 1, N, self.c_m))
@@ -469,19 +466,27 @@ class Trunk(nn.Module):
     def _recycle(seq, x):
         return F.linear(ln_bf16(x, x.shape[-1], seq[0].weight, seq[0].bias), bfw(seq[1].weight))
 
-    def forward(self, token_single_trunk_initial_repr, token_pair_trunk_initial_repr, token_single_trunk_repr, token_pair_trunk_repr,
-                msa_input_feats, msa_mask, template_input_feats, template_input_masks, token_single_mask, token_pair_mask, crop_size=None, **unused):
+    def forward(
+        self, token_single_trunk_initial_repr, token_pair_trunk_initial_repr, token_single_trunk_repr,
+        token_pair_trunk_repr, msa_input_feats, msa_mask, template_input_feats, template_input_masks,
+        token_single_mask, token_pair_mask,
+        crop_size=None,
+        **unused,
+    ):
         z = torch.add(token_pair_trunk_initial_repr, self._recycle(self.token_pair_recycle_proj, token_pair_trunk_repr))
-        s = torch.add(token_single_trunk_initial_repr, self._recycle(self.token_single_recycle_proj, token_single_trunk_repr))
+        s = torch.add(
+            token_single_trunk_initial_repr, self._recycle(self.token_single_recycle_proj, token_single_trunk_repr)
+        )
         z = self.template_embedder(z, template_input_feats, template_input_masks, token_pair_mask)
-        z = torch.add(z, self.msa_module(s, z, msa_input_feats, msa_mask, token_pair_mask))   # trunk-level residual around the whole MSA module (as traced)
+        # Residual around the whole MSA module, as traced.
+        z = torch.add(z, self.msa_module(s, z, msa_input_feats, msa_mask, token_pair_mask))
         with rng("pairformer_stack"):
             s, z = self.pairformer_stack(s, z, token_pair_mask, token_single_mask)
         return s, z
 
 
 def load_trunk(state_dict, device="cuda"):
-    """state_dict: the scripted module's state_dict (fp32). Returns Trunk in eval mode on `device` (weights stay fp32)."""
+    """Load the scripted module's fp32 state_dict into an eval-mode Trunk on `device`."""
     m = Trunk()
     missing, unexpected = m.load_state_dict({k: v for k, v in state_dict.items()}, strict=False)
     assert not unexpected, unexpected[:10]

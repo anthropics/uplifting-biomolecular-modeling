@@ -1,16 +1,5 @@
-"""``opt_manifest.json`` beside the outputs: the activation report of the run, the installed-tree proof, the overlay, the settings, the command.
+"""Record a run's mode, optimizations, environment and command in `opt_manifest.json`."""
 
-Written by ``design``, ``warm`` (their child process writes the activation part at activation; the parent completes it with the
-exit code and the writer's ``timing.json``). One schema for every mode: both arms
-carry the installed tree's state and digest (proven the pinned upstream's), the stock arm ``stock_env_proof`` (every kit and package
-switch proven absent), the exact arm ``overlay`` (module -> kit file and digest); ``core`` is the shared core the package imported
-(``opt_core.manifest.core_block``).
-The lever fields: ``levers_applied`` at activation; ``levers_fallback`` (the partial list) / ``fallback_reasons`` /
-``partial`` completed at the child's exit from the exit tally (``activate.completion``), with the tally itself under ``exit_tally``;
-``lever_gates`` ({lever: {gate: calls}}: a lever's declared input gate met at call time — upstream's lines for that step, the same outputs;
-never ``partial``); ``incomplete`` (``<n>/<m>``, the parent's
-count of designs written against the request; None when complete) is the other named state — exit 1, never conflated with ``partial``.
-"""
 from __future__ import annotations
 
 import datetime as _dt
@@ -32,14 +21,24 @@ def _torch_version() -> Optional[str]:
 
 
 def _core_block() -> dict:
-    """The shared core this process imports (``opt_core.manifest.core_block``). Every manifest writer (the design children, ``warm``)
-    passed the core pin gate first, so the pinned core is importable here; refusals other than the core's still write a manifest."""
+    """Return opt_core's version and install directory.
+
+    Callers must already have passed the opt_core version check.
+    """
     from opt_core.manifest import core_block
+
     return core_block()
 
 
-def build(report: Optional[dict], *, command: Optional[str] = None, argv: Optional[list] = None, exit_code: Optional[int] = None,
-          settings: Optional[dict] = None, extra: Optional[dict] = None) -> dict:
+def build(
+    report: Optional[dict],
+    *,
+    command: Optional[str] = None,
+    argv: Optional[list] = None,
+    exit_code: Optional[int] = None,
+    settings: Optional[dict] = None,
+    extra: Optional[dict] = None,
+) -> dict:
     rep = dict(report or {})
     gpu = rep.get("gpu")
     man = {
@@ -96,7 +95,8 @@ def write(out_dir: str, report: Optional[dict], **kw) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, FILENAME)
     man = build(report, **kw)
-    tmp = path + ".tmp"
+    # Unique temp name so concurrent runs don't collide.
+    tmp = f"{path}.{os.urandom(4).hex()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(man, fh, indent=1, default=str)
         fh.write("\n")
@@ -111,11 +111,12 @@ def read(out_dir_or_path: str) -> dict:
 
 
 def update(out_dir: str, **fields) -> str:
-    """Merge fields into an existing manifest (the parent completes the child's manifest after the run)."""
+    """Merge non-None fields into the manifest, creating it if missing."""
     path = os.path.join(out_dir, FILENAME)
     man = read(path) if os.path.isfile(path) else build(None)
     man.update({k: v for k, v in fields.items() if v is not None})
-    tmp = path + ".tmp"
+    # Unique temp name so concurrent runs don't collide.
+    tmp = f"{path}.{os.urandom(4).hex()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(man, fh, indent=1, default=str)
         fh.write("\n")

@@ -1,4 +1,5 @@
-"""stand-in jax._src.compilation_cache (tests only): the two names lever compilecache inspects and its reset."""
+"""Test stub of `jax._src.compilation_cache` for the compile cache optimization."""
+
 _cache_initialized = False
 _cache = None
 

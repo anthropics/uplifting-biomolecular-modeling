@@ -1,14 +1,14 @@
 Original code in this directory is licensed under the Apache License, Version 2.0; the full licence text follows below and is also in the LICENSE file at the
-top of the source tree. Copyright 2026 Anthropic, PBC. Files outside stock/ that derive from third-party projects are identified in THIRD_PARTY_NOTICES.md and
-keep their upstream notices and licences; nothing in the Apache-2.0 grant overrides them.
+top of the source tree. Copyright 2026 Anthropic, PBC. Files outside stock/ that derive from third-party projects (see THIRD_PARTY_NOTICES.md)
+keep their upstream licences; nothing in the Apache-2.0 grant overrides them.
 This package builds on the upstream projects ColabDesign and BindCraft, each under its own licence (Beerware (ColabDesign); MIT (BindCraft)); the licence texts
 are at third_party_licenses/ColabDesign.Beerware.txt and third_party_licenses/BindCraft.MIT.txt. STOCK.md states the exact upstream versions, whether upstream
 files are included here (unmodified under stock/) or fetched at install time, and any declared install-time patches. Nothing in the Apache-2.0 grant above
-applies to third-party files, wherever they sit in this directory; THIRD_PARTY_NOTICES.md identifies them. The upstream ColabDesign package ships small
+applies to third-party files, wherever they sit in this directory; see THIRD_PARTY_NOTICES.md. The upstream ColabDesign package ships small
 ProteinMPNN parameter files (MIT) as released upstream; see THIRD_PARTY_NOTICES.md.
-Third-party components used by the original code are listed in THIRD_PARTY_NOTICES.md, with licence texts under third_party_licenses/.
+For third-party components used by the original code, see THIRD_PARTY_NOTICES.md and third_party_licenses/.
 The wrapped model's weights are not included in this directory or in any image built from it; the only weight files present are the upstream package's small
-third-party files noted above. STOCK.md names the weights this package expects and where they are obtained; their terms are set by their providers.
+files listed in THIRD_PARTY_NOTICES.md. STOCK.md names the weights this package expects and where they are obtained; their terms are set by their providers.
 
 ------------------------------------------------------------------------------
 

@@ -1,9 +1,5 @@
-# borzoi_opt — explicit interface to the Borzoi (TensorFlow) inference optimizations (kit code: opt/datapath/pipeline_tf).
-# Install editable from this directory: `pip install -e borzoi/opt`. The kit it wraps lives beside the package (opt/datapath/pipeline_tf)
-# and is resolved from the package location (or $MODEL_OPT), so the install must stay editable. No install-time dependency on the
-# stock: the stock pin (calico/borzoi + baskerville, stock/PINS.json) is checked at activation. The build backend is setuptools plus
-# one step that ships borzoi_opt_autoload.pth at the wheel root, which is what makes `BORZOI_OPT=<mode>` activate without code changes
-# (see borzoi_opt/_autoload.py).
+# Borzoi inference optimizations. Install with `pip install -e borzoi/opt`, since the package finds
+# `datapath/pipeline_tf` relative to itself.
 [build-system]
 requires = ["setuptools>=64"]
 build-backend = "_build_backend"
@@ -12,16 +8,16 @@ backend-path = ["."]
 [project]
 name = "borzoi_opt"
 dynamic = ["version"]
-description = "Borzoi (TensorFlow, calico/borzoi) inference optimizations: modes exact/off, the BORZOI_OPT hook, --det, the activation report"
+description = "Faster inference and variant scoring for Borzoi (calico/borzoi, TensorFlow)"
 requires-python = ">=3.10"
 classifiers = ["Private :: Do Not Upload"]
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest"]                                   # the package's CPU tests (no TensorFlow, no stock needed)
+test = ["pytest"]
 
 [project.scripts]
-borzoi-opt = "borzoi_opt.cli:main"                 # `borzoi-opt sad|check ...` == `python -m borzoi_opt ...`
+borzoi-opt = "borzoi_opt.cli:main"
 
 [tool.setuptools]
 packages = ["borzoi_opt", "borzoi_opt.tests"]

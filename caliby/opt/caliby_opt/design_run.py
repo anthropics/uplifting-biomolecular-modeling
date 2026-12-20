@@ -1,32 +1,26 @@
-"""``python -m caliby_opt.design_run --mode M --variant V ... -- <writer args>``: the process that designs.
+"""Run the Caliby design script with optimizations and write `opt_manifest.json`.
 
-One process per design pass. Its first statement is the core pin gate (``stack.core_gate``: an absent, older, newer or edited shared
-core is one NOT ACTIVE line and exit 3 before anything of the core is imported). It (1) activates the mode here —
-``caliby_opt.enable(mode, variant)``: the installed-tree proof, the kits' files proven and loaded by import hook, the exported row, the
-activation line, the exit tally — before anything upstream is imported; (2) writes ``opt_manifest.json`` with the
-activation report, completed at exit with the levers that fell back (``activate.completion``); (3) runs the tree's design writer, the kit's own ``tests/xcaliby_design.py``, in this same process as a
-script (``runpy``, ``__main__``) with the writer arguments after ``--``; the writer makes the upstream calls in its order (clean_pdbs
--> load_model -> seed -> sample / ensemble_sample) and writes its file set (``seq_des_outputs.csv``, ``samples/``,
-``cleaned/``, ``timing.json``); this module prints STACK before it and OUTPUTS_WRITTEN after it (report.py: the process's last design output is on disk). Exit: the writer's code;
-an activation refusal exits EXIT_NOT_ACTIVE (3), and so does a run in which a lever of the row could not run at call time — a mode is
-all of its levers, never a subset under its name (``activate.completion``: ``levers_fallback`` / ``partial`` in the manifest,
-``partial=`` on the EXIT line; ``activate.partial_exit`` says NOT ACTIVE by name). This process owns its exit code (``report.exit_owned``):
-the environment route's exit gate, which ends a host script's partial run with the same code, stands down here.
-
-The stock arm is not this module: ``stock_design.py`` is the stock caller (a clean subprocess with every kit and package switch
-stripped and proven absent), which runs the same writer after its proofs.
+Usage:
+    python -m caliby_opt.design_run --mode M --out_dir DIR -- <design script args>
 """
+
 from __future__ import annotations
 
+import atexit
+import contextlib
+import gc
+import glob
+import io
 import os
 import traceback
-import runpy
 import sys
+import types
+from pathlib import Path
 from typing import List, Optional
 
 from .stack import core_gate
 
-core_gate()                                                            # the core pin gate before anything of the core (activate / cli -> report import opt_core): a child started by hand refuses like every entry
+core_gate()  # Check the opt_core version before importing it.
 
 from . import ActivationError, enable, manifest, stack  # noqa: E402
 from . import activate as _activate  # noqa: E402
@@ -41,13 +35,13 @@ def writer_path() -> str:
 
 
 def run_main(path: str, args: List[str]) -> int:
-    """``path`` as ``__main__`` in this process (runpy) with ``sys.argv`` = [path] + args; returns its exit code (``SystemExit``: None -> 0,
-    an int -> itself, anything else -> printed, 1; a plain return -> 0; an exception the script raised -> its traceback printed, 1, so that
-    the caller's exit rule still runs: the completion record, NOT ACTIVE by name when a lever could not run, the manifest). The one script
-    runner: the kit's writer (``run_writer``: design_run, stock_design)."""
+    """Run a script as `__main__` in this process and return its exit code."""
     sys.argv = [path] + list(args)
+    # Avoid runpy, which drops the module before exit and can leave open files empty.
+    script = sys.modules["__main__"] = types.ModuleType("__main__")
+    script.__file__ = path
     try:
-        runpy.run_path(path, run_name="__main__")
+        exec(compile(Path(path).read_bytes(), path, "exec", dont_inherit=True), vars(script))
     except SystemExit as e:
         code = e.code
         if code is None:
@@ -56,26 +50,63 @@ def run_main(path: str, args: List[str]) -> int:
             return code
         sys.stderr.write(str(code) + "\n")
         return 1
-    except Exception:                                                  # the script's own failure (a lever's named stop included): printed whole, exit code 1; nothing rerouted or retried
+    except Exception:  # Return instead of raising so the exit checks in main() still run.
         traceback.print_exc()
         return 1
     return 0
 
 
+def _open_for_writing() -> set:
+    return {
+        int(os.path.basename(fd))
+        for fd in glob.glob("/proc/self/fd/*")
+        if os.path.isfile(fd) and os.lstat(fd).st_mode & 0o200
+    } - {0, 1, 2}
+
+
+class _Closer(list):
+    """Open files. When this is freed, it closes the compressed ones, which are complete only then."""
+
+    def __del__(self):
+        compressed = [file for file in self if type(file).__module__ in ("bz2", "gzip", "lzma")]
+        # Flush before and after, since a compressed file may wrap another, or be wrapped by one.
+        for files, finish in ((self, "flush"), (compressed, "close"), (self, "flush")):
+            for file in files:
+                with contextlib.suppress(Exception):
+                    getattr(file, finish)()
+
+
+def _flush_open_files():
+    """Flush unclosed writable files, since buffered writes can be lost at exit."""
+    with contextlib.suppress(OSError):
+        if writing := _open_for_writing():
+            # After the exit hooks, which may still write, Python frees the newest surviving module's contents first.
+            last = sys._caliby_opt_last = sys.modules["_caliby_opt_last"] = type(sys)("_caliby_opt_last")
+            last.files = _Closer()
+            for file in gc.get_objects():
+                # Testing against the abstract io.BufferedIOBase would be slow, and fail on unhashable classes.
+                if issubclass(type(file), (io.TextIOWrapper, io.BufferedWriter.__base__)):
+                    with contextlib.suppress(Exception):
+                        if file.fileno() in writing:
+                            last.files.append(file)
+                            file.flush()
+
+
 def run_writer(args: List[str]) -> int:
-    """The kit's writer as ``__main__`` in this process with ``args``; returns its exit code."""
+    atexit.register(_flush_open_files)
     return run_main(writer_path(), args)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
+
     ap = argparse.ArgumentParser(prog="python -m caliby_opt.design_run")
     ap.add_argument("--mode", required=True)
     ap.add_argument("--variant", default=None)
     ap.add_argument("--clean_workers", type=int, default=None)
-    ap.add_argument("--model_name", default=None, help="the run's checkpoint (the weights step checks its file when it is a pinned name)")
+    ap.add_argument("--model_name", default=None, help='Caliby model name or path to a .ckpt file.')
     ap.add_argument("--out_dir", required=True)
-    ap.add_argument("writer_args", nargs=argparse.REMAINDER, help="-- then the writer's arguments")
+    ap.add_argument("writer_args", nargs=argparse.REMAINDER, help="Arguments to pass to the design script, after '--'.")
     a = ap.parse_args(argv)
     wargs = list(a.writer_args)
     if wargs and wargs[0] == "--":
@@ -83,17 +114,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         rep = enable(a.mode, a.variant, clean_workers=a.clean_workers, ckpt=a.model_name)
     except ActivationError:
-        manifest.write(a.out_dir, None, command="design", argv=sys.argv, exit_code=EXIT_NOT_ACTIVE, extra={"reason": "activation refused (see stderr)"})
+        manifest.write(
+            a.out_dir,
+            None,
+            command="design",
+            argv=sys.argv,
+            exit_code=EXIT_NOT_ACTIVE,
+            extra={"reason": "activation refused (see stderr)"},
+        )
         return EXIT_NOT_ACTIVE
-    _report.exit_owned()                                               # this process decides its own exit code below (partial_exit / modules_exit); the environment route's exit gate stands down
+    _report.exit_owned()
     manifest.write(a.out_dir, rep, command="design", argv=sys.argv, settings={"writer_args": wargs})
-    _report.say(_report.stack_line())                                  # the process's stack facts, once, before the writer runs
     rc = run_writer(wargs)
-    if rc == 0:
-        _report.outputs_written(a.out_dir)                                      # the writer returned: seq_des_outputs.csv and timing.json, its last writes, are on disk (the background CIF writer joined before run_seq_des returned)
     done = _activate.completion(rep)
-    rc = _activate.partial_exit(rc, done, a.mode, EXIT_NOT_ACTIVE)     # a lever that could not run: the mode refuses by name
-    rc = _activate.modules_exit(rc, done, EXIT_NOT_ACTIVE)            # fail-closed: a lever module not sourced from its kit file is not an exact run
+    _report.repeat_warnings()
+    # Fail if an optimization module was not loaded from its kit file.
+    rc = _activate.modules_exit(rc, done, EXIT_NOT_ACTIVE)
     manifest.update(a.out_dir, exit_code=rc, **done)
     return rc
 

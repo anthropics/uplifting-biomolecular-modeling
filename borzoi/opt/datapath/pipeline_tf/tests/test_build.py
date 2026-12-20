@@ -1,5 +1,5 @@
-"""The shipped entry v17/borzoi_sad.py is exactly build.py's render(): the pinned stock script (from stock/'s archive, sha256 asserted) plus
-the kit's anchored insertions — no stock line edited. An edit to the entry that build.py does not reproduce fails here."""
+"""Check that the shipped entry script equals upstream's script plus build.py's insertions."""
+
 import importlib.util
 import os
 
@@ -9,7 +9,8 @@ PIPELINE = os.path.dirname(HERE)
 
 def _build():
     spec = importlib.util.spec_from_file_location("pipeline_tf_build", os.path.join(PIPELINE, "build.py"))
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
     return m
 
 

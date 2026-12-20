@@ -1,22 +1,18 @@
-"""`run.sh install --weights DIR`: the trained weights the documented command takes as its ``<model_file>`` argument, fetched into DIR and
-held to ``stock/PINS.json`` ``weights`` (sha256).
+"""Download Borzoi model weights into a directory and verify their SHA-256 hashes.
 
-    python -m borzoi_opt.weights DIR      # exit 0 = every wired file is under DIR with the pinned digest; 1 = a fetch failed or a digest differs
-
-One file is wired at this pin: ``f0/model0_best.h5`` (the published human fold-0 replicate) → ``DIR/f0/model0_best.h5``. Upstream ships no
-per-file downloader (its ``download_models.sh`` fetches all four replicates plus gene annotation into the checkout with wget), so the file
-comes from the URL the pin table names (``weights.<file>.url``: the address upstream's README publishes), over HTTPS, into a temporary name
-beside the target and renamed into place when the transfer completes. A file already present is kept and checked, never refetched; a file
-whose digest differs from the pin is REFUSED by name and left where it is for inspection (delete it to fetch again). The genome, targets and
-params the command also reads are inputs, not weights: README.md 'Install' says where each comes from.
+Usage:
+    python -m borzoi_opt.weights DIR
 """
+
 from __future__ import annotations
 
 import http.client
 import os
+import shlex
 import shutil
 import sys
 import urllib.request
+from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from . import kit
@@ -25,48 +21,79 @@ TAG = "[borzoi-opt install]"
 
 
 def wired(pins: Optional[dict] = None) -> Dict[str, dict]:
-    """{relative path under DIR: {"url", "sha256", "bytes"}} — the ``weights`` entries of stock/PINS.json that carry a url and a digest."""
+    """Return pinned weight entries that have a URL and SHA-256 hash, keyed by relative path."""
     table = (pins if pins is not None else kit.pins())["weights"]
     return {rel: dict(e) for rel, e in table.items() if isinstance(e, dict) and e.get("url") and e.get("sha256")}
 
 
 def download(url: str, dest: str, *, timeout: float = 60.0) -> None:
-    """HTTPS GET of ``url`` into ``dest``: written to ``dest + '.part'`` and renamed into place only when complete."""
+    """Download `url` to `dest` through a temporary `.part` file."""
     part = dest + ".part"
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-    with urllib.request.urlopen(url, timeout=timeout) as resp, open(part, "wb") as out:
+    Path(part).unlink(missing_ok=True)
+    with urllib.request.urlopen(url, timeout=timeout) as resp, open(part, "xb") as out:
         shutil.copyfileobj(resp, out, length=1 << 22)
     os.replace(part, dest)
 
 
-def fetch(directory: str, *, files: Optional[Dict[str, dict]] = None, fetch_one: Callable[[str, str], None] = download, out=print) -> int:
-    """Populate ``directory`` with every wired file and check each against its pin; returns the process exit code (0 ok, 1 refused/failed)."""
+def through_proc(path: Path) -> bool:
+    """Return whether resolving `path` follows a symlink in /proc."""
+    links = [(part.parent.resolve(strict=True), part.readlink()) for part in (path, *path.parents) if part.is_symlink()]
+    return any(folder.is_relative_to("/proc") or through_proc(folder / target) for folder, target in links)
+
+
+def fetch(
+    directory: str,
+    *,
+    files: Optional[Dict[str, dict]] = None,
+    fetch_one: Callable[[str, str], None] = download,
+    out=print,
+) -> int:
+    """Fetch missing weight files into `directory`, verify each hash, and return an exit code."""
     files = wired() if files is None else files
-    directory = os.path.abspath(directory)
+    directory = Path(directory).absolute()  # Don't normalize the path, so it resolves as it will at run time.
     os.makedirs(directory, exist_ok=True)
     bad = []
     for rel, e in sorted(files.items()):
         dest = os.path.join(directory, rel)
-        if os.path.isfile(dest):
-            out(f"{TAG} present:  {rel}")
+        if found := os.path.isfile(dest):
+            out(f"{TAG} found {rel}")
         else:
-            out(f"{TAG} fetching: {rel} <- {e['url']} ({e.get('size_bytes', '?')} B)")
+            out(f"{TAG} downloading {rel} from {e['url']} ({e.get('size_bytes', '?')} bytes)")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             try:
                 fetch_one(e["url"], dest)
-            except (OSError, http.client.HTTPException) as x:   # a failed transfer (URLError and HTTPError are OSErrors) is named, every file is still reported, the exit code carries it
-                bad.append(rel); out(f"{TAG} FAILED:   {rel}: {type(x).__name__}: {x}"); continue
+            except (OSError, http.client.HTTPException) as x:
+                bad.append(rel)
+                out(f"{TAG} ERROR: could not download {rel}: {type(x).__name__}: {x}")
+                continue
         digest = kit.sha256_file(dest)
         if digest != e["sha256"]:
             bad.append(rel)
-            out(f"{TAG} REFUSED:  {rel}: sha256 {digest} is not the pinned {e['sha256']} (stock/PINS.json weights) — left in place at {dest}; delete it to fetch again")
+            advice = f"Move or delete {dest}, and rerun to download it again."
+            if not found:  # Rename a bad download so nothing loads it.
+                os.replace(dest, dest + ".part")
+                advice = f"The download was renamed to {dest}.part. Rerun to download it again."
+            out(f"{TAG} ERROR: {rel} has the wrong checksum (sha256 {digest}, expected {e['sha256']}). {advice}")
+        elif through_proc(Path(dest)):
+            bad.append(rel)
+            out(
+                f"{TAG} ERROR: {rel}: {dest} links through /proc, which is not supported. Use a "
+                "regular copy of the file."
+            )
         else:
-            out(f"{TAG} ok:       {rel} sha256 {digest[:16]}… = the pin")
+            out(f"{TAG} verified {rel} (sha256 {digest[:16]}…)")
     if bad:
-        out(f"{TAG} WEIGHTS NOT READY: {len(bad)} of {len(files)} file(s) failed or differ from the pin: {', '.join(bad)}")
+        out(
+            f"{TAG} WEIGHTS NOT READY: {len(bad)} of {len(files)} file(s) could not be downloaded or "
+            f"verified: {', '.join(bad)}"
+        )
         return 1
-    out(f"{TAG} WEIGHTS OK: {len(files)}/{len(files)} file(s) under {directory} have the pinned digest — "
-        + ", ".join(os.path.join(directory, rel) for rel in sorted(files)) + " is the <model_file> argument of `run.sh sad`")
+    out(
+        f"{TAG} WEIGHTS OK: {len(files)}/{len(files)} file(s) verified in {directory}. Use "
+        + ", ".join(shlex.quote(os.path.join(directory, rel)) for rel in sorted(files))
+        + " as <model_file> for `run.sh sad`."
+    )
     return 0
 
 

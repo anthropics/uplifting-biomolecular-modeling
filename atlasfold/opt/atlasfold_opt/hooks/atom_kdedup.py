@@ -1,49 +1,14 @@
-"""Lever atom_kdedup — the windowed atom attention's KEY side evaluated once per atom row instead of once per key window.
+"""Compute atom attention keys and values once per atom row, not once per key window.
 
-Stock: AtomTransformerStack.forward (diffusion_transformer.py L275-287) hands every atom block `a_q, a_k = local_attn_index(a, dim=-3)`:
-a_q is the [B, N, W, 4*14, c] query-window view of the atom tensor `a`, a_k the [B, N, W, 12*14, c] KEY-window view — an overlapping
-`unfold` (window 12 residues, step 4) of a zero-padded copy of the same rows (misc.py LocalAttentionIndex.to_k L121-138): every atom row
-sits in three key windows (plus the 2 x 4-residue halo per sample).  CrossAttention.forward (attention.py L266-294) then runs the key
-side ROW-WISE on that view: `a_k = self.adaln_a_k(a_k, single_cond_k)` (normalization.py L71-76: LayerNorm(a_k) — whose first act is a
-contiguous copy of the overlapping view —, sigmoid(linear_g(layernorm_cond(cond))) * a + linear_bias(cond)) and, inside Attention.forward
-(L69), `k, v = self.linear_k(a_k), self.linear_v(a_k)`: LayerNorm, the AdaLN combine and two c x c projections over W*168 rows per sample,
-i.e. 3x the atom rows, at every block of both stacks, every denoiser call.  The key-side LayerNorm, the AdaLN elementwise and
-linear_k / linear_v are the four largest module costs of the atom encoder + decoder.
+The key windows a_k, built in AtomTransformerStack.forward (diffusion_transformer.py) and misc.py
+LocalAttentionIndex.to_k L121-138, are overlapping views of a single matrix. The key AdaLN
+(normalization.py L71-76) and the key and value projections of Attention.forward (L69) are row-wise.
+This module replaces CrossAttention.forward (attention.py L266-294) to apply them once to each
+matrix row, then passes k and v as window views to the unchanged attention call (L285, verbatim).
+The key side restates upstream's code, and the query side is upstream's call sequence. The
+arithmetic matches upstream, but the smaller matmuls may select different BLAS kernels.
+"""
 
-This lever (site CrossAttention.forward): every one of those operations is a ROW-WISE map (LayerNorm over c, an elementwise combine with a
-conditioning row that is itself the same unfold of per-atom conditioning rows, a Linear), and a_k's strides PROVE it is `rows.unfold`
-(stride pattern (.., .., step*c, c, 1) over one storage: a_k[b, n, w, j, :] == rows[b, n, w*step + j, :] by address arithmetic, whoever built
-it) — so f(a_k) == unfold(f(rows)) element for element.  The lever reads the row matrix R [B, N, (W-1)*step + Lk, c] behind a_k and R_c
-behind single_cond_k as VIEWS (as_strided over the same storage and offset, bounds-checked), evaluates normalization.py L71-76 and the two
-key/value linears ON THE ROWS (the same modules, statements, dtypes and autocast state, ~1/3 of the rows), and hands Attention.forward
-the results as the SAME overlapping window views k / v [B, N, W, Lk, c] (as_strided with a_k's own stride pattern): the attention statement
-below — upstream's MATH SDPA in exact / off, atom_sdpa's fused kernel in fast (both split heads by a view of the last dim and read k / v by
-stride) — is untouched and receives element-identical operands.  How k / v reach it BY NAME: for the duration of the one `self.attn(a_q,
-a_k, mask, pair_bias)` call (L285, verbatim) the block's `attn.linear_k` / `attn.linear_v` INSTANCES answer `linear_k(x)` with the held window
-view when `x is a_k` (identity on the very object handed down; any other input is the class forward current at call time) — the stock
-`k, v = self.linear_k(a_k), self.linear_v(a_k)` of Attention.forward and of the known wrappers over it (KNOWN_ATTENTION_WRAPPERS) read them unchanged; nothing
-else of those functions is relied on.  The query side (`adaln_a_q`, linear_q, the gate, linear_o, linear_ada_out) is the stock call sequence.
-Per element the arithmetic is the stock arithmetic in the stock order; what changes is the GEMM / LayerNorm ROW COUNT (M), which a BLAS
-is free to answer with another kernel, so byte-identity with `--mode off --det 1` is a property of the BLAS on the card, not of the
-arithmetic: in the exact row a per-card row floor applies (EXACT_MIN_ROWS below); the fast / big rows (tolerance class) have none.
-
-Halo rows: the 4-residue zero padding of to_k is part of R (it is the padded copy): stock evaluates AdaLN / linear_k on those zero rows inside
-every window, the lever evaluates the same statements on the same zero rows once — identical operands either way (and the keys are masked).
-Conditioning leaves: `sigmoid(linear_g(layernorm_cond(R_c)))` and `linear_bias(layernorm_cond(R_c))` depend on the roll-out-constant atom
-conditioning only.  Inside a sampler_hoist roll-out that holds single_cond_k as an invariant (its atom_win hoist) they are evaluated ONCE per
-roll-out per block and join that roll-out's memo (held by it, freed when DiffusionHead.sample returns — the atom_cond hoist's own lifetime
-rule; counted cond_memo_hit / cond_memo_miss); outside one (sampler_hoist absent, ablated or stock for the roll-out) they are evaluated per call
-on the rows (cond_per_call) — 1/3 of the stock work either way, nothing held by this lever past a call.  Memory: the row-shaped LayerNorm
-output, AdaLN output, k and v REPLACE stock's window-shaped ones (3x larger): peak can only fall.
-Composition: Attention.forward wrappers known by qualname at install (KNOWN_ATTENTION_WRAPPERS: they read k / v through the two linears as
-upstream does), atom_tf32 (this body runs inside its window: TF32 products as the stock body would), sampler_hoist (adaln_a_q / the gates keep
-their instance memos — they are CALLED, not re-stated; adaln_a_k's memo is not consulted: its leaves are window-shaped), denoiser_graph (Python
-at warm-up + capture, kernels replayed; memo leaves are created at the eager warm-up call and read by reference by the graph), diffusion_bf16
-(the atom islands are autocast-off: fp32, as stock), relpos_lazy / ln_bf16 (class-level Linear / LayerNorm forwards are what the rows call).
-Guards, by name: AFO_ATOM_KDEDUP=0 -> installed, every call the statement below (`disabled`); an a_k / single_cond_k that is not an unfold
-view of one row matrix (`kv_layout` / `cond_layout`), a rank other than 5 (`rank`) -> the statement below, counted (none occurs in this
-model: unexpected -> the gate refuses); at install: CrossAttention.forward already wrapped (`wrapped:<qualname>`), a re-stated / relied-on
-stock text whose digest changed (`source:<fn>`), an Attention.forward wrapper not known here (`attention_wrapper:<qualname>`) -> not applied."""
 from __future__ import annotations
 
 import os
@@ -56,30 +21,29 @@ from . import Installed, rebind, size_gated
 
 NAME = "LOCAL.atlasfold.atom_kdedup"
 ENV = "AFO_ATOM_KDEDUP"
-TARGET = "atlasfold.model.network.attention"                                   # CrossAttention.forward (+ the Attention modules' linear_k / linear_v instances)
+TARGET = "atlasfold.model.network.attention"
 T_NORM = "atlasfold.model.network.primitives.normalization"
 IMPL = "rows(adaln_k,linear_k,linear_v)+unfold_view"
 EXPECTED = ("disabled", "below_exact_min_rows")
-KNOWN_ATTENTION_WRAPPERS = ("Attention.forward[atlasfold_opt:dit_sdpa]", "Attention.forward[atlasfold_opt:atom_sdpa]")   # wrappers that read k / v through self.linear_k(a_k) / self.linear_v(a_k) as upstream does
-SOURCE_SHA256 = {                                                              # opt_core.diffusion_loop.source_guard.source_sha256 of the stock texts re-stated (CrossAttention, AdaLN) or relied on (Attention: the two linear calls)
+# Attention.forward wrappers that compute k and v by calling linear_k and linear_v.
+KNOWN_ATTENTION_WRAPPERS = ("Attention.forward[atlasfold_opt:atom_sdpa]",)
+SOURCE_SHA256 = {  # Hashes of the upstream source that is restated (CrossAttention, AdaLN) or relied on (Attention).
     "CrossAttention.forward": ("e090db6b55a3b9b53556bbf3da2089f7589195d6b61b89751984abfcffeb58c5",),
     "AdaLN.forward": ("2365a0ab8c97565094c686043c4e7d46c14b3b9effc10c554c695efbd4b8f680",),
     "Attention.forward": ("ce542cab4d11c7d851d4743597a8c0ae27a11ea1b2b27ad7ee88c59b3e1880bd",),
 }
-STASH = "_atlasfold_opt_atom_kdedup_kv"                                       # attribute on the Attention instance for the duration of one served call
+STASH = "_atlasfold_opt_atom_kdedup_kv"  # Set on the Attention instance for the duration of one call.
 KV_TAG = "atlasfold_opt:atom_kdedup.kv"
-_STATE = {"override": None, "kv_contiguous": False, "exact_min_rows": 0}   # kv_contiguous: in-process knob (not a kit switch) — hand k / v over as materialised windows instead of views; exact_min_rows: the exact row's per-card floor in force (set at install)
-# The EXACT row's floor per card, in atom rows behind a_k (the `r<rows>` of the LEVER line's shapes): the row count is the only thing that changes,
-# and a BLAS may answer a smaller row count with another kernel — on cc 8.0 the row form is byte-identical to `--mode off --det 1` from this floor up,
-# so in the exact row on that card every call with fewer rows runs the stock statement, BY NAME (`below_exact_min_rows`); cc 9.0 needs no floor (0).
-# A card not listed takes the conservative floor (EXACT_MIN_ROWS_DEFAULT).  The fast / big rows (tolerance class) have no floor on any card.
+# `kv_contiguous` copies k and v windows instead of returning views.
+_STATE = {"override": None, "kv_contiguous": False, "exact_min_rows": 0}
+# Minimum key rows (`Rn`) for this path in `exact` mode, by compute capability.
+# Fewer rows can select a different BLAS kernel and change results.
 EXACT_MIN_ROWS = {(9, 0): 0, (8, 0): 9072}
 EXACT_MIN_ROWS_DEFAULT = 9072
 
 
 def exact_min_rows(mode: str, cc) -> int:
-    """The row floor this activation enforces: the table's value for `cc` in the exact row (unlisted card: EXACT_MIN_ROWS_DEFAULT), 0 elsewhere."""
-    if mode != "exact" or cc is None:                                       # tolerance-class rows: no floor; no CUDA device (CPU hosts): nothing to key on
+    if mode != "exact" or cc is None:
         return 0
     return int(EXACT_MIN_ROWS.get(tuple(cc), EXACT_MIN_ROWS_DEFAULT))
 
@@ -97,19 +61,8 @@ def enabled() -> bool:
     return os.environ.get(ENV, "1") != "0"
 
 
-def bench_arm(label: str) -> None:
-    """In-process override of AFO_ATOM_KDEDUP (not a kit switch): label 'A' = the statement below (lever inert), any other label = the row form."""
-    _STATE["override"] = (label != "A")
-
-
-bench_arm.state = lambda: {"atom_kdedup": enabled()}   # type: ignore[attr-defined]
-
-
-# ----------------------------------------------------------------------------------------------------------------- geometry: is `t` rows.unfold ?
 def unfold_rows(t) -> Optional[SimpleNamespace]:
-    """For a rank-5 [B, N, W, Lk, c] tensor whose strides say it is an overlapping unfold (window Lk rows, step `step` rows) of ONE row matrix per
-    (b, n): the geometry + that row matrix as a VIEW [B, N, Rn, c] (Rn = (W-1)*step + Lk) over the same storage.  None when the strides do not
-    have that form or the storage is too small for it (nothing is assumed about who built `t`)."""
+    """Return t's window layout and underlying rows, or None if t is not a sliding-window view."""
     if not isinstance(t, torch.Tensor) or t.dim() != 5:
         return None
     B, N, W, Lk, c = (int(x) for x in t.shape)
@@ -117,7 +70,7 @@ def unfold_rows(t) -> Optional[SimpleNamespace]:
     if c < 1 or Lk < 1 or W < 1 or sc != 1 or sL != c or sW <= 0 or sW % c != 0:
         return None
     step = sW // c
-    if step > Lk:                                                              # gaps between windows: not the local-attention unfold (and rows would be undefined)
+    if step > Lk:
         return None
     if (B > 1 and sB < 0) or (N > 1 and sN < 0):
         return None
@@ -135,7 +88,7 @@ def unfold_rows(t) -> Optional[SimpleNamespace]:
 
 
 def fold_windows(rows: torch.Tensor, g: SimpleNamespace) -> torch.Tensor:
-    """rows [B, N, Rn, c'] (contiguous) -> the overlapping window view [B, N, W, Lk, c'] with the stride pattern of the tensor `g` was read from."""
+    """Return rows [B, N, Rn, c] as windows [B, N, W, Lk, c] with the geometry in `g`."""
     B, N, Rn, c = (int(x) for x in rows.shape)
     assert (B, N, Rn) == (g.B, g.N, g.Rn), ((B, N, Rn), (g.B, g.N, g.Rn))
     rows = rows.contiguous()
@@ -143,22 +96,21 @@ def fold_windows(rows: torch.Tensor, g: SimpleNamespace) -> torch.Tensor:
     return win.contiguous() if _STATE.get("kv_contiguous") else win
 
 
-# ----------------------------------------------------------------------------------------------------------------- k / v hand-over by identity
 def _kv_forward(mod, owner, which: str):
-    """Instance forward of `owner.linear_k` / `owner.linear_v`: while `owner` carries a stash for the object `x`, answer the held window view;
-    any other input (or no stash) is the class forward current at call time (relpos_lazy and friends compose)."""
+    """Build a forward for linear_k or linear_v that returns the precomputed result for a_k."""
+
     def forward(x, *args, **kwargs):
         st = getattr(owner, STASH, None)
         if st is not None and not args and not kwargs and x is st.key:
             st.hits[which] += 1
             return st.k if which == "k" else st.v
         return type(mod).forward(mod, x, *args, **kwargs)
+
     forward.__qualname__ = f"{type(mod).__name__}.forward[{KV_TAG}.{which}]"
     return forward
 
 
 def _arm_instances(attn) -> Optional[str]:
-    """Install the two instance forwards on `attn.linear_k` / `attn.linear_v` once; None when in place, else the reason word."""
     for which, name in (("k", "linear_k"), ("v", "linear_v")):
         m = getattr(attn, name, None)
         if not isinstance(m, torch.nn.Module):
@@ -172,12 +124,12 @@ def _arm_instances(attn) -> Optional[str]:
 
 
 def remove_instances(module) -> int:
-    """Undo _arm_instances under `module` (tests / restore)."""
     n = 0
     for m in module.modules():
         f = m.__dict__.get("forward")
         if f is not None and KV_TAG in getattr(f, "__qualname__", ""):
-            del m.__dict__["forward"]; n += 1
+            del m.__dict__["forward"]
+            n += 1
         if STASH in m.__dict__:
             try:
                 delattr(m, STASH)
@@ -186,19 +138,22 @@ def remove_instances(module) -> int:
     return n
 
 
-# ----------------------------------------------------------------------------------------------------------------- the conditioning leaves (roll-out constant)
 def _rollout():
-    """sampler_hoist's open roll-out state (its Roll) when that lever is installed and a roll-out is open in this thread, else None."""
+    """Return sampler_hoist's cache for the current sample() call in this thread, or None."""
     try:
         from . import sampler_hoist as SH
+
         return SH._cur()
     except Exception:  # noqa: BLE001
         return None
 
 
 def _cond_leaves(ada, Rc: torch.Tensor, cond_key, ledger) -> Tuple[torch.Tensor, torch.Tensor]:
-    """normalization.py L74 + the cond-only factors of L76 on the conditioning ROWS: (sigmoid(linear_g(layernorm_cond(Rc))), linear_bias(...)).
-    Memoised for the roll-out when sampler_hoist holds `cond_key` (the single_cond_k object) as a roll-out invariant; per call otherwise."""
+    """Return the AdaLN gate and bias computed from the conditioning rows `Rc`.
+
+    Follows normalization.py L74 + the cond-only factors of L76. Cached across diffusion steps when
+    sampler_hoist marks `cond_key` as invariant.
+    """
     ro = _rollout()
     if ro is not None and "atom_cond" in getattr(ro, "hoists", ()) and id(cond_key) in getattr(ro, "inv_ids", ()):
         key = ("atom_kdedup.rows", id(ada), id(cond_key))
@@ -217,23 +172,24 @@ def _cond_leaves(ada, Rc: torch.Tensor, cond_key, ledger) -> Tuple[torch.Tensor,
     return ada.sigmoid(ada.linear_g(c)), ada.linear_bias(c)
 
 
-# ----------------------------------------------------------------------------------------------------------------- install
 def _attention_chain(att_cls) -> Tuple[Optional[str], object]:
-    """(None, innermost) when Attention.forward is upstream's text possibly beneath KNOWN wrappers; else (reason, innermost-so-far)."""
     f = att_cls.forward
     depth = 0
     while hasattr(f, "__wrapped_stock__") and depth < 8:
         q = getattr(f, "__qualname__", "")
         if q not in KNOWN_ATTENTION_WRAPPERS:
             return f"attention_wrapper:{q or type(f).__name__}", f
-        f = f.__wrapped_stock__; depth += 1
+        f = f.__wrapped_stock__
+        depth += 1
     return None, f
 
 
 def source_check() -> Tuple[Optional[str], dict]:
     import importlib
     from opt_core.diffusion_loop.source_guard import source_sha256
-    att = importlib.import_module(TARGET); norm = importlib.import_module(T_NORM)
+
+    att = importlib.import_module(TARGET)
+    norm = importlib.import_module(T_NORM)
     seen = {}
     cur = att.CrossAttention.forward
     if hasattr(cur, "__wrapped_stock__"):
@@ -267,13 +223,18 @@ def make_forward(stock, ledger):
         if g is None or int(a_q.shape[-1]) != g.c or tuple(int(x) for x in a_q.shape[:3]) != (g.B, g.N, g.W):
             ledger.fallback("kv_layout")
             return stock(self, a_q, a_k, mask, pair_bias, single_cond_q, single_cond_k)
-        if g.Rn < _STATE["exact_min_rows"]:                                       # the exact row's per-card floor (EXACT_MIN_ROWS): the stock statement, by name
+        if g.Rn < _STATE["exact_min_rows"]:
             ledger.fallback("below_exact_min_rows")
             return stock(self, a_q, a_k, mask, pair_bias, single_cond_q, single_cond_k)
         gc = None
         if self.use_conditioning:
             gc = unfold_rows(single_cond_k)
-            if gc is None or (gc.W, gc.Lk, gc.step, gc.Rn) != (g.W, g.Lk, g.step, g.Rn) or gc.B not in (1, g.B) or gc.N not in (1, g.N):
+            if (
+                gc is None
+                or (gc.W, gc.Lk, gc.step, gc.Rn) != (g.W, g.Lk, g.step, g.Rn)
+                or gc.B not in (1, g.B)
+                or gc.N not in (1, g.N)
+            ):
                 ledger.fallback("cond_layout")
                 return stock(self, a_q, a_k, mask, pair_bias, single_cond_q, single_cond_k)
         attn = self.attn
@@ -281,16 +242,14 @@ def make_forward(stock, ledger):
         if why is not None:
             ledger.fallback(why)
             return stock(self, a_q, a_k, mask, pair_bias, single_cond_q, single_cond_k)
-        # attention.py L266-273 — the query side verbatim; the key side = normalization.py L71-76 on the ROWS behind a_k / single_cond_k
+        # This block follows attention.py L266-273 — the query side verbatim. With conditioning, the
+        # key side applies AdaLN (normalization.py L71-76) to the rows of a_k.
         if self.use_conditioning:
             assert single_cond_q is not None and single_cond_k is not None
             a_q = self.adaln_a_q(a_q, single_cond_q)
             ada = self.adaln_a_k
-            # Line 1
             a_rows = ada.layernorm(g.rows)
-            # Line 2 + the cond-only factors of Line 3 (roll-out constant)
             sig, bias = _cond_leaves(ada, gc.rows, single_cond_k, ledger)
-            # Line 3
             a_rows = sig * a_rows + bias
         else:
             assert single_cond_q is None and single_cond_k is None
@@ -305,7 +264,7 @@ def make_forward(stock, ledger):
         if mask.ndim == a_q.ndim - 1:
             mask = mask.unsqueeze(-2)  # [*, Lk] -> [*, 1, Lk]
 
-        # attention.py L69 `k, v = self.linear_k(a_k), self.linear_v(a_k)` on the rows, folded back into a_k's own window layout (views)
+        # Project the rows to k and v as in attention.py L69, then view them as windows.
         k_w = fold_windows(attn.linear_k(a_rows), g)
         v_w = fold_windows(attn.linear_v(a_rows), g)
         del a_rows
@@ -320,7 +279,7 @@ def make_forward(stock, ledger):
                 delattr(attn, STASH)
             except AttributeError:
                 pass
-        if st.hits["k"] != 1 or st.hits["v"] != 1:                            # the statement below projected a_k itself (correct, not deduplicated): say so
+        if st.hits["k"] != 1 or st.hits["v"] != 1:
             ledger.count("kv_unread")
         del st, k_w, v_w
 
@@ -333,6 +292,7 @@ def make_forward(stock, ledger):
             a_q = torch.sigmoid(self.linear_ada_out(single_cond_q)) * a_q
         ledger.serve(f"W{g.W}xN{g.N}x{int(a_q.shape[-2])}x{g.Lk}r{g.Rn}")
         return a_q
+
     forward.__qualname__ = "CrossAttention.forward[atlasfold_opt:atom_kdedup]"
     return forward
 
@@ -340,6 +300,7 @@ def make_forward(stock, ledger):
 def install(mode: str, tag: str, ctx: dict) -> Installed:
     import importlib
     from opt_core.counters import Ledger
+
     try:
         att = importlib.import_module(TARGET)
         importlib.import_module(T_NORM)
@@ -365,5 +326,18 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
         if not enabled():
             ev["switch"] = f"{ENV}=0"
         return ledger.line(tag, **ev)
-    return Installed("atom_kdedup", True, lines=[line], gates=[size_gated(ledger)],
-                     facts={"impl": IMPL, "env": os.environ.get(ENV, "1"), "digests": seen, "ledger": ledger, "restore": restore, "exact_min_rows": _STATE["exact_min_rows"]})
+
+    return Installed(
+        "atom_kdedup",
+        True,
+        lines=[line],
+        gates=[size_gated(ledger)],
+        facts={
+            "impl": IMPL,
+            "env": os.environ.get(ENV, "1"),
+            "digests": seen,
+            "ledger": ledger,
+            "restore": restore,
+            "exact_min_rows": _STATE["exact_min_rows"],
+        },
+    )

@@ -1,32 +1,9 @@
-"""The ``BORZOI_OPT`` route: ``BORZOI_OPT=<mode> borzoi_sad.py <arguments>`` activates the mode without a code change.
+"""Activate a `BORZOI_OPT` mode at interpreter start from a .pth file.
 
-``borzoi_opt_autoload.pth`` (the guarded import line ``opt/_build_backend.py`` generates) imports this module at interpreter start
-(site processing; ``sys.argv`` and ``sys.orig_argv`` are already set — site runs after the interpreter's config is applied), and the
-import runs :func:`install` once, at the bottom of this module; a later import finds the module cached and decides nothing again.
-With ``BORZOI_OPT`` unset, empty or ``off``, ``install`` does nothing and imports nothing else. With the kit mode set, the running
-script decides:
-
-* the pinned STOCK ``borzoi_sad.py`` (its sha256 == ``stock/PINS.json``'s): the mode is resolved and gated (modes.resolve), the SWAP and
-  ACTIVE lines are printed, and the process re-execs the kit's entry ``v17/borzoi_sad.py`` with the same interpreter flags and arguments
-  and the mode's environment (the composition; ``BORZOI_OPT`` removed, so the lines print once) — the kit is an entry-script swap, so this IS the
-  activation; nothing of the stock ran;
-* the KIT's own entry (invoked directly under the switch): the mode is resolved and gated, the ACTIVE line is printed (route=env) and the
-  composition it names (``KIT_FWD=1``) is installed in this process's environment before the entry's ``main()`` reads it — the swapped
-  child runs without the switch (its composition came with the exec), so the hook does nothing there;
-* any other program — upstream's other scripts (``borzoi_sed.py``, ``borzoi_satg_*``, ``borzoi_test_*`` …), a modified copy of
-  ``borzoi_sad.py``, the user's own code, ``-m``/``-c``: the LIBRARY route. Nothing happens at start-up; a finder waits for the stock library
-  and, when ``baskerville.dna`` / ``baskerville.seqnn`` are imported, installs the kit's levers on them for this process — the LUT one-hot on
-  ``dna.dna_1hot`` and the kit's forward call on ``SeqNN.__call__`` (call 1 eager, one trace, the graph from call 2, the copy-free return;
-  ``v17/kitlib/forward.py install_class``) — prints one ``ACTIVE mode=<m> route=hook program=<p> levers=…`` line then and one ``EXIT …
-  route=hook …`` line with the forward's counters at exit. The program's own code runs unmodified; its outputs are the stock's bytes; the
-  ``borzoi_sad.py``-specific levers (the pipelined host post) are the swap's alone. ``borzoi-opt`` itself (``python -m borzoi_opt``)
-  strips the variable from every subprocess it starts, so the hook never fires twice for one run.
-
-Every decision is printed on stderr with the ``[borzoi-opt]`` prefix. The env route runs production settings (``--det 1`` is
-``borzoi-opt sad``'s). It ends at the exec: the kit's process owns the exit and its own ``KIT_STAMP`` line on stdout is the record of what
-applied — a partial activation (a lever that fell back, by that stamp) sets no exit here; ``borzoi-opt sad`` is the gated form (exit 3 on a
-partial run unless ``--allow-partial`` is recorded).
+Running the pinned upstream borzoi_sad.py re-execs the kit's entry script instead. Other programs
+get the optimizations patched into baskerville.dna and baskerville.seqnn when they import them.
 """
+
 from __future__ import annotations
 
 import importlib
@@ -35,12 +12,20 @@ import importlib.util
 import os
 import sys
 
-from . import ENV                                                # the switch's name only: kit / modes / report are imported below, once a kit mode is actually set
+from . import ENV
 
 EXIT_NOT_ACTIVE = 3
 TRIGGER = "baskerville"
-LIBRARY_TARGETS = {"baskerville.dna": "onehot_lut", "baskerville.seqnn": "graph_forward,copy_free_forward"}   # module imported -> the levers installed on it
+# Maps each patched module to the optimizations installed on it.
+LIBRARY_TARGETS = {"baskerville.dna": "onehot_lut", "baskerville.seqnn": "graph_forward,copy_free_forward"}
 LIBRARY_LEVERS = ("graph_forward", "copy_free_forward", "onehot_lut")
+GENE_SCRIPTS = (
+    "borzoi_sed.py",
+    "borzoi_sed_shift.py",
+    "borzoi_sed_replace.py",
+    "borzoi_sed_paqtl_cov.py",
+    "borzoi_sed_ipaqtl_cov.py",
+)
 _STATE = {"armed": False, "decision": None, "installed": {}, "announced": False}
 
 
@@ -53,32 +38,50 @@ def _main_script(argv=None) -> str:
 
 
 def _exec_argv(kit_entry: str, argv=None, orig=None) -> list:
-    """The command line to re-exec: sys.orig_argv with the script path replaced by the kit entry (interpreter flags kept), else
-    [sys.executable, kit_entry] + the script arguments."""
+    """Build the re-exec command, keeping interpreter flags where available."""
     argv = sys.argv if argv is None else argv
     orig = getattr(sys, "orig_argv", None) if orig is None else orig
     if orig and argv and argv[0] in orig:
         i = orig.index(argv[0])
-        return [sys.executable] + list(orig[1:i]) + [kit_entry] + list(orig[i + 1:])
+        return [sys.executable] + list(orig[1:i]) + [kit_entry] + list(orig[i + 1 :])
     return [sys.executable, kit_entry] + list(argv[1:])
 
 
 def decide(environ=None, argv=None) -> dict:
-    """What the hook does for this process (pure: no exec, no exit, no print): ``{"action": none|swap|active|refuse, "mode", "reason",
-    "report", "script"}``."""
+    """Decide what the hook should do for this process."""
     environ = os.environ if environ is None else environ
     mode = (environ.get(ENV) or "").strip().lower()
     if not mode or mode == "off":
-        return {"action": "none", "mode": mode or None, "reason": "switch unset/off" if mode != "off" else "mode off: stock runs as is", "script": None}
-    from . import kit, modes                                       # a kit mode is set: the decision needs the mode table and the kit's pins
+        return {
+            "action": "none",
+            "mode": mode or None,
+            "reason": "BORZOI_OPT is not set" if mode != "off" else "mode off: running the original code",
+            "script": None,
+        }
+    from . import kit, modes
+
     if mode not in modes.MODES:
-        return {"action": "refuse", "mode": mode, "reason": f"unknown mode {mode!r} in {modes.ENV} (expected {'|'.join(modes.MODES)})", "script": None}
+        return {
+            "action": "refuse",
+            "mode": mode,
+            "reason": f"unknown mode {mode!r} in {modes.ENV} (expected {'|'.join(modes.MODES)})",
+            "script": None,
+        }
     script = _main_script(argv)
     base = os.path.basename(script) if script else ""
     argv_ = sys.argv if argv is None else argv
     program = script or (argv_[0] if argv_ else "")
     if base != kit.ENTRY:
-        return {"action": "engage", "mode": mode, "reason": f"{program or 'this program'} is not the documented {kit.ENTRY}: the library route (levers on {', '.join(LIBRARY_TARGETS)} when imported)", "script": script, "program": program}
+        return {
+            "action": "engage",
+            "mode": mode,
+            "reason": (
+                f"{program or 'this program'} is not {kit.ENTRY}; {', '.join(LIBRARY_TARGETS)} will "
+                "be optimized when imported"
+            ),
+            "script": script,
+            "program": program,
+        }
     if kit.is_kit_entry(script):
         rep = modes.resolve(mode, environ=environ, route="env", read_gpu=False)
         return {"action": "active", "mode": mode, "reason": rep.get("reason"), "report": rep, "script": script}
@@ -87,9 +90,19 @@ def decide(environ=None, argv=None) -> dict:
         sha = kit.sha256_file(script) if os.path.isfile(script) else None
         pin = (kit.stock_script_pin(kit.ENTRY) or {}).get("sha256")
         if sha and pin and sha == pin:
-            pass                                                   # the stock bytes, found at another path than BORZOI_DIR/PATH: still the pinned stock
-        else:                                                      # a modified borzoi_sad.py: the user's program — it runs as written, with the library levers (no swap: the swap would drop the edits)
-            return {"action": "engage", "mode": mode, "reason": f"{script} is not the pinned stock {kit.ENTRY} (sha256 {str(sha)[:12]}… vs pin {str(pin)[:12]}…): it runs as written with the library levers; the {kit.ENTRY}-specific levers apply to the pinned script only", "script": script, "program": script}
+            pass
+        else:  # Run a modified script as written, since replacing it would drop its edits.
+            return {
+                "action": "engage",
+                "mode": mode,
+                "reason": (
+                    f"{script} differs from the pinned version of {kit.ENTRY} (sha256 "
+                    f"{str(sha)[:12]}…, expected {str(pin)[:12]}…). It runs as written, with the baskerville "
+                    f"optimizations but not those for {kit.ENTRY}"
+                ),
+                "script": script,
+                "program": script,
+            }
     rep = modes.resolve(mode, environ=environ, route="env", read_gpu=False)
     if not rep["ok"]:
         return {"action": "refuse", "mode": mode, "reason": rep["reason"], "report": rep, "script": script}
@@ -97,9 +110,7 @@ def decide(environ=None, argv=None) -> dict:
 
 
 class _EngageOnImport(importlib.abc.MetaPathFinder):
-    """The library route's finder: when ``baskerville.dna`` / ``baskerville.seqnn`` are imported, the real loader runs and the kit's lever is
-    installed on the fresh module (``kitlib.onehot.install`` / ``kitlib.forward.install_class``); the first installation resolves and gates the
-    mode and prints the ACTIVE line (a mode that cannot run prints NOT ACTIVE and exits 3 there, before the program computed anything)."""
+    """Patch the baskerville modules with the kit's optimizations on import."""
 
     def __init__(self, mode: str, program: str):
         self.mode, self.program, self._busy = mode, program, set()
@@ -119,26 +130,32 @@ class _EngageOnImport(importlib.abc.MetaPathFinder):
 
     def installed(self, name, module):
         from . import kit, modes, report
+
         if not _STATE["announced"]:
             rep = modes.resolve(self.mode, route="hook", read_gpu=False)
             _STATE["report"] = rep
             if not rep["ok"]:
-                report.log(report.activation_line(rep))
-                _exit(EXIT_NOT_ACTIVE)
+                if self in sys.meta_path:
+                    sys.meta_path.remove(self)
+                    report.log(report.runs_as_off_line(rep))
+                return
             report.log(report.hook_active_line(rep, self.program, LIBRARY_LEVERS))
             _STATE["announced"] = True
             import atexit
+
             atexit.register(_hook_exit, self.mode, self.program)
         kitlib = _kitlib(kit.frozen_dir())
         if name == "baskerville.dna":
             _STATE["installed"][name] = importlib.import_module("kitlib.onehot").install()
         elif name == "baskerville.seqnn":
             _STATE["installed"][name] = importlib.import_module("kitlib.forward").install_class(module.SeqNN)
+            if os.path.basename(self.program or "") == kit.ENTRY:
+                report.log(f"{report.PREFIX} WARNING: a speedup is off: {kit.ENTRY} has been edited")
+            if os.path.basename(self.program or "") in GENE_SCRIPTS:
+                importlib.import_module("kitlib.pitfalls").rescue_gene_scores()
 
 
 class _PatchingLoader(importlib.abc.Loader):
-    """Runs the real loader, then hands the executed module to the finder's ``installed``."""
-
     def __init__(self, real, name, finder):
         self.real, self.name, self.finder = real, name, finder
 
@@ -151,8 +168,7 @@ class _PatchingLoader(importlib.abc.Loader):
 
 
 def engage(mode: str, program: str, rep=None) -> list:
-    """The library route from Python (modes.enable): announce with ``rep`` if given, install the levers on whatever of the stock library is
-    already imported, arm the finder for the rest. Returns the LIBRARY_TARGETS installed so far."""
+    """Enable the import hook and return the names of modules patched so far."""
     finder = next((f for f in sys.meta_path if isinstance(f, _EngageOnImport)), None)
     if finder is None:
         finder = _EngageOnImport(mode, program)
@@ -160,11 +176,13 @@ def engage(mode: str, program: str, rep=None) -> list:
         _STATE["armed"] = True
     if rep is not None and not _STATE["announced"]:
         from . import report
+
         _STATE["report"] = rep
         rep["route"] = "hook"
         report.log(report.hook_active_line(rep, program, LIBRARY_LEVERS))
         _STATE["announced"] = True
         import atexit
+
         atexit.register(_hook_exit, mode, program)
     for name in LIBRARY_TARGETS:
         if name in sys.modules and name not in _STATE["installed"]:
@@ -173,7 +191,7 @@ def engage(mode: str, program: str, rep=None) -> list:
 
 
 def _kitlib(frozen_dir: str):
-    """``kitlib`` (the frozen dir's package) importable by name in this process without putting the frozen dir on sys.path."""
+    """Import `kitlib` from the given directory without adding it to sys.path."""
     if "kitlib" in sys.modules:
         return sys.modules["kitlib"]
     init = os.path.join(frozen_dir, "kitlib", "__init__.py")
@@ -186,36 +204,45 @@ def _kitlib(frozen_dir: str):
 
 def _hook_exit(mode: str, program: str) -> None:
     from . import report
+
     inst = _STATE["installed"]
-    report.log(report.hook_exit_line(mode, program, inst.get("baskerville.seqnn"), inst.get("baskerville.dna")))
+    report.log_verbose(report.hook_exit_line(mode, program, inst.get("baskerville.seqnn"), inst.get("baskerville.dna")))
 
 
 def _exit(code: int) -> None:
-    """Exit from site's .pth processing with the code as is: a SystemExit raised there is printed as a traceback by the interpreter and
-    becomes exit 1; os._exit after flushing keeps the named code (3 = not active)."""
+    """Flush output and exit immediately, without raising SystemExit."""
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(code)
 
 
 def install(environ=None, argv=None, do_exec=True) -> dict:
+    if environ is None and os.environ.get(ENV, "").strip().lower() == "exact":
+        from . import modes
+
+        modes.drop_kit_variables()
     d = decide(environ, argv)
     _STATE["decision"] = d
     if d["action"] == "none":
         return d
-    from . import modes, report                                    # a kit mode is set (refuse / engage / active / swap)
+    from . import modes, report
+
+    # The mode is known but can't be enabled, so the original script runs.
+    if d["action"] == "refuse" and "report" in d:
+        report.log(report.runs_as_off_line(d["report"]))
+        return d
     if d["action"] == "refuse":
         report.log(f"{report.PREFIX} NOT ACTIVE: {d['reason']} (mode={d['mode']})")
         if do_exec:
             _exit(EXIT_NOT_ACTIVE)
         return d
-    if d["action"] == "engage":                                     # the library route: nothing now; the levers land when the stock library is imported
+    if d["action"] == "engage":
         if not _STATE["armed"]:
             sys.meta_path.insert(0, _EngageOnImport(d["mode"], d.get("program") or ""))
             _STATE["armed"] = True
         return d
-    if d["action"] == "active":                                     # this process IS the kit entry: the composition the ACTIVE line prints is installed here,
-        rep = d["report"]                                           # in-process, before the entry's main() — the kit reads KIT_FWD at forward install (v17/kitlib/forward.py install), after the model load
+    if d["action"] == "active":  # The kit's script was run directly, so just set the mode's environment variables.
+        rep = d["report"]
         report.log(report.activation_line(rep))
         if not rep["ok"]:
             if do_exec:
@@ -225,15 +252,15 @@ def install(environ=None, argv=None, do_exec=True) -> dict:
         target.update(rep["env"])
         d["env"] = {k: target[k] for k in sorted(rep["env"])}
         return d
-    # swap
+    # Swap: re-exec the kit's entry script.
     rep = d["report"]
     env = dict(os.environ if environ is None else environ)
-    env.pop(modes.ENV, None)                                       # the kit entry runs without the switch: one ACTIVE line per run (printed below, before the exec)
-    env.update(rep["env"])                                        # the composition (KIT_FWD=1) — nothing else; the kit prints its KIT_STAMP line itself
+    env.pop(modes.ENV, None)  # Unset the mode variable so the hook stays inactive after the exec.
+    env.update(rep["env"])
     cmd = _exec_argv(d["kit_entry"], argv)
     d["exec"] = cmd
     d["env"] = {k: env[k] for k in sorted(rep["env"])}
-    report.log(report.swap_line(d["mode"], d["script"], d["kit_entry"]))
+    report.log_verbose(report.swap_line(d["mode"], d["script"], d["kit_entry"]))
     report.log(report.activation_line(rep))
     if do_exec:
         sys.stdout.flush()
@@ -242,7 +269,5 @@ def install(environ=None, argv=None, do_exec=True) -> dict:
     return d
 
 
-# The hook itself: the .pth's import of this module IS the start-up decision (one install() per process). With BORZOI_OPT unset or off
-# nothing is decided and nothing else runs; a refusal (unknown mode) ends the process here (exit 3); the pinned stock script is swapped by
-# exec; any other program gets the library levers when it imports the stock library.
+# Runs once per process, when the .pth file imports this module.
 STARTUP = install()

@@ -12,8 +12,7 @@
    },
    "cli": {
     "command": "colabfold_batch",
-    "entry_point": "colabfold.batch:main",
-    "note": "the wheel's console script (entry_points.txt); main() parses the flags and calls run(queries=...) (colabfold/batch.py:1743, :2202-2203)"
+    "entry_point": "colabfold.batch:main"
    },
    "requires_python": ">=3.10",
    "declared_ranges": [
@@ -32,8 +31,7 @@
     "requests>=2.26.0,<3.0.0",
     "tqdm>=4.62.2,<5.0.0",
     "absl-py>=1.0.0,<2.0.0"
-   ],
-   "note": "the wheel's METADATA Requires-Dist (the alphafold extras); every range is satisfied by the freeze"
+   ]
   },
   "alphafold_colabfold": {
    "package": "alphafold-colabfold",
@@ -55,7 +53,7 @@
   }
  },
  "image": {
-  "tested_on": "the image environment/Dockerfile builds (Ubuntu 22.04, CUDA 12.4.1 runtime, Python 3.11.5, environment/requirements.lock) — documentation only: nothing reads or compares this line",
+  "tested_on": "the image environment/Dockerfile builds (Ubuntu 22.04, CUDA 12.4.1 runtime, Python 3.11.5, environment/requirements.lock)",
   "python": "/usr/local/bin/python",
   "python_version": "3.11.5",
   "colabfold_batch": "/usr/local/bin/colabfold_batch",
@@ -68,7 +66,6 @@
    "PYTHONHASHSEED": "0",
    "CFLAGS": "-g0"
   },
-  "env_note": "the ENV block of environment/Dockerfile (the process environment of the tested stack, baked into the image); colabfold/batch.py:4-6 sets TF_FORCE_UNIFIED_MEMORY=1 and XLA_PYTHON_CLIENT_MEM_FRACTION=4.0 only where unset, so on this image unified memory is off and 95 % of device memory is preallocated; check_pins.py reports these variables and gates on none of them",
   "compiler": "no cc, gcc or ptxas on PATH (nvidia-cuda-nvcc-cu12 12.9.86 is a pip package)",
   "gpu": "NVIDIA H100 80GB HBM3"
  },
@@ -106,7 +103,7 @@
   "marker": {
    "file": "params/download_complexes_multimer_v3_finished.txt",
    "bytes": 0,
-   "note": "download_alphafold_params (colabfold/download.py:38-44, :70) fetches the parameters from the network unless this file exists"
+   "note": "ColabFold downloads the parameters unless this file exists."
   },
   "files": {
    "params/params_model_1_multimer_v3.npz": {
@@ -149,11 +146,10 @@
   "python": "3.11.5",
   "dm_haiku": "0.0.16",
   "gpu": "NVIDIA H100 80GB HBM3",
-  "compute_cap": "9.0",
-  "note": "the kit's requirements (opt/forward/af2_pallas_flash/README.md:18-21): jax[cuda12] 0.5.3-0.7.x, compute capability >= 8.0; the Pallas Triton lowering ships inside jaxlib, so no C compiler is needed and the pinned image carries none"
+  "compute_cap": "9.0"
  },
  "hardware": {
-  "gate": "compute capability >= 8.0 (kit README.md:19); the constant lives in colabfold_opt/stack.py"
+  "gate": "compute capability >= 8.0"
  },
  "stock_files": [
   "alphafold/model/modules.py",

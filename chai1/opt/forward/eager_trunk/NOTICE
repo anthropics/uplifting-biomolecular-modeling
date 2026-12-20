@@ -9,5 +9,5 @@ included in this package; they are loaded at run time from the user's chai-lab d
 
 Kernels this package can bind at run time (not bundled in this directory):
   NVIDIA cuEquivariance (cuequivariance_torch) — its own licence, installed from NVIDIA's distribution;
-  the shared core's fpf_trimul_v4 triangle-multiplication kernel (common/opt_core; original code of this source tree,
+  the shared core's fpf_trimul_v4 triangle-multiplication kernel (common/opt_core; apart from the third-party portions that its NOTICE names,
   Apache License 2.0, Copyright 2026 Anthropic, PBC).

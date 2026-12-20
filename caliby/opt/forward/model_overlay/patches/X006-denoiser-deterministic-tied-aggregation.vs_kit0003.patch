@@ -1,0 +1,200 @@
+--- a/caliby/model/seq_denoiser/denoisers/atom_mpnn_denoiser.py
++++ b/caliby/model/seq_denoiser/denoisers/atom_mpnn_denoiser.py
+@@ -1,3 +1,6 @@
++# From Caliby's caliby/model/seq_denoiser/denoisers/atom_mpnn_denoiser.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): keeps the Potts
++# parameters on the GPU, samples several sequences at once, and changes how constraints are handled.
+ import copy
+ from collections import defaultdict
+ from typing import Any
+@@ -160,6 +163,11 @@
+                 noise_std=noise_std,
+                 n_gaussian_conformers=sampling_inputs["gaussian_conformers_cfg"]["n_conformers"],
+             )
++            n = len(batch["restype"])  # KIT: Repeat each input's constraints for its conformers.
++            if sampling_inputs.get("pos_restrict_aatype") is not None:
++                sampling_inputs["pos_restrict_aatype"] = [x.repeat_interleave(n // len(x), 0) for x in sampling_inputs["pos_restrict_aatype"]]
++            if sampling_inputs.get("symmetry_pos") is not None:
++                sampling_inputs["symmetry_pos"] = [groups for groups in sampling_inputs["symmetry_pos"] for _ in range(n // len(sampling_inputs["symmetry_pos"]))]
+ 
+         if self.task == "student-seq_des":
+             self._validate_no_sidechain_conditioning(batch)
+@@ -177,8 +185,9 @@
+ 
+         # Compute potts parameters.
+         potts_decoder_aux, batch, sampling_inputs = self.compute_potts_params(batch, sampling_inputs)
++        _x_constraints.check_batch(batch, sampling_inputs, potts_decoder_aux["edge_idx"])
+         if _fast_potts_params_level() == 0:
+-            aux["potts_decoder_aux"] = to(potts_decoder_aux, "cpu")  # FAST: dead copy (aux["potts_decoder_aux"] is never read); skipped at level >= 1
++            aux["potts_decoder_aux"] = to(potts_decoder_aux, "cpu")  # The optimized path skips this unused copy.
+ 
+         # Set up Potts sampling
+         potts_sampling_cfg = sampling_inputs["potts_sampling_cfg"]
+@@ -225,24 +234,34 @@
+         # Design sequences.
+         S = []  # keep track of sequences for each sample
+         aux["U"] = []  # keep track of energies for each sample
+-        for _ in tqdm(range(sampling_inputs["num_seqs_per_pdb"]), desc="Sampling sequences", leave=False):
+-            S_sample, U_sample = self.mpnn.decoder_S_potts.sample(
+-                potts_decoder_aux["h"],
+-                potts_decoder_aux["J"],
+-                potts_decoder_aux["edge_idx"],
+-                potts_decoder_aux["mask_i"],
+-                potts_decoder_aux["mask_ij"],
+-                S=S_init,
+-                mask_sample=mask_sample,
+-                temperature=potts_temperature,
+-                num_sweeps=potts_sweeps,
+-                penalty_func=penalty_func,
+-                proposal=potts_proposal,
+-                rejection_step=rejection_step,
+-                verbose=False,
+-                edge_idx_coloring=edge_idx_coloring,
+-                mask_ij_coloring=mask_ij_coloring,
+-            )
++        n_seqs = sampling_inputs["num_seqs_per_pdb"]
++        sampler_args = (
++            potts_decoder_aux["h"],
++            potts_decoder_aux["J"],
++            potts_decoder_aux["edge_idx"],
++            potts_decoder_aux["mask_i"],
++            potts_decoder_aux["mask_ij"],
++        )
++        sampler_kwargs = dict(
++            S=S_init,
++            mask_sample=mask_sample,
++            temperature=potts_temperature,
++            num_sweeps=potts_sweeps,
++            penalty_func=penalty_func,
++            proposal=potts_proposal,
++            rejection_step=rejection_step,
++            verbose=False,
++            edge_idx_coloring=edge_idx_coloring,
++            mask_ij_coloring=mask_ij_coloring,
++        )
++        # KIT: `symmetry_pos` is a list whenever a constraints file is given.
++        potts._x_fs.CONSTRAINED.set(sampling_inputs.get("symmetry_pos") is not None)
++        # Sample all sequences together, with the same random numbers as sequential calls.
++        if potts._x_multiseq_level() >= 1 and potts._x_ms.may_bypass(self.mpnn.decoder_S_potts.sample, potts.sample_potts):
++            draws = iter(self.mpnn.decoder_S_potts.sample_multiseq(n_seqs, *sampler_args, **sampler_kwargs))
++        else:
++            draws = (self.mpnn.decoder_S_potts.sample(*sampler_args, **sampler_kwargs) for _ in range(n_seqs))
++        for S_sample, U_sample in tqdm(draws, total=n_seqs, desc="Sampling sequences", leave=False):
+             if sampling_inputs.get("symmetry_pos", None) is not None:
+                 S_sample = _unfold_symmetry_pos(S_sample, sampling_inputs["symmetry_pos"])
+ 
+@@ -352,8 +371,15 @@
+         """
+         # Aggregate on CPU to avoid memory usage scaling with ensemble size.
+         batch_device = batch["restype"].device
+-        aggregate_device = "cpu" if _fast_potts_params_level() == 0 else batch_device  # FAST: level>=1 aggregates on the GPU (no DtoH/HtoD round trip; values identical)
++        _x_level = _x_pp.level_for_call(_fast_potts_params_level(), sampling_inputs,
++                                        self.compute_potts_params, self.potts_sample, getattr(self.mpnn.decoder_S_potts, "sample", None), potts.sample_potts)
++        if not batch["restype"].is_cuda and potts._x_fs.is_exact():
++            _x_level = 0  # On CPU in `exact` mode, only upstream's path reproduces its rounding.
++        # At level >= 1, aggregate on the batch's device instead.
++        aggregate_device = "cpu" if _x_level == 0 else batch_device
+ 
++        if _x_level and batch["restype"].is_cuda and "tied_sampling_ids" in batch and _x_pp.large_ensemble(batch, sampling_inputs["batch_size"], self):
++            aggregate_device = "cpu"  # KIT: Aggregate large ensembles on the CPU, as upstream does.
+         subbatch_size = sampling_inputs["batch_size"]
+         B = batch["restype"].shape[0]
+ 
+@@ -396,9 +422,9 @@
+ 
+         # Handle symmetric decoding by folding the Potts parameters.
+         if sampling_inputs.get("symmetry_pos", None) is not None:
+-            _no_groups = all(len(g) == 0 for g in sampling_inputs["symmetry_pos"])
+-            if _fast_potts_params_level() >= 2 and _no_groups:
+-                pass  # FAST level 2: without symmetry groups, keep the sparse (B,N,K,C,C) Potts parameters. This changes the J_i reduction order.
++            # Callers outside this module get dense Potts parameters.
++            if _sys._getframe(1).f_globals is globals() and _x_pp.keep_sparse(_x_level, sampling_inputs["symmetry_pos"]):
++                pass  # FAST level 2 keeps sparse Potts parameters when there are no symmetry groups.
+             else:
+                 potts_decoder_aux = _fold_symmetry_pos(potts_decoder_aux, sampling_inputs["symmetry_pos"])
+ 
+@@ -476,8 +502,18 @@
+ 
+     # handle 1D features
+     counts = torch.bincount(inverse)
+-    h_new = h.new_zeros(unique_ids.shape[0], *h.shape[1:]).index_add(0, inverse, h)
+-    node_counts = mask_i.new_zeros(unique_ids.shape[0], *mask_i.shape[1:]).index_add(0, inverse, mask_i)
++    if h.is_cuda and _x_tied_det_level() >= 1:
++        # KIT: sum each tied group in batch order, since GPU index_add is nondeterministic.
++        # This order reproduces upstream's CPU index_add result bit for bit.
++        h_new = h.new_zeros(unique_ids.shape[0], *h.shape[1:])
++        node_counts = mask_i.new_zeros(unique_ids.shape[0], *mask_i.shape[1:])
++        _inv = inverse.tolist()
++        for bi, g in enumerate(_inv):
++            h_new[g] += h[bi]
++            node_counts[g] += mask_i[bi]
++    else:
++        h_new = h.new_zeros(unique_ids.shape[0], *h.shape[1:]).index_add(0, inverse, h)
++        node_counts = mask_i.new_zeros(unique_ids.shape[0], *mask_i.shape[1:]).index_add(0, inverse, mask_i)
+     mask_i_new = (
+         node_counts == counts.view(-1, 1)
+     ).float()  # node i is unmasked only if node i is present across all inputs in the tied group
+@@ -581,16 +617,41 @@
+ 
+ 
+ import os as _os
++import sys as _sys
++
++import caliby_opt.constraints as _x_constraints
++import caliby_opt.potts_params as _x_pp
++
++
++def _x_tied_det_level() -> int:
++    """Return the CALIBY_X_TIED_DET level for deterministic GPU aggregation of h (KIT)."""
++    try:
++        return int(_os.environ.get("CALIBY_X_TIED_DET", "1"))
++    except ValueError:
++        return 0
+ 
+ 
+ def _fast_potts_params_level() -> int:
+-    """CALIBY_FAST_POTTS_PARAMS: 0 = upstream, 1 = aggregate and densify on the GPU (exact), 2 = also skip densifying when there are no symmetry groups (not exact)."""
++    """Return the CALIBY_FAST_POTTS_PARAMS optimization level, where 0 is upstream."""
+     try:
+         return int(_os.environ.get("CALIBY_FAST_POTTS_PARAMS", "0"))
+     except ValueError:
+         return 0
+ 
+ 
++def _x_tied_sum(x, dim):
++    """Sum x along dim, matching the CPU's summation order.
++
++    The GPU sums in a different order when there are more than four terms.
++    """
++    if not x.is_cuda or x.shape[dim] <= 4:
++        return x.sum(dim)
++    if x.dim() == 2 or x.shape[dim] > 256:
++        return x.cpu().sum(dim).to(x.device)
++    # Sum in chunks of 16, as the CPU does for up to 256 terms of J.
++    return sum(sum(run.unbind(dim)) for run in x.split(16, dim))
++
++
+ def _fold_symmetry_pos(
+     potts_decoder_aux: dict[str, TensorType["b ..."]], symmetry_pos: list[list[list[int]]]
+ ) -> dict[str, TensorType["b ..."]]:
+@@ -633,17 +694,17 @@
+             src_indices = indices[1:]
+ 
+             # Fold sitewise terms.
+-            h[bi, dst_index] += h[bi, src_indices].sum(dim=0)
++            h[bi, dst_index] += _x_tied_sum(h[bi, src_indices], 0)
+             h[bi, src_indices] = 0
+             mask_i[bi, src_indices] = 0
+ 
+             # Fold pairwise terms.
+-            J[bi, dst_index] += J[bi, src_indices].sum(dim=0)
++            J[bi, dst_index] += _x_tied_sum(J[bi, src_indices], 0)
+             mask_ij[bi, dst_index] = (
+                 (mask_ij[bi, dst_index] + mask_ij[bi, src_indices].sum(dim=0)) > 0
+             ).float()
+             J[bi, src_indices] = 0
+-            J[bi, :, dst_index] += J[bi, :, src_indices].sum(dim=1)
++            J[bi, :, dst_index] += _x_tied_sum(J[bi, :, src_indices], 1)
+             mask_ij[bi, :, dst_index] = (
+                 (mask_ij[bi, :, dst_index] + mask_ij[bi, :, src_indices].sum(dim=1)) > 0
+             ).float()

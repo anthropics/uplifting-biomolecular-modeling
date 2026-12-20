@@ -1,12 +1,9 @@
-# Boltz-2 optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.11.12 (/usr/local/bin/python of the
-# official image python:3.11.12-slim-bookworm: Debian 12, gcc 12.2 from build-essential), less this kit (boltz2/opt) and its shared core
-# (common/opt_core) — those two install editable on top (README.md 'Setup'). torch 2.12.0 is PyPI's CUDA 13.0 build (torch.__version__
-# 2.12.0+cu130): it loads the CUDA 13.0 runtime, cuBLAS, cuDNN 9.20 and NCCL 2.29 from the nvidia-* wheels below (no CUDA toolkit on the system);
-# triton 3.7.0 builds the kits' kernels at first use with its own ptxas and the system C compiler; cuequivariance 0.10.0 brings its CUDA 13 ops
-# (cuequivariance-ops-cu13, the triangle kernels stock boltz calls). The GPU driver is the host's and must run CUDA 13.0 (driver 580 or newer).
-# boltz 2.2.1 is the wheel in boltz2/stock/ (the PyPI file); environment/Dockerfile installs pip at this file's version first, then this file
-# with --no-deps (the list is complete), the boltz line replaced by that wheel.
-# nvidia-cublas-cu12 / nvidia-cuda-nvrtc-cu12: present in the tested interpreter, loaded by nothing in this stack — torch and cuequivariance use the CUDA-13 wheels.
+# Pinned packages for the Boltz-2 kit on Python 3.11.
+# Install with --no-deps, since cuBLAS is pinned newer than torch requires.
+# Use the wheel in boltz2/stock/ for boltz.
+# Then install boltz2/opt and common/opt_core in editable mode.
+# torch is the CUDA 13.0 build and needs driver 580 or newer.
+# Triton compiles kernels at first use and needs a system C compiler.
 aiohappyeyeballs==2.6.2
 aiohttp==3.13.5
 aiosignal==1.4.0
@@ -14,7 +11,7 @@ antlr4-python3-runtime==4.9.3
 attrs==26.1.0
 biopython==1.84
 boltz==2.2.1
-certifi==2026.5.20
+certifi==2026.10.18
 charset-normalizer==3.4.7
 chembl-structure-pipeline==1.2.2
 click==8.1.7
@@ -53,7 +50,7 @@ multidict==6.7.1
 networkx==3.6.1
 numba==0.61.0
 numpy==1.26.4
-nvidia-cublas==13.1.1.3
+nvidia-cublas==13.1.2.11
 nvidia-cublas-cu12==12.9.2.10
 nvidia-cuda-cupti==13.0.85
 nvidia-cuda-nvrtc==13.0.88

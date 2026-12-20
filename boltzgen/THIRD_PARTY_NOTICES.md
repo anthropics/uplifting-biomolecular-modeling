@@ -2,11 +2,8 @@
 
 This kit redistributes the unmodified BoltzGen 0.3.2 release wheel and twelve of its source modules (for reference) under `stock/`, and its own
 files under `opt/` replace, at run time and in memory only, methods of BoltzGen modules with re-implementations that follow — and in places
-restate — the upstream code. No file of the installed package or of `stock/` is edited. For each third-party component: name, upstream URL,
-licence, the upstream copyright line exactly as printed upstream, the kit files concerned, and where the verbatim licence text sits.
+restate — the upstream code. No file of the installed package or of `stock/` is edited.
 The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file concerns the third-party portions only.
-The only third-party file outside `stock/` and `third_party_licenses/` is the data file of section 3; every other file outside `stock/` was written for this
-kit, and those that restate upstream statements are listed under section 1.
 
 ## 1. BoltzGen
 
@@ -18,14 +15,19 @@ kit, and those that restate upstream statements are listed under section 1.
   computation, or restates upstream statements:
   - `opt/forward/fast_inference/src/bg_graph_patch.py` — `boltzgen.model.modules.diffusion` (`AtomDiffusion.sample`; upstream lines 601–615
     restated verbatim, the remainder of the sampling loop restated statement by statement), `boltzgen.model.loss.diffusion`, `boltzgen.model.modules.utils`;
-  - `opt/forward/fast_inference/src/bg_hook.py`, `opt/forward/fast_inference/src/bg_inproc.py`, `opt/forward/xattempt_addon/src/xa_run.py` —
+  - `opt/forward/fast_inference/src/bg_hook.py`, `opt/forward/fast_inference/src/bg_inproc.py`, `opt/forward/step_runner/src/xa_run.py` —
     `boltzgen.model.models.boltz`, `boltzgen.task.predict.predict` (the pipeline's predict steps run in one seeded process);
-  - `opt/forward/xattempt_addon/src/xa_fastinit.py` — `boltzgen.model.layers.initialize`, `boltzgen.model.layers.triangular_attention.primitives`,
+  - `opt/forward/step_runner/src/xa_fastinit.py` — `boltzgen.model.layers.initialize`, `boltzgen.model.layers.triangular_attention.primitives`,
     `boltzgen.model.models.boltz`;
-  - `opt/forward/xattempt_addon/src/xa_hoist.py` — `boltzgen.model.layers.attention`, `boltzgen.model.modules.diffusion`, `boltzgen.model.modules.transformers`;
+  - `opt/forward/step_runner/src/xa_hoist.py` — `boltzgen.model.layers.attention`, `boltzgen.model.modules.diffusion`, `boltzgen.model.modules.transformers`;
   - `opt/forward/fast_levers/src/fl_levers.py` — `boltzgen.model.modules.diffusion`, `boltzgen.model.modules.encoders`, `boltzgen.model.modules.transformers`;
   - `opt/forward/size_levers/src/sz_levers.py` — `boltzgen.model.models.boltz`, `boltzgen.model.modules.trunk`;
   - `opt/host/writer_levers/src/hl_levers.py` — `boltzgen.task.predict.writer`;
+  - `opt/boltzgen_opt/tests/_stubs.py` — `boltzgen.model.modules.encoders`, `boltzgen.model.modules.transformers` (the tests' stand-ins, at toy widths);
+  - `opt/boltzgen_opt/spec_faults.py` — the functions that its `install` names (wrapped), and `to_mmcif` of `boltzgen.data.write.mmcif` (one line extended, in memory);
+  - `opt/boltzgen_opt/entity_numbers.py` — `boltzgen.data.parse.pdb_parser` (the residue numbering of `parse_pdb`, restated);
+  - `opt/boltzgen_opt/command_faults.py` and `reuse.py` — `boltzgen.task.predict.writer` (its rule for naming files, restated);
+  - `opt/boltzgen_opt/switch_rename.py` — `boltzgen.model.models.boltz` (the replacement of names in `on_load_checkpoint`, restated);
   - `opt/boltzgen_opt/census.py`, `opt/boltzgen_opt/stack.py`, `opt/boltzgen_opt/stock_design.py`, `opt/boltzgen_opt/design.py`,
     `opt/boltzgen_opt/weights.py` — wrap or call `boltzgen.model.models.boltz`, `boltzgen.task.predict.predict` and the `boltzgen` command-line
     entry points.
@@ -38,17 +40,18 @@ kit, and those that restate upstream statements are listed under section 1.
   MIT License, Copyright (c) 2024 Phil Wang"; `boltzgen/model/modules/utils.py` line 135 additionally reads "# the following is copied from
   Torch3D, BSD License, Copyright (c) Meta Platforms, Inc. and affiliates." These notices apply to the upstream portions concerned and travel
   with the redistributed wheel and `stock/src/` copies; the kit files listed above that restate statements of the first three modules
-  (`bg_graph_patch.py`, `xa_hoist.py`, `fl_levers.py`) carry this pointer to them.
+  (`bg_graph_patch.py`, `xa_hoist.py`, `fl_levers.py`, `_stubs.py`) do not repeat them: this paragraph is the kit's notice of them.
+  The licence text of alphafold3-pytorch is `third_party_licenses/alphafold3-pytorch.MIT.txt`.
 
 ## 2. Apache-2.0-licensed files inside BoltzGen
 
 - The wheel members `boltzgen/model/layers/triangular_attention/attention.py`, `primitives.py` and `utils.py` (the first two also carried under
-  `stock/src/`) bear the headers "Copyright 2021 AlQuraishi Laboratory" and "Copyright 2021 DeepMind Technologies Limited" and the notice
+  `stock/src/`) bear the header "Copyright 2021 AlQuraishi Laboratory", the first two also "Copyright 2021 DeepMind Technologies Limited", and the notice
   "Licensed under the Apache License, Version 2.0". The upstream release carries no copy of that licence.
 - The Apache License, Version 2.0 text (as published at http://www.apache.org/licenses/LICENSE-2.0) is reproduced in
   `third_party_licenses/BoltzGen.Apache-2.0.txt`.
-- Kit files concerned: `opt/forward/xattempt_addon/src/xa_fastinit.py` defers the weight initialisers that `primitives.py` defines; the kit
-  modes call these modules unchanged. No statement of these three files is restated in the kit's own files.
+- Kit files concerned: `opt/forward/step_runner/src/xa_fastinit.py` defers the weight initialisers that `primitives.py` defines; the kit
+  modes call these modules unchanged.
 
 ## 3. AlphaFold Protein Structure Database entry (example target structure)
 
@@ -63,7 +66,7 @@ kit, and those that restate upstream statements are listed under section 1.
 - Reference printed in the source file: Jumper et al., "Highly accurate protein structure prediction with AlphaFold", Nature 596, 583 (2021),
   doi:10.1038/s41586-021-03819-2.
 
-## 4. Not contained in this tree
+## 4. Not contained in this kit
 
 - Model weights: fetched by `./run.sh install --weights DIR` through upstream's own downloader at pinned snapshots (see `STOCK.md`); their model
   cards state `license: mit`. They are not part of this tree or of the container images built from it.

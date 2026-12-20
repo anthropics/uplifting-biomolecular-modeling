@@ -1,5 +1,8 @@
+# Patches Caliby's potts.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): adds a faster
+# sampler, which uses CUDA graphs.
 diff --git a/caliby/model/seq_denoiser/denoisers/seq_design/potts.py b/caliby/model/seq_denoiser/denoisers/seq_design/potts.py
-index 4d805a7..f4c3402 100644
+index 4d805a7..655fb35 100644
 --- a/caliby/model/seq_denoiser/denoisers/seq_design/potts.py
 +++ b/caliby/model/seq_denoiser/denoisers/seq_design/potts.py
 @@ -665,6 +665,20 @@ def sample_potts(
@@ -28,14 +31,14 @@ index 4d805a7..f4c3402 100644
  
  
 +# ======================================================================================================================
-+# FAST SAMPLER (inference-optimisation kit, 2026-08-22).  Selected by env CALIBY_FAST_SAMPLER:
-+#   unset/"0" -> stock sample_potts (unchanged, below)
++# FAST SAMPLER (inference-optimisation kit).  Selected by env CALIBY_FAST_SAMPLER:
++#   unset/"0" -> upstream sample_potts (unchanged, below)
 +#   "1"       -> eager, host-sync-free sweep loop: masks hoisted out of the loop, the redundant per-sweep trailing energy
 +#                evaluation dropped (its value is only consumed after the LAST sweep), Categorical/multinomial replaced by
 +#                the identical op sequence without their host-side validity checks.  Same ops, same order, same RNG draws.
 +#   "2"       -> "1" + the per-sweep body captured ONCE per call into a CUDA graph and replayed num_sweeps times.
-+# Only the campaign configuration takes the fast path (proposal="dlmc", no rejection step, no trajectory,
-+# differentiable penalty, CUDA tensors); anything else falls through to the stock code.
++# Only the default configuration takes the fast path (proposal="dlmc", no rejection step, no trajectory,
++# differentiable penalty, CUDA tensors); anything else falls through to upstream's code.
 +# ======================================================================================================================
 +import os as _os
 +
@@ -75,7 +78,7 @@ index 4d805a7..f4c3402 100644
 +        num_iterations - num_iterations_annealing
 +    )
 +
-+    # Hoisted constants (stock recomputes these inside every sweep from the same inputs -> identical values).
++    # Hoisted constants (upstream recomputes these inside every sweep from the same inputs -> identical values).
 +    h_m = h * mask_i[..., None] if mask_i is not None else h
 +    J_m = J * mask_ij[..., None, None] if mask_ij is not None else J
 +    mask_update = torch.ones_like(S_reduced) > 0

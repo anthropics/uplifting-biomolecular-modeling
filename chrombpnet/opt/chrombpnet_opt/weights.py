@@ -1,45 +1,47 @@
-"""``run.sh install --weights DIR``: the three stock weight files under DIR checked against ``stock/PINS.json`` ``weights`` (sha256).
+"""Check the ChromBPNet weight files under DIR against their pinned SHA-256 hashes.
 
-Upstream chrombpnet 1.0.1 trains models and ships no downloader for trained ones, and the pinned weights are files, not URLs — the
-ENCODE GM12878 ATAC-seq fold-0 ChromBPNet model (experiment ENCSR637XSC) as STOCK.md 'Weights' lists it: ``bias_scaled.h5`` and
-``nobias.h5`` are, byte for byte, the members ``model.bias_scaled.fold_0.ENCSR637XSC.h5`` and
-``model.chrombpnet_nobias.fold_0.ENCSR637XSC.h5`` of the ENCODE models archive ENCFF142IOR
-(https://www.encodeproject.org/files/ENCFF142IOR/); ``chrombpnet_recompiled.h5`` — the ``-cm`` model every route reads — is those two
-recombined into one Keras model file the way upstream composes them for training (``recombine`` below; ENCODE's own combined member
-is a Keras 2.4 file the pinned stack cannot load). So this step fetches nothing: when ``chrombpnet_recompiled.h5`` is absent and the
-two members are in place at their pins it builds it first (CPU, seconds, the same bytes every time under the pinned stack), then hashes
-every pinned file present under DIR with the pin gate's own digest routine (stock/check_pins.py ``sha256_file``), prints one line per
-file (``ok``, ``MISSING`` with where the file comes from, or ``MISMATCH`` with both digests) and exits 1 naming any file absent or off
-its pin — files are left in place, never deleted. All pinned: ``WEIGHTS OK: 3/3 under DIR`` and DIR is the CHROMBPNET_OPT_WEIGHTS every
-route reads (configs/*.env derive CHROMBPNET_OPT_MODEL from it). The driver-cache tarball the configs name beside the weights
-(``cache/nv_compute_cache_<class>.tar``) is not a weight and is not checked here: without it the kit's TensorFlow routes compile their
-kernels once and say so (STOCK.md).
+If chrombpnet_recompiled.h5 is absent, first try to build it from bias_scaled.h5 and nobias.h5,
+recombined into one Keras model file the way upstream composes them for training.
 
-    python -m chrombpnet_opt.weights DIR        (what `run.sh install --weights DIR` runs after the pin check)
+    python -m chrombpnet_opt.weights DIR
 """
+
 import importlib.util
 import os
+import shlex
+import shutil
+import stat
 import sys
+import tempfile
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import stack
 
 PINS_RELPATH = os.path.join("stock", "PINS.json")
-CHECK_PINS_RELPATH = os.path.join("stock", "check_pins.py")     # the pin gate: read_pins() and sha256_file() are its routines, used here as they are
-ROOT_KEY = "root"                                                # PINS.json weights: the one non-directory key (the prose naming $CHROMBPNET_OPT_WEIGHTS)
-ORIGIN = {                                                       # where each pinned file comes from, printed beside a MISSING line (STOCK.md 'Weights')
-    "bias_scaled.h5": "member model.bias_scaled.fold_0.ENCSR637XSC.h5 of ENCODE ENCFF142IOR (https://www.encodeproject.org/files/ENCFF142IOR/)",
-    "nobias.h5": "member model.chrombpnet_nobias.fold_0.ENCSR637XSC.h5 of ENCODE ENCFF142IOR (https://www.encodeproject.org/files/ENCFF142IOR/)",
-    "chrombpnet_recompiled.h5": "bias_scaled.h5 + nobias.h5 recombined into one Keras model: built here once both members are in place (run.sh install --weights DIR)",
+CHECK_PINS_RELPATH = os.path.join("stock", "check_pins.py")
+ROOT_KEY = "root"
+ORIGIN = {
+    "bias_scaled.h5": (
+        "extract model.bias_scaled.fold_0.ENCSR637XSC.h5 from ENCODE ENCFF142IOR "
+        "(https://www.encodeproject.org/files/ENCFF142IOR/)"
+    ),
+    "nobias.h5": (
+        "extract model.chrombpnet_nobias.fold_0.ENCSR637XSC.h5 from ENCODE ENCFF142IOR "
+        "(https://www.encodeproject.org/files/ENCFF142IOR/)"
+    ),
+    "chrombpnet_recompiled.h5": "run.sh install --weights DIR builds it from bias_scaled.h5 and nobias.h5",
 }
-RECOMBINED = "chrombpnet_recompiled.h5"                          # built by recombine() from the two members below when absent
-COMPONENTS = ("bias_scaled.h5", "nobias.h5")                     # (bias model, bias-free model): the ENCODE members, inputs of recombine()
-LOGSUMEXP_SRC = "lambda x: tf.math.reduce_logsumexp(x, axis=-1, keepdims=True)"   # upstream's log-counts combination (chrombpnet_with_bias_model.py)
-LOGSUMEXP_FILENAME = "chrombpnet_with_bias_model.py"             # the source name recorded in the saved Lambda: fixed, so the file's bytes do not depend on where this runs
+RECOMBINED = "chrombpnet_recompiled.h5"
+COMPONENTS = ("bias_scaled.h5", "nobias.h5")
+# Upstream's log-counts combination (chrombpnet_with_bias_model.py).
+LOGSUMEXP_SRC = "lambda x: tf.math.reduce_logsumexp(x, axis=-1, keepdims=True)"
+# Hardcoded so the saved model does not depend on the install path.
+LOGSUMEXP_FILENAME = "chrombpnet_with_bias_model.py"
 
 
 def pin_gate(tree: Optional[str] = None):
-    """The tree's stock/check_pins.py loaded as a module (stdlib only; nothing of the stack is imported)."""
+    """Load the kit's stock/check_pins.py as a module."""
     path = os.path.join(tree or stack.tree_home(), CHECK_PINS_RELPATH)
     spec = importlib.util.spec_from_file_location("chrombpnet_stock_check_pins", path)
     if spec is None or spec.loader is None:
@@ -49,32 +51,46 @@ def pin_gate(tree: Optional[str] = None):
     return mod
 
 
+def is_steady(path: str) -> bool:
+    """Return False if any symlink along `path` is broken or under /proc."""
+    try:
+        links = [p for p in (Path(path), *Path(path).parents) if stat.S_ISLNK(p.lstat().st_mode)]
+        return all(
+            (folder := p.parent.resolve(strict=True)).parts[1:2] != ("proc",) and is_steady(folder / os.readlink(p))
+            for p in links
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
 def recombine(bias_h5: str, nobias_h5: str, out_h5: str) -> str:
-    """Build the ``-cm`` model from the two component models the way upstream composes them for training
-    (chrombpnet.training.models.chrombpnet_with_bias_model: both models on one ``sequence`` input, the profile logits added, the log
-    counts combined by log-sum-exp) and save it as a Keras HDF5 file without optimizer state. CPU only (no device kernels are compiled
-    for this); deterministic: the same two inputs under the same stack give the same bytes wherever the kit is installed (the Lambda
-    layer's function is compiled from a fixed source string, so no install path is recorded in the file)."""
-    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"; os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    """Combine the bias and no-bias models into one Keras HDF5 model on the CPU.
+
+    Follows chrombpnet.training.models.chrombpnet_with_bias_model.
+    """
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     import tensorflow as tf
     from tensorflow.keras.layers import Add, Concatenate, Input, Lambda
     from tensorflow.keras.models import Model, load_model
-    wo_bias = load_model(nobias_h5, compile=False, custom_objects={"tf": tf}); wo_bias._name = "model_wo_bias"   # upstream's names for the two sub-models
-    bias = load_model(bias_h5, compile=False, custom_objects={"tf": tf}); bias._name = "model"
+
+    wo_bias = load_model(nobias_h5, compile=False, custom_objects={"tf": tf})
+    wo_bias._name = "model_wo_bias"
+    bias = load_model(bias_h5, compile=False, custom_objects={"tf": tf})
+    bias._name = "model"
     inp = Input(shape=tuple(wo_bias.inputs[0].shape[1:]), name="sequence")
     out, bias_out = wo_bias(inp), bias(inp)
-    logsumexp = eval(compile(LOGSUMEXP_SRC, LOGSUMEXP_FILENAME, "eval"), {"tf": tf, "__name__": "__main__"})   # a global `tf`, no closure: what stock's loader resolves through its custom_objects
+    # Bind `tf` as a global, not a closure, so upstream's loader can resolve it.
+    logsumexp = eval(compile(LOGSUMEXP_SRC, LOGSUMEXP_FILENAME, "eval"), {"tf": tf, "__name__": "__main__"})
     concat = Concatenate(axis=-1, name="concatenate")([out[1], bias_out[1]])
     profile = Add(name="logits_profile_predictions")([out[0], bias_out[0]])
     counts = Lambda(logsumexp, name="logcount_predictions")(concat)
-    part = out_h5 + ".part"
-    Model(inputs=[inp], outputs=[profile, counts]).save(part, include_optimizer=False, save_format="h5"); os.replace(part, out_h5)
+    Model(inputs=[inp], outputs=[profile, counts]).save(out_h5, include_optimizer=False, save_format="h5")
     return out_h5
 
 
 def build_missing(root: str, files: List[Tuple[str, str, int]], gate, stream) -> Optional[str]:
-    """Build RECOMBINED under ``root`` when it is absent and both COMPONENTS sit beside its pinned path at their pinned digests;
-    returns the built path, or None (nothing to build, an input absent or off its pin, or the build failed — said on ``stream``)."""
+    """Build chrombpnet_recompiled.h5 if absent and both components match their pinned hashes."""
     want = {os.path.basename(rel): (rel, sha) for rel, sha, _ in files}
     if RECOMBINED not in want or any(c not in want for c in COMPONENTS):
         return None
@@ -82,18 +98,37 @@ def build_missing(root: str, files: List[Tuple[str, str, int]], gate, stream) ->
     if os.path.isfile(out):
         return None
     parts = [os.path.join(root, want[c][0]) for c in COMPONENTS]
-    if not all(os.path.isfile(p) and gate.sha256_file(p) == want[c][1] for p, c in zip(parts, COMPONENTS)):
+    if not all(
+        os.path.isfile(p) and is_steady(p) and gate.sha256_file(p) == want[c][1] for p, c in zip(parts, COMPONENTS)
+    ):
         return None
-    print("BUILDING  {}  from {} + {} (upstream's with-bias composition; CPU, under a minute)".format(out, *COMPONENTS), file=stream); stream.flush()
+    print("BUILDING  {}  from {} + {} (takes less than a minute)".format(out, *COMPONENTS), file=stream)
+    stream.flush()
+    private = None
     try:
-        return recombine(parts[0], parts[1], out)
-    except Exception as e:                                       # the digest lines below then report the file MISSING
-        print("NOT BUILT {}  ({}: {})".format(out, type(e).__name__, str(e).splitlines()[0][:200] if str(e) else ""), file=stream)
+        private = tempfile.mkdtemp()  # Keras opens files by path, so give it private copies.
+        copies = [shutil.copyfile(p, os.path.join(private, c)) for p, c in zip(parts, COMPONENTS)]
+        if [gate.sha256_file(p) for p in copies] != [want[c][1] for c in COMPONENTS]:
+            raise OSError("a model file changed while it was being copied")
+        built = Path(recombine(*copies, os.path.join(private, RECOMBINED))).read_bytes()
+        Path(out + ".part").unlink(missing_ok=True)
+        with open(out + ".part", "xb") as part:  # Open exclusively so that an existing file is never written to.
+            part.write(built)
+        os.replace(part.name, out)
+        return out
+    except Exception as e:  # The caller then reports the file as MISSING.
+        print(
+            "NOT BUILT {}  ({}: {})".format(out, type(e).__name__, str(e).splitlines()[0][:200] if str(e) else ""),
+            file=stream,
+        )
         return None
+    finally:
+        if private:
+            # Ignore errors, since removal can fail on NFS while a file is open.
+            shutil.rmtree(private, ignore_errors=True)
 
 
 def pinned_files(pins: dict) -> List[Tuple[str, str, int]]:
-    """[(relative path under the weights root, sha256, size_bytes)] from PINS.json ``weights`` — every directory key, every file under it."""
     out = []
     for sub, files in pins["weights"].items():
         if sub == ROOT_KEY or not isinstance(files, dict):
@@ -104,7 +139,7 @@ def pinned_files(pins: dict) -> List[Tuple[str, str, int]]:
 
 
 def check(root: str, tree: Optional[str] = None, stream=None) -> Dict[str, dict]:
-    """Hash every pinned file under ``root``; returns {rel: {status: ok|MISSING|MISMATCH, want, have, path}} and prints one line per file."""
+    """Check each pinned file under `root`, print its status, and return the results."""
     stream = stream or sys.stdout
     gate = pin_gate(tree)
     pins = gate.read_pins(os.path.join(tree or stack.tree_home(), PINS_RELPATH))
@@ -114,7 +149,21 @@ def check(root: str, tree: Optional[str] = None, stream=None) -> Dict[str, dict]
         path = os.path.join(root, rel)
         if not os.path.isfile(path):
             result[rel] = {"status": "MISSING", "want": want, "have": None, "path": path}
-            print("MISSING   {}  ({}; {} bytes expected)".format(path, ORIGIN.get(os.path.basename(rel), "see STOCK.md 'Weights'"), size), file=stream)
+            print(
+                "MISSING   {}  ({}; {} bytes expected)".format(
+                    path, ORIGIN.get(os.path.basename(rel), "source unknown"), size
+                ),
+                file=stream,
+            )
+            continue
+        if not is_steady(path):
+            result[rel] = {"status": "UNCHECKED", "want": want, "have": None, "path": path}
+            print(
+                "UNCHECKED {}  (cannot be verified through this symbolic link; use a regular copy of the file)".format(
+                    path
+                ),
+                file=stream,
+            )
             continue
         have = gate.sha256_file(path)
         if have == want:
@@ -122,25 +171,52 @@ def check(root: str, tree: Optional[str] = None, stream=None) -> Dict[str, dict]
             print("ok        {}  sha256 {}".format(path, have), file=stream)
         else:
             result[rel] = {"status": "MISMATCH", "want": want, "have": have, "path": path}
-            print("MISMATCH  {}  sha256 {} != pinned {} (left in place)".format(path, have, want), file=stream)
+            print(
+                "MISMATCH  {}  sha256 {} differs from the expected {} (the file was kept)".format(path, have, want),
+                file=stream,
+            )
     return result
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1 or argv[0].startswith("-"):
-        print("usage: python -m chrombpnet_opt.weights DIR   (DIR = the weights root, your CHROMBPNET_OPT_WEIGHTS; run.sh install --weights DIR)", file=sys.stderr)
+        print(
+            "usage: python -m chrombpnet_opt.weights DIR   (DIR is the folder that contains GM12878_ATAC/fold_0)",
+            file=sys.stderr,
+        )
         return 2
-    root = os.path.abspath(argv[0])
+    root = os.path.abspath(argv[0])  # Don't resolve symlinks, so files are hashed at the path they are loaded from.
+    if os.path.isdir(argv[0]) and not (os.path.isdir(root) and os.path.samefile(root, argv[0])):
+        print(
+            (
+                "WEIGHTS FAILED: {} has '..' after a symbolic link, so Keras would look in another folder. "
+                "Give a path without '..'."
+            ).format(argv[0]),
+            file=sys.stderr,
+        )
+        return 1
     if not os.path.isdir(root):
-        print("WEIGHTS FAILED: {} is not a directory (the weights root holding GM12878_ATAC/fold_0/…, STOCK.md 'Weights')".format(root), file=sys.stderr)
+        print(
+            "WEIGHTS FAILED: {} is not a directory. Give the folder that contains GM12878_ATAC/fold_0.".format(root),
+            file=sys.stderr,
+        )
         return 1
     result = check(root)
     bad = sorted(rel for rel, r in result.items() if r["status"] != "ok")
     if bad:
-        print("WEIGHTS FAILED: {}/{} not as pinned under {}: {} (stock/PINS.json weights; nothing was deleted)".format(len(bad), len(result), root, ", ".join(bad)), file=sys.stderr)
+        print(
+            "WEIGHTS FAILED: {}/{} files in {} are missing or could not be verified: {}. Nothing was deleted.".format(
+                len(bad), len(result), root, ", ".join(bad)
+            ),
+            file=sys.stderr,
+        )
         return 1
-    print("WEIGHTS OK: {n}/{n} under {root} — export CHROMBPNET_OPT_WEIGHTS={root}".format(n=len(result), root=root))
+    print(
+        "WEIGHTS OK: {n}/{n} verified in {root}. To use them, run: export CHROMBPNET_OPT_WEIGHTS={root}".format(
+            n=len(result), root=shlex.quote(root)
+        )
+    )
     return 0
 
 

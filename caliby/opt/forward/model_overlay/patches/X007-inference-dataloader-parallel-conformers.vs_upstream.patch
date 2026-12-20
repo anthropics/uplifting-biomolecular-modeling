@@ -1,0 +1,82 @@
+--- a/caliby/eval/eval_utils/inference_dataloader.py
++++ b/caliby/eval/eval_utils/inference_dataloader.py
+@@ -1,3 +1,6 @@
++# From Caliby's caliby/eval/eval_utils/inference_dataloader.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): featurizes an
++# ensemble's conformers in parallel workers.
+ """
+ DataLoader for inference PDB featurization with multiprocess loading and prefetching.
+ """
+@@ -52,6 +55,24 @@
+         return sd_collator(examples)
+ 
+ 
++def _x_ens_workers() -> int:
++    """Return the CALIBY_X_ENS_WORKERS worker count (KIT), or 0 for the upstream loader."""
++    import multiprocessing
++    import os
++
++    if multiprocessing.current_process().daemon:  # Daemon processes cannot start workers.
++        return 0
++    try:
++        return max(0, int(os.environ.get("CALIBY_X_ENS_WORKERS", "0")))
++    except ValueError:
++        return 0
++
++
++def _x_first(batch: list[dict[str, Any]]) -> dict[str, Any]:
++    assert len(batch) == 1
++    return batch[0]
++
++
+ def _identity_collate(batch: list[dict[str, Any]]) -> dict[str, Any]:
+     """Identity collate — each item from _EnsembleDataset is already a collated batch."""
+     assert len(batch) == 1
+@@ -109,6 +130,27 @@
+     ) -> "InferenceDataLoader":
+         """Create a loader where each batch contains all conformers for one PDB."""
+         pdb_names = list(pdb_to_conformers.keys())
++        from caliby_opt.script_patches import own_reader as _x_own_reader, warn_of_patches as _x_warn_of_patches
++
++        _xw = _x_ens_workers()
++        if _xw > 0 and num_workers and pdb_names and all(hasattr(pdb_to_conformers[name], "__len__") for name in pdb_names) and not _x_own_reader("CALIBY_X_ENS_WORKERS"):
++            # KIT: This featurizes conformers on parallel workers and
++            # collates them per PDB in order, so batches match upstream.
++            _x_warn_of_patches("atomworks.", "biotite.", "caliby.data", "caliby.eval.eval_utils.seq_des_utils")
++            flat = [(pi, p) for pi, name in enumerate(pdb_names) for p in pdb_to_conformers[name]]
++            obj = cls.__new__(cls)
++            obj._device = device
++            obj._x_group_sizes = [len(pdb_to_conformers[name]) for name in pdb_names]
++            obj._loader = DataLoader(
++                _InferenceDataset([p for _, p in flat], data_cfg),
++                batch_size=1,
++                shuffle=False,
++                num_workers=_xw,
++                collate_fn=_x_first,
++                persistent_workers=False,
++                prefetch_factor=max(2, (2 * max(obj._x_group_sizes)) // _xw + 1),
++            )
++            return obj
+         dataset = _EnsembleDataset(pdb_names, pdb_to_conformers, data_cfg)
+         worker_kwargs = {}
+         if num_workers > 0:
+@@ -127,10 +169,19 @@
+         return obj
+ 
+     def __iter__(self):
++        group_sizes = getattr(self, "_x_group_sizes", None)
++        if group_sizes is not None:  # Regroup conformer examples into one batch per PDB (KIT).
++            it = iter(self._loader)
++            for n in group_sizes:
++                examples = [next(it) for _ in range(n)]
++                yield to(sd_collator(examples), self._device)
++            return
+         for batch in self._loader:
+             yield to(batch, self._device)
+ 
+     def __len__(self):
++        if getattr(self, "_x_group_sizes", None) is not None:
++            return len(self._x_group_sizes)
+         return len(self._loader)
+ 
+     @property

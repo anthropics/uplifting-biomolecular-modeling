@@ -1,34 +1,10 @@
-"""Lever atom_rows (class fast: tolerance) — the atom blocks' CONDITIONED TRANSITION on opt_core's fused row kernels.
+"""Fused Triton row-wise kernels for the atom blocks' conditioned transition.
 
-Stock: every atom block of the denoiser's AtomEncoder / AtomDecoder (diffusion_transformer.py AtomTransformerBlock L354-360: 3 blocks x 2
-stacks per denoiser call, 200 calls per roll-out) ends in ConditionedTransitionBlock.forward (L54-59) on the [B, N, W, 56, 96] query rows:
-`a = self.adaln(a, cond)` (normalization.py L71-76: an fp32 LayerNorm kernel, then `sigmoid(linear_g(LN(cond))) * a + linear_bias(LN(cond))` =
-a multiply and an add pass — the cond factors are roll-out constants sampler_hoist memoises), `b = self.swiglu(a)` (one GEMM 96 -> 384, then
-`silu(x1) * x2`: two elementwise passes over the [.., 384] rows), `a = sigmoid(self.linear_g(cond)) * self.linear_out(b)` (one GEMM, a sigmoid
-and a multiply pass).  Eight elementwise / normalisation kernels per block around three GEMMs, each a full read + write of the fp32 atom rows
-(24 MB per [5, 224*56, 96] tensor at the 896 bucket) — among the largest non-GEMM, non-attention kernels of the atom path.
+The math follows ConditionedTransitionBlock.forward (L54-59) and the AdaLN in normalization.py
+L71-76. The modulated LayerNorm, SwiGLU and sigmoid gate each run as one fused kernel around the
+upstream GEMMs. Results are close to upstream's but not bit-identical, and are deterministic.
+"""
 
-This lever: the same three statements as THREE Triton row kernels of opt_core (opt_core.kernels.dtk_kernels; fp32 statistics and arithmetic,
-one rounding to the output dtype):
-    y  = ln_modulate(a_rows, scale=sig, shift=bias, sigmoid_scale=False, mod_period=P)   LayerNorm (no affine, the AdaLN's eps) + the AdaLN
-                                                                                        combine in ONE pass; sig / bias = the cond-side factors
-                                                                                        (sigmoid(linear_g(LN(cond))), linear_bias(LN(cond))) as
-                                                                                        [W*56, c] rows serving row r of the [N*W*56, c] sample
-                                                                                        rows by r % P (the conditioning is one row per atom for
-                                                                                        all N samples — never expanded over N)
-    ab = self.swiglu.linear(y);  h = swiglu(ab)                                          the stock GEMM, then silu(x1) * x2 in ONE pass
-    o  = self.linear_out(h);     a = gate_residual(o, gate=linear_g(cond) rows, sigmoid) the stock GEMM, then sigmoid(gate) * o in ONE pass
-The cond-side factors join sampler_hoist's roll-out memo when it holds `cond` as an invariant (counted leaf_memo_hit / leaf_memo_miss; freed when
-DiffusionHead.sample returns), else run per call (leaf_per_call); `self.linear_g(cond)` is the stock module call (sampler_hoist's instance memo
-answers it inside a roll-out).  dtype flow = the stock flow: outside autocast fp32 throughout; under atom_bf16's window the modulated rows are
-emitted in the autocast dtype (what the following Linear would cast them to), the GEMMs run as torch runs them, the row kernels compute in fp32.
-Tolerance class: the Triton LayerNorm / sigmoid / silu differ from torch's kernels in summation order and by a few ulp — never bitwise;
-deterministic (no atomics).  Composes with atom_kdedup (a different
-site), atom_tf32 / atom_bf16 (this body runs inside their windows), sampler_hoist (its memos are read through the modules it patched, its
-AdaLN instance forward on `self.adaln` is simply not called), denoiser_graph (Triton kernels compile at the eager warm-up call and are captured).
-Guards, by name: AFO_ATOM_ROWS=0 -> `disabled`; CPU tensors -> `cpu`; operands that are not the rank-5 atom rows (the token transformer's own
-ConditionedTransitionBlock calls are rank 4) -> `rank` (expected: those calls keep the statement below by design); a conditioning tensor whose
-window geometry is not the rows' (`cond_form`) or a core without the row kernels / triton (`no_kernels`) -> the statement below (unexpected: gate refused)."""
 from __future__ import annotations
 
 import os
@@ -36,11 +12,11 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import Installed, rebind, size_gated
+from . import Installed, kernel_error, rebind, size_gated
 
 NAME = "LOCAL.atlasfold.atom_rows"
 ENV = "AFO_ATOM_ROWS"
-TARGET = "atlasfold.model.network.diffusion_transformer"                       # ConditionedTransitionBlock.forward
+TARGET = "atlasfold.model.network.diffusion_transformer"  # Patches ConditionedTransitionBlock.forward.
 T_NORM = "atlasfold.model.network.primitives.normalization"
 IMPL = "dtk_kernels(ln_modulate+swiglu+gate_residual)"
 EXPECTED = ("disabled", "cpu", "rank")
@@ -53,13 +29,14 @@ _K = {"mod": None, "err": None}
 
 
 def kernels():
-    """opt_core.kernels.dtk_kernels, imported at the first CUDA call (Triton is only needed on a CUDA host: a CPU-only process never reaches this)."""
+    """Import opt_core's row kernels lazily, on the first CUDA call."""
     if _K["mod"] is None and _K["err"] is None:
         try:
             from opt_core.kernels import dtk_kernels
+
             _K["mod"] = dtk_kernels
         except Exception as e:  # noqa: BLE001
-            _K["err"] = f"{type(e).__name__}"
+            _K["err"] = kernel_error("atom_rows", e)
     return _K["mod"]
 
 
@@ -69,25 +46,17 @@ def enabled() -> bool:
     return os.environ.get(ENV, "1") != "0"
 
 
-def bench_arm(label: str) -> None:
-    """In-process override of AFO_ATOM_ROWS (not a kit switch): label 'A' = the statement below (lever inert), any other label = the row kernels."""
-    _STATE["override"] = (label != "A")
-
-
-bench_arm.state = lambda: {"atom_rows": enabled()}   # type: ignore[attr-defined]
-
-
 def _rollout():
     try:
         from . import sampler_hoist as SH
+
         return SH._cur()
     except Exception:  # noqa: BLE001
         return None
 
 
 def _ada_leaves(ada, cond: torch.Tensor, ledger) -> Tuple[torch.Tensor, torch.Tensor]:
-    """(sigmoid(linear_g(layernorm_cond(cond))), linear_bias(layernorm_cond(cond))) — normalization.py L74 + the cond-only factors of L76;
-    memoised in sampler_hoist's roll-out memo when it holds `cond`, else per call."""
+    """Return the AdaLN (scale, shift) computed from `cond`, cached per sampler rollout when possible."""
     ro = _rollout()
     if ro is not None and "atom_cond" in getattr(ro, "hoists", ()) and id(cond) in getattr(ro, "inv_ids", ()):
         key = ("atom_rows.ada", id(ada), id(cond))
@@ -109,7 +78,9 @@ def _ada_leaves(ada, cond: torch.Tensor, ledger) -> Tuple[torch.Tensor, torch.Te
 def source_check() -> Tuple[Optional[str], dict]:
     import importlib
     from opt_core.diffusion_loop.source_guard import source_sha256
-    DT = importlib.import_module(TARGET); norm = importlib.import_module(T_NORM)
+
+    DT = importlib.import_module(TARGET)
+    norm = importlib.import_module(T_NORM)
     seen = {}
     cur = DT.ConditionedTransitionBlock.forward
     if hasattr(cur, "__wrapped_stock__"):
@@ -140,7 +111,7 @@ def make_forward(stock, ledger):
             ledger.fallback("rank")
             return stock(self, a, cond)
         K = kernels()
-        if K is None:                                                          # a CUDA host whose opt_core lacks the row kernels / triton: the statement below, gate refused
+        if K is None:
             ledger.fallback("no_kernels")
             return stock(self, a, cond)
         B, N, W, L, c = (int(x) for x in a.shape)
@@ -149,31 +120,42 @@ def make_forward(stock, ledger):
             ledger.fallback("cond_form")
             return stock(self, a, cond)
         ada = self.adaln
-        sig, bias = _ada_leaves(ada, cond, ledger)                              # [Bc, Nc, W, L, c] each (post-sigmoid scale, shift)
-        g = self.linear_g(cond)                                                # [Bc, Nc, W, L, c] pre-sigmoid gate (sampler_hoist's memo inside a roll-out)
+        sig, bias = _ada_leaves(ada, cond, ledger)
+        g = self.linear_g(cond)
         if not g.is_contiguous():
             g = g.contiguous()
-        ydt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else a.dtype   # what the next Linear would cast the modulated rows to
+        ydt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else a.dtype
         a_ = a if a.is_contiguous() else a.contiguous()
-        R1 = N * W * L                                                         # sample rows per batch element
-        P = W * L if Nc == 1 else R1                                           # modulation period: one conditioning row per atom serves all N samples
+        R1 = N * W * L
+        P = W * L if Nc == 1 else R1  # The conditioning repeats every P rows. With Nc == 1, all N samples share it.
         eps = float(getattr(ada.layernorm, "eps", 1e-5))
         outs = []
-        for b in range(B):                                                     # B = 1 above the 512 bucket, 2 at it: the conditioning block of each element is its own period
-            xb = a_[b].reshape(R1, c)
-            cb = b if Bc == B else 0
-            scb, shb, gb = sig[cb].reshape(-1, c), bias[cb].reshape(-1, c), g[cb].reshape(-1, c)
-            # a = self.adaln(a, cond)                                           normalization.py L71-76 in one pass
-            y = K.ln_modulate(xb, scale=scb, shift=shb, eps=eps, out_dtype=ydt, sigmoid_scale=False, mod_period=P)
-            # b = self.swiglu(a)                                                activation.py L13-15: the GEMM, then silu(x1) * x2 in one pass
-            ab = self.swiglu.linear(y)
-            h = K.swiglu(ab.reshape(R1, -1))
-            # a = torch.sigmoid(self.linear_g(cond)) * self.linear_out(b)      the GEMM, then the sigmoid gate in one pass
-            o = self.linear_out(h)
-            outs.append(K.gate_residual(o.reshape(R1, c), gate=gb, gate_period=P, sigmoid_gate=True).view(N, W, L, c))
+        try:
+            for b in range(B):  # Each batch element can have its own conditioning.
+                xb = a_[b].reshape(R1, c)
+                cb = b if Bc == B else 0
+                scb, shb, gb = sig[cb].reshape(-1, c), bias[cb].reshape(-1, c), g[cb].reshape(-1, c)
+                # AdaLN as in normalization.py L71-76, fused into one pass.
+                y = K.ln_modulate(xb, scale=scb, shift=shb, eps=eps, out_dtype=ydt, sigmoid_scale=False, mod_period=P)
+                # SwiGLU as in activation.py L13-15: the GEMM, then a fused silu(x1) * x2.
+                ab = self.swiglu.linear(y)
+                h = K.swiglu(ab.reshape(R1, -1))
+                o = self.linear_out(h)
+                outs.append(
+                    K.gate_residual(o.reshape(R1, c), gate=gb, gate_period=P, sigmoid_gate=True).view(N, W, L, c)
+                )
+        except Exception as e:  # noqa: BLE001
+            from opt_core.oom import is_oom
+
+            if is_oom(e):
+                raise
+            _K.update(mod=None, err=kernel_error("atom_rows", e))  # Don't try these kernels again.
+            ledger.error(_K["err"])
+            return stock(self, a, cond)
         out = outs[0].unsqueeze(0) if B == 1 else torch.stack(outs, 0)
         ledger.serve(f"W{W}xN{N}x{L}")
         return out
+
     forward.__qualname__ = "ConditionedTransitionBlock.forward[atlasfold_opt:atom_rows]"
     return forward
 
@@ -181,6 +163,7 @@ def make_forward(stock, ledger):
 def install(mode: str, tag: str, ctx: dict) -> Installed:
     import importlib
     from opt_core.counters import Ledger
+
     try:
         DT = importlib.import_module(TARGET)
         importlib.import_module(T_NORM)
@@ -205,5 +188,11 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
         if not enabled():
             ev["switch"] = f"{ENV}=0"
         return ledger.line(tag, **ev)
-    return Installed("atom_rows", True, lines=[line], gates=[size_gated(ledger)],
-                     facts={"impl": IMPL, "env": os.environ.get(ENV, "1"), "digests": seen, "ledger": ledger, "restore": restore})
+
+    return Installed(
+        "atom_rows",
+        True,
+        lines=[line],
+        gates=[size_gated(ledger)],
+        facts={"impl": IMPL, "env": os.environ.get(ENV, "1"), "digests": seen, "ledger": ledger, "restore": restore},
+    )

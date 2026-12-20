@@ -1,0 +1,177 @@
+--- a/caliby/api.py
++++ b/caliby/api.py
+@@ -1,3 +1,6 @@
++# From Caliby's caliby/api.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): cleans inputs in
++# DataLoader workers, reuses loaded Protpardelle models, and retries when they run out of memory.
+ """Python API for Caliby sequence design.
+ 
+ Example usage::
+@@ -12,11 +15,13 @@
+ from __future__ import annotations
+ 
+ import os
++import sys
+ import tempfile
+ from pathlib import Path
+ from typing import Any
+ 
+ import pandas as pd
++from opt_core.oom import is_oom
+ 
+ # Set AtomWorks env vars to safe defaults before any atomworks imports.
+ os.environ.setdefault("PDB_MIRROR_PATH", "")
+@@ -393,11 +398,29 @@
+ 
+     sd_model = lit_sd_model.model
+     sd_model.to(device)
++    _x_note_device(torch.device(device).type)
+     torch.set_grad_enabled(False)
+ 
+     return CalibyModel(model=sd_model, data_cfg=data_cfg, sampling_cfg=sampling_cfg, device=device)
+ 
+ 
++class _XCleanDataset:  # KIT: dataset yielding the paths written by clean_pdb().
++    def __init__(self, pdb_paths: list[str], out_dir: str):
++        self._pdb_paths, self._out_dir = pdb_paths, out_dir
++
++    def __len__(self) -> int:
++        return len(self._pdb_paths)
++
++    def __getitem__(self, idx: int) -> str:
++        from caliby.data.preprocessing.atomworks.clean_pdbs import clean_pdb
++
++        return clean_pdb(self._pdb_paths[idx], self._out_dir)
++
++
++def _x_identity(batch):
++    return batch
++
++
+ def clean_pdbs(
+     pdb_paths: list[str],
+     *,
+@@ -432,6 +455,28 @@
+     if num_workers == 1:
+         return [clean_pdb(pdb_path, out_dir) for pdb_path in pdb_paths]
+ 
++    # KIT: CALIBY_X_CLEAN=loader runs clean_pdb in DataLoader
++    # worker processes, the same mechanism that caliby's InferenceDataLoader uses. Output files
++    # match serial cleaning except for the entry date and time.
++    if os.environ.get("CALIBY_X_CLEAN", "") == "loader":
++        from caliby_opt import report as _x_report
++
++        pdb_paths = list(pdb_paths)
++        try:
++            # A fresh generator keeps the DataLoader from advancing the global RNG.
++            from torch import Generator as _Generator
++            from torch.utils.data import DataLoader as _DL
++
++            _ds = _XCleanDataset(list(map(str, pdb_paths)), str(out_dir))
++            _paths = [b[0] for b in _DL(_ds, batch_size=1, shuffle=False, num_workers=min(num_workers, len(pdb_paths)), collate_fn=_x_identity, generator=_Generator())]
++            if len(_paths) == len(pdb_paths) and all(isinstance(p, str) and os.path.exists(p) for p in _paths):
++                return _paths
++            _x_report.lose("a cleaned file is missing, so the inputs are cleaned again, one at a time", "CALIBY_X_CLEAN")
++        except Exception as _exc:  # noqa: BLE001
++            if is_oom(_exc): raise
++            _x_report.lose(f"a cleaning worker failed ({_exc!r}), so the inputs are cleaned again, one at a time", "CALIBY_X_CLEAN")
++        return [clean_pdb(pdb_path, out_dir) for pdb_path in pdb_paths]
++
+     parallel = Parallel(n_jobs=num_workers)
+     return list(parallel(delayed(clean_pdb)(pdb_path, out_dir) for pdb_path in pdb_paths))
+ 
+@@ -549,6 +594,8 @@
+     os.environ["PROTPARDELLE_MODEL_PARAMS"] = f"{model_params_path}/protpardelle-1c"
+     protpardelle_sample = importlib.import_module("protpardelle.sample")
+     GlobalHydra.instance().clear()
++    # KIT: no-op unless CALIBY_X_PP_CACHE=1.
++    _x_pp_model_cache_install(protpardelle_sample, own_yaml=_PACKAGE_ROOT not in Path(sampling_yaml_path).parents)
+ 
+     L.seed_everything(seed)
+     torch.backends.cudnn.deterministic = True
+@@ -556,10 +603,10 @@
+ 
+     Path(out_dir).mkdir(parents=True, exist_ok=True)
+ 
+-    pdb_to_conformers: dict[str, list[str]] = {}
++    from caliby_opt.fast_sampler import repeat_without
+ 
+-    for pdb_file in tqdm(pdb_paths, desc="Generating ensembles"):
+-        all_save_dirs = protpardelle_sample.sample(
++    def _x_sample():  # KIT: upstream's call, which is repeated if it runs out of memory.
++        return protpardelle_sample.sample(
+             sampling_yaml_path=Path(sampling_yaml_path),
+             motif_pdb=Path(pdb_file),
+             batch_size=batch_size,
+@@ -567,6 +614,11 @@
+             num_mpnn_seqs=0,
+         )
+ 
++    pdb_to_conformers: dict[str, list[str]] = {}
++
++    for pdb_file in tqdm(pdb_paths, desc="Generating ensembles"):
++        all_save_dirs = repeat_without(("CALIBY_X_PP_NOSYNC",), "cuda" if torch.cuda.is_available() else "cpu", _x_sample)
++
+         # Move results to our output directory.
+         pdb_stem = Path(pdb_file).stem
+         conformer_paths = []
+@@ -587,6 +639,59 @@
+     return pdb_to_conformers
+ 
+ 
++# KIT: CALIBY_X_PP_CACHE=1 reuses loaded Protpardelle-1c models
++# across calls, keyed by (config_path, checkpoint_path, device). Sampling does not modify their
++# parameters or buffers.
++_X_PP_MODELS: dict = {}
++_X_DEVICES: set = set()  # Device types of loaded Caliby models.
++
++
++def _x_note_device(kind: str) -> None:
++    """Record a model's device type.
++
++    A model on the CPU samples from the CPU's random generator, which upstream advances when it
++    reloads Protpardelle.
++    """
++    if kind == "cpu" and kind not in _X_DEVICES and any(m.device.type != "cpu" for m, _ in _X_PP_MODELS.values()):
++        from caliby_opt import report
++
++        report.lose("the model is on the CPU. To match the original's designs, set the seed after generating ensembles", "CALIBY_FAST_SAMPLER", "CALIBY_X_MULTISEQ")
++    _X_DEVICES.add(kind)
++
++
++def _x_pp_model_cache_install(protpardelle_sample, own_yaml) -> None:
++    global _X_OWN_YAML
++    _X_OWN_YAML = own_yaml
++    if os.environ.get("CALIBY_X_PP_CACHE", "0") in ("", "0"):
++        return
++    from caliby_opt.script_patches import gated, is_shipped, patches_in
++
++    _orig = protpardelle_sample.load_model
++    if gated("CALIBY_X_PP_CACHE", None if is_shipped(_orig) else "own_loader") or getattr(_orig, "_x_cached", False):
++        return
++
++    def load_model_cached(config_path, checkpoint_path, device=None):
++        # A user's wrapper around load_model, or any other caller, may modify the model, so skip the cache.
++        if sys._getframe(1).f_globals is not vars(protpardelle_sample):
++            return _orig(config_path, checkpoint_path, device) if device is not None else _orig(config_path, checkpoint_path)
++        key = (str(config_path), str(checkpoint_path), str(device))
++        stamp = [(s.st_ino, s.st_size, s.st_ctime_ns) for s in (protpardelle_sample.norm_path(p).stat() for p in key[:2])]
++        # A new patch may change what is loaded.
++        stamp += [(id(each), each) for each in (sys.modules["torch"].load, *patches_in("protpardelle.").values())]
++        m, loaded = _X_PP_MODELS.get(key, (None, None))
++        if loaded != stamp:
++            m = _orig(config_path, checkpoint_path, device) if device is not None else _orig(config_path, checkpoint_path)
++            _X_PP_MODELS[key] = m, stamp
++        elif _X_OWN_YAML or "cpu" in (m.device.type, *_X_DEVICES):
++            # Draw the CPU random numbers that upstream's load would consume.
++            type(m)(m.config, device="cpu")
++        m.eval()
++        return m
++
++    load_model_cached._x_cached = True
++    protpardelle_sample.load_model = load_model_cached
++
++
+ # ---------------------------------------------------------------------------
+ # Module-level convenience functions (load model + call + return)
+ # ---------------------------------------------------------------------------

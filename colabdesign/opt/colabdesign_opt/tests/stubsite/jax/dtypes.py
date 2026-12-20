@@ -1,4 +1,5 @@
-"""stand-in jax.dtypes (tests only)."""
+"""Test stub for `jax.dtypes`."""
+
 import numpy as _np
 
 

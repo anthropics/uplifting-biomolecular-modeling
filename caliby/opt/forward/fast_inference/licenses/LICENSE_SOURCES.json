@@ -9,7 +9,7 @@
   "n_bytes": 11358,
   "html_url": "https://github.com/ProteinDesignLab/caliby/blob/41d31560c3c73d7980d94f40f3c852b90bfab5c0/LICENSE",
   "file": "ProteinDesignLab__caliby__LICENSE",
-  "note": "the 2 stock files (potts.py, atom_mpnn_denoiser.py) are byte-identical to GitHub at this commit (the add-on's stock/ copies too); PATCHED by patches/0002 and 0003, which dry-apply on the pristine files; the patched files ship in ../xattempt_addon/fast/ with the add-on's patches on top"
+  "note": "the 2 stock files (potts.py, atom_mpnn_denoiser.py) are byte-identical to GitHub at this commit (the add-on's stock/ copies too); PATCHED by patches/0002 and 0003, which dry-apply on the pristine files; the patched files ship in ../model_overlay/fast/ with the add-on's patches on top"
  },
  "richardshuai/atomworks-caliby@ea2c998a593af05a47dd972ad6e72b89f87d4e14 (atomworks-caliby v1.0.0, 2026-03-17)": {
   "spdx": "BSD-3-Clause",
@@ -33,7 +33,7 @@
   "n_bytes": 1075,
   "html_url": "https://github.com/ProteinDesignLab/protpardelle-1c/blob/7962da091a335251fa8e5ddef5d2c937fbd9d9ae/LICENSE",
   "file": "ProteinDesignLab__protpardelle-1c__LICENSE",
-  "note": "conformer sampler for the e32 mode (pip pin `protpardelle @ git+\u2026@7962da09`), unmodified"
+  "note": "conformer sampler for the e32 mode (pip pin `protpardelle @ git+\u2026@7962da09`)"
  },
  "pytorch/pytorch@v2.6.0 (torch 2.6.0+cu124)": {
   "spdx": "BSD-3-Clause",

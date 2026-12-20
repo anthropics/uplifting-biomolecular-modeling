@@ -1,5 +1,5 @@
-"""The kit's first statement on every documented entry: the opt_core pin gate (``_core_gate``, a byte-identical copy of opt_core's
-kit_template/_core_gate.py); only after it passes is opt_core importable — ``gate()`` returns its facts, ``facts()`` repeats them."""
+"""Check that the installed opt_core meets the kit's minimum version before importing it."""
+
 import os
 import sys
 
@@ -14,8 +14,7 @@ def pyproject_path() -> str:
 
 
 def gate(stream=None) -> dict:
-    """Run the pin gate once per process (exit 3 with the NOT ACTIVE line on refusal); afterwards put the pinned core's root on sys.path
-    when it is not importable already (a checkout layout: <release>/common/opt_core beside <release>/atlasfold)."""
+    """Run the opt_core version check once and add opt_core to sys.path."""
     global _FACTS
     if _FACTS is None:
         _FACTS = _core_gate.gate(__file__, tag=TAG, stream=stream)

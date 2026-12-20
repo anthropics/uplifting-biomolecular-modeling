@@ -1,7 +1,5 @@
-"""GPU tests of the exact-class constructions `triatt_block_exact` / `transition_exact`: on a CUDA card of PROVEN_CC the served path's
-outputs EQUAL the stock statement's BIT FOR BIT (torch.equal), for the trunk's bf16-parameter modules under bf16 autocast (as the runners run the
-trunk) and for fp32-parameter modules under bf16 autocast (as the confidence pair stack runs), starting AND ending node, a padded pair mask, at
-the served sizes 512 / 640.  Skips without CUDA / atlasfold / opt_core / cuequivariance."""
+"""GPU tests that `exact` mode's Transition output is bit-identical to upstream."""
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -21,11 +19,10 @@ def _randomize(m, seed):
 @pytest.mark.parametrize("N", [256, 512, 640, 896, 1280])
 @pytest.mark.parametrize("params", ["bf16", "fp32_autocast"])
 def test_transition_exact_bitwise_vs_stock(N, params):
-    """The exact word: the output EQUALS the stock statement bit for bit at every size — served by a row the provider records bitwise on this stack
-    (rows=v1:<n>), or the statement itself by name (`stock_row:` / `refused:`); which of the two is the provider's answer, printed as plan=."""
     tr = pytest.importorskip("atlasfold.model.network.primitives.transition")
     pytest.importorskip("opt_core.kernels.transition")
     from atlasfold_opt.hooks import transition_exact as X
+
     dev = torch.device("cuda")
     orig = tr.Transition.forward
     g = torch.Generator().manual_seed(2)
@@ -45,8 +42,6 @@ def test_transition_exact_bitwise_vs_stock(N, params):
         assert not L.errors and ins.gates[0]().ok, L.fields()
         assert L.served + sum(L.fallbacks.values()) == 1
         for why in L.fallbacks:
-            assert why.startswith(("stock_row:", "refused:")), L.fields()                       # the only routes to the statement on a CUDA bf16 pair call are the provider's, by name
+            assert why.startswith(("stock_row:", "refused:")), L.fields()
     finally:
         tr.Transition.forward = orig
-
-

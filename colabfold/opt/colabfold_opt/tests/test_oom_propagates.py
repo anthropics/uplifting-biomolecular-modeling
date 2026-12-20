@@ -1,7 +1,5 @@
-"""Out-of-memory is never rerouted (opt_core.oom.is_oom asked first in every broad handler on the served path): a device
-out-of-memory raised inside a lever's installation propagates out of `enable` — no NOT ACTIVE record, no stock run — and out of the
-deployment lever's placement; the non-OOM routes of the same handlers keep their named words. The out-of-memory is a stand-in class
-named like jaxlib's (`XlaRuntimeError`, a RuntimeError) carrying XLA's text `RESOURCE_EXHAUSTED: Out of memory`. No jax, no GPU."""
+"""Test that out-of-memory errors propagate instead of triggering a fallback to upstream."""
+
 import io
 import unittest
 from contextlib import redirect_stderr
@@ -14,7 +12,7 @@ from colabfold_opt.tests.test_activation import Base
 
 
 class XlaRuntimeError(RuntimeError):
-    """Named like jaxlib.xla_extension.XlaRuntimeError; the message is XLA's allocator text."""
+    """Stub named like jaxlib's XlaRuntimeError."""
 
 
 OOM = XlaRuntimeError("RESOURCE_EXHAUSTED: Out of memory while trying to allocate 77.50GiB.")
@@ -25,12 +23,15 @@ class TestOomPropagates(Base):
         with mock.patch.object(trimul_pallas, "enable", side_effect=OOM), redirect_stderr(io.StringIO()) as err:
             with self.assertRaises(XlaRuntimeError):
                 colabfold_opt.enable("fast", queries=_stubs.queries(600))
-        self.assertNotIn("NOT ACTIVE", err.getvalue())                               # no refusal record was printed on the way out: the error is the answer
+        self.assertNotIn("NOT ACTIVE", err.getvalue())
 
     def test_non_oom_install_error_keeps_its_named_route(self):
-        with mock.patch.object(trimul_pallas, "enable", side_effect=ValueError("kernel module unreadable")), redirect_stderr(io.StringIO()):
+        with mock.patch.object(
+            trimul_pallas, "enable", side_effect=ValueError("kernel module unreadable")
+        ), redirect_stderr(io.StringIO()):
             rep = colabfold_opt.enable("fast", queries=_stubs.queries(600), strict=False)
-        self.assertFalse(rep["active"]); self.assertTrue(rep["reason"].startswith("enable() failed: TRIMUL_PALLAS: ValueError("), rep["reason"])   # the refusing lever is named
+        self.assertEqual((rep["active"], rep["levers"]), (True, ["DEVICE_RESIDENT"]))
+        self.assertEqual(rep["levers_dropped"]["TRIMUL_PALLAS"], "failed_start")
 
     def test_oom_in_the_deployment_lever_propagates(self):
         with mock.patch.object(xla_cache, "apply", side_effect=OOM):

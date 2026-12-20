@@ -1,72 +1,90 @@
-"""Activation: the kit tree's paths, the gates, the GPU card class, the stack key, and the one resolver every route uses.
+"""Resolve, check and activate an E1 optimization mode, and classify the GPU.
 
-`activate(mode, variant)` resolves the mode by NAME in the mode table (modes.py), gates it, and reports — ONE line (report.py). The
-gates REFUSE only what makes the run impossible or not the thing asked for: the kit tree absent or its constants disagreeing with the
-mode table, the installed E1 not the pinned stock (`pins.assert_stock_commit()`: a different commit or version is a different "stock"),
-the checkpoint file absent from the HF cache (`pins.assert_weights(size)`; its digest is worded against the pin on the weights line —
-another digest runs, named), no GPU visible, `det=1` without the recipe's environment. Everything
-else about the host is NAMED, never refused: a dependency off its pin (`pins.stack_report()`), an accelerator module the model imports
-that does not import here (`stack_imports`: flash_attn, kernels), the hub kernel snapshot off its pinned revision, a GPU of no
-tested class or a memory reading off its class's nominal (`card_gate`), a stock install without a commit record — all carried on the
-ACTIVE line's trailing `notes="…"` field. The levers engage wherever their mechanism applies. A mode is ALL of its levers on the
-card's class (the kit's per-class lever table; a GPU of no tested class takes the lever set of the class the config names): a lever of
-that set that cannot run on the host (a compile / launch failure, an unsupported shape or dtype, an accelerator the levers run on absent
-or fallen back) makes the MODE refuse by name — `NOT ACTIVE: …`, exit 3 — never a subset of the mode under the mode's name; under mode
-off an accelerator upstream itself falls back from keeps its word on the KERNELS line and the stock runs. Nothing is applied here:
-`activate(..., arm=True)` (the env / API route, and the command line's child through the E1_OPT autoload) wraps `E1Predictor.__init__`
-(and `E1Scorer.__init__` when that module is already imported) so that the kit's `apply(model, size=...)` runs on the model at its first
-construction; an apply that cannot run there is the NOT ACTIVE line and exit 3. A refusal raises ActivationError under `strict=True`
-after printing `NOT ACTIVE: <reason>`.
-
-The card CLASS (h100 | h200 | a100) keys the kit's per-class constants and lever table: a tested card by name, or the same silicon
-under another marketing name by capability (compute capability + memory.total: every A100 — SXM4 or PCIe, 80 GB or 40 GB — is class
-a100), read from `nvidia-smi` — torch-free — or from torch when it is already loaded. A card of no tested class runs as
-`card=untested`, named.
+`activate()` checks the kit, the E1 install, the weights and the GPU, then prints one status line.
+With `arm=True` it wraps `E1Predictor.__init__` so that the kit is applied at first construction.
 """
+
 from __future__ import annotations
 
+import contextlib
+import filecmp
 import gc
 import importlib
 import importlib.metadata as _md
+import json
 import os
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import List, Optional
 
 from . import __version__ as PACKAGE_VERSION
 from . import ActivationError, modes, registry, report
 
-from ._names import (ENV, ENV_VARIANT, ENV_DET, ENV_HOME, ENV_TARGET_GPU, MUST_BE_ABSENT_PREFIXES,   # noqa: F401 — the one names module
-                     KIT_MODULE_PREFIXES, KIT_DIR_MARKERS, DET_VALUES)
-KIT_RELDIR = os.path.join("engines", "e1", "kits", "eager")
-KIT_MODULE = "engines.e1.kits.eager"                     # the kit's entry module (its __init__.py holds KIT / MODE, read by AST in modes.py)
-KERNEL_CACHE_ENVS = ("KERNELS_CACHE", "HF_KERNELS_CACHE")   # the `kernels` package's cache root (its utils.py: KERNELS_CACHE, the older alias)
+from ._names import (
+    ENV,
+    ENV_VARIANT,
+    ENV_DET,
+    ENV_HOME,
+    ENV_TARGET_GPU,
+    MUST_BE_ABSENT_PREFIXES,  # noqa: F401
+    KIT_MODULE_PREFIXES,
+    KIT_DIR_MARKERS,
+    DET_VALUES,
+)
 
-# the supported cards: name (the kit's own pin table's spelling; the kit's tests hold it to pins.TRITON_AUTOTUNE_PIN) -> (class, nominal nvidia-smi MiB)
-CARDS = {"NVIDIA H100 80GB HBM3": ("h100", 81559), "NVIDIA H200": ("h200", 143771), "NVIDIA A100-SXM4-80GB": ("a100", 81920)}   # H100, H200, A100 80GB (the SXM4 part's name — the pin table's spelling); no other card is a class of its own (CARD_CAPABILITY maps the same silicon under other names)
-CARD_CAPABILITY = {("9.0", 81559): "h100", ("9.0", 143771): "h200", ("8.0", 81920): "a100", ("8.0", 40960): "a100"}   # (compute capability, nvidia-smi memory.total MiB) -> class: the gate is by CAPABILITY — a card of a supported class under another marketing name (an 'NVIDIA A100 80GB PCIe': cc 8.0, 81920 MiB) is that class; the A100 40 GB parts ('NVIDIA A100-SXM4-40GB' / 'NVIDIA A100-PCIE-40GB': cc 8.0, 40960 MiB) are class a100 on the same silicon with half the memory (the ACTIVE line's mib= says which; every memory-dependent choice of the kit reads the device, not the class); the names above stay the pin table's spellings
-CARD_MIB_TOLERANCE = 0.02                                # the card gate: the name AND the memory within 2 % of the card's nominal nvidia-smi memory.total — the reading varies below nominal by driver (an older driver's ECC carve-out: 81251 for 81920, 40536 for 40960) and by source (torch's total_memory reads under nvidia-smi's figure: about 1.3 % under 40960 on an A100-SXM4-40GB); no other card of a supported compute capability sits within 2 % of a supported size
+KIT_RELDIR = os.path.join("e1_engines", "e1", "kits", "eager")
+KIT_MODULE = "e1_engines.e1.kits.eager"
+OWN_KERNEL = "stock/hub_kernel/triton_layer_norm/__init__.py"
+MAC_FILES = ("._", ".DS_Store")
+CONFIG_KEYS = set(
+    """_name_or_path architectures bos_token_id clip_qkv dtype eos_token_id gated_mlp global_attention_every_n_layers gradient_checkpointing hidden_act
+    hidden_size initializer_range intermediate_size max_num_positions_global max_num_positions_within_seq max_num_sequences model_type no_ffn_gradient_checkpointing
+    num_attention_heads num_hidden_layers num_key_value_heads output_attentions output_hidden_states pad_token_id return_dict rms_norm_eps rope_theta_global
+    rope_theta_within_seq tie_word_embeddings torch_dtype transformers_version use_cache vocab_size""".split()
+)
+KERNEL_CACHE_ENVS = ("KERNELS_CACHE", "HF_KERNELS_CACHE")
+
+# GPU name -> (class, total MiB as reported by nvidia-smi).
+CARDS = {
+    "NVIDIA H100 80GB HBM3": ("h100", 81559),
+    "NVIDIA H200": ("h200", 143771),
+    "NVIDIA A100-SXM4-80GB": ("a100", 81920),
+}
+# (compute capability, memory.total MiB) -> class, for GPUs not matched by name.
+CARD_CAPABILITY = {("9.0", 81559): "h100", ("9.0", 143771): "h200", ("8.0", 81920): "a100", ("8.0", 40960): "a100"}
+CARD_MIB_TOLERANCE = 0.02  # Reported memory varies by driver and between torch and nvidia-smi.
 
 _REPORT: Optional[dict] = None
 _ARMED = {"done": False, "applied": None, "orig": {}}
 
 
-# ----------------------------------------------------------------------------------------------------------------------- paths
 def opt_home() -> str:
-    """The e1/opt directory (this package's parent)."""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _is_another_kit(folder: str) -> bool:
+    """Return whether `folder` belongs to another kit.
+
+    Other kits' configs also export MODEL_OPT, so it may point to one of their folders.
+    """
+    return os.path.isfile(os.path.join(folder, "opt", "pyproject.toml")) and not os.path.isdir(
+        os.path.join(folder, "opt", "e1_opt")
+    )
+
+
 def tree_home() -> str:
-    """The e1/ directory: MODEL_OPT when set, else beside the package."""
-    return os.path.abspath(os.environ.get(ENV_HOME) or os.path.dirname(opt_home()))
+    """Return the e1/ directory, from `ENV_HOME` if set and not another kit's."""
+    env = os.environ.get(ENV_HOME)
+    return os.path.abspath(env if env and not _is_another_kit(env) else os.path.dirname(opt_home()))
 
 
 def forward_root() -> str:
-    """The kit tree root (`opt/forward`): the directory that goes on sys.path for `import engines.e1.kits...`."""
     return os.path.join(tree_home(), "opt", "forward")
 
 
@@ -75,7 +93,6 @@ def kit_dir() -> str:
 
 
 def kit_entry() -> str:
-    """The kit's entry file (kits/eager/__init__.py): its presence is the kit-tree gate."""
     return os.path.join(kit_dir(), "__init__.py")
 
 
@@ -88,13 +105,19 @@ def pins_json_path() -> str:
 
 
 def stock_source_path() -> str:
-    """The tree's copy of the upstream CLI file (stock/src/E1/tools/score.py)."""
     return os.path.join(tree_home(), "stock", "src", "E1", "tools", "score.py")
 
 
 def paths() -> dict:
-    return {"tree": tree_home(), "opt": opt_home(), "forward_root": forward_root(), "kit_dir": kit_dir(), "kit_entry": kit_entry(),
-            "pins": pins_path(), "pins_json": pins_json_path()}
+    return {
+        "tree": tree_home(),
+        "opt": opt_home(),
+        "forward_root": forward_root(),
+        "kit_dir": kit_dir(),
+        "kit_entry": kit_entry(),
+        "pins": pins_path(),
+        "pins_json": pins_json_path(),
+    }
 
 
 def load_pins():
@@ -102,16 +125,13 @@ def load_pins():
 
 
 def kit_on_sys_path() -> str:
-    """Put the kit tree root on sys.path (what the kit's own entry does) so `engines.e1.kits.eager` is importable; returns the root."""
     root = forward_root()
     if root not in sys.path:
         sys.path.insert(0, root)
     return root
 
 
-# ----------------------------------------------------------------------------------------------------------------------- gates
 def kernel_cache_roots() -> List[str]:
-    """Where the `kernels` package keeps hub snapshots: its own cache variable(s) first, then the HF hub cache."""
     roots = []
     for k in KERNEL_CACHE_ENVS:
         v = os.environ.get(k)
@@ -122,8 +142,121 @@ def kernel_cache_roots() -> List[str]:
     return roots
 
 
+def own_kernel() -> Optional[Path]:
+    file = Path(tree_home(), OWN_KERNEL)
+    usable = (
+        os.path.isfile(file)
+        and not any(map(os.environ.get, KERNEL_CACHE_ENVS))
+        and stack_versions()["kernels"] == load_pins().STACK["kernels"]
+    )
+    return file.parent if usable else None
+
+
+def use_own_kernel() -> None:
+    """Make E1 use the kit's copy of the RMSNorm kernel if it is usable and not overridden.
+
+    Call before importing `E1.modeling`. Does nothing once a copy is loaded.
+    """
+    if any(name.startswith("triton_layer_norm_") for name in list(sys.modules)) or not (package := own_kernel()):
+        return
+    from kernels import utils
+
+    pin, stock = load_pins().KERNEL, utils.install_kernel
+
+    def install_kernel(repo_id, revision, *args, **kwargs):
+        if repo_id == pin["repo"] and revision in ("main", pin["rev"]):
+            # Comparing with the cached copy is best effort.
+            with contextlib.suppress(Exception):
+                name, folder = stock(repo_id, revision, local_files_only=True)
+                if any(
+                    filecmp.cmpfiles(
+                        package,
+                        folder / name,
+                        [file.relative_to(package) for file in package.rglob("[!.]*.py")],
+                        shallow=False,
+                    )[1:]
+                ):
+                    report.emit(
+                        f"{report.PREFIX} WARNING: Using the kit's RMSNorm kernel, not the different version in "
+                        f"{str(folder)!a}. To use that version, run in mode off and set KERNELS_CACHE to its cache.",
+                        sys.stderr,
+                    )
+            return package.name, package.parent
+        return stock(repo_id, revision, *args, **kwargs)
+
+    utils.install_kernel = install_kernel
+
+
+def trusts_login(hf_home: str) -> bool:
+    """Return True if the login in that directory is this user's own, or there is none."""
+    token = Path(os.path.expandvars(os.path.expanduser(hf_home)), "token")
+    if not os.path.lexists(token):
+        return True
+    # Accept a link to a login, and root's login. When run as root, as in a container, accept the directory owner's too.
+    with contextlib.suppress(OSError):
+        found, user = token.stat(), os.geteuid()
+        if stat.S_ISREG(found.st_mode) and found.st_uid in (0, user, user or token.parent.stat().st_uid):
+            if 0 < found.st_size < 4096 and re.fullmatch(rb"hf_[\w.-]+", token.read_bytes().strip()):
+                return True
+    found = token.lstat()
+    return stat.S_ISREG(found.st_mode) and found.st_uid == os.geteuid() and found.st_nlink == 1
+
+
+def use_own_login() -> None:
+    """Ignore the Hugging Face login in HF_HOME if it can't be trusted."""
+    if os.environ.get("HF_HOME") and "HF_TOKEN_PATH" not in os.environ and not trusts_login(os.environ["HF_HOME"]):
+        os.environ["HF_TOKEN_PATH"] = "/proc/no-token"
+        if constants := sys.modules.get("huggingface_hub.constants"):
+            constants.HF_TOKEN_PATH = os.environ["HF_TOKEN_PATH"]
+        if os.path.lexists(token := os.path.join(os.path.expanduser(os.environ["HF_HOME"]), "token")):
+            report.emit(
+                f"{report.PREFIX} WARNING: Ignoring the Hugging Face token in {token!a}. To log in, set HF_TOKEN.",
+                sys.stderr,
+            )
+
+
+def read_ref(root: str, repo: str) -> Optional[str]:
+    ref = os.path.join(root, "models--" + repo.replace("/", "--"), "refs", "main")
+    if not (os.path.isfile(ref) and os.access(ref, os.R_OK)):
+        return "(unreadable)" if os.path.lexists(ref) else None
+    with open(ref, "rb") as file:
+        return repr(file.read())[2:-1]
+
+
+def foreign_settings(config: dict) -> list:
+    return [key for key, value in config.items() if key not in CONFIG_KEYS or isinstance(value, dict)]
+
+
+def check_folder(pins, size: str) -> None:
+    folder, config = pins.weights_snapshot(size), {}
+    if os.path.lexists(os.path.join(folder, "config.json")):
+        with open(os.path.join(folder, "config.json"), encoding="utf-8") as file:
+            config = json.load(file)
+    if foreign_settings(config):
+        raise pins.PinDrift(
+            f"{os.path.dirname(os.path.dirname(folder))} has changed since it was downloaded. Move that directory "
+            "aside and run 'run.sh install --weights DIR' again"
+        )
+    paths = sorted(Path(folder).iterdir()) if os.path.isdir(folder) else ()
+    if others := [
+        path
+        for path in paths
+        if path.name not in ("config.json", "model.safetensors")
+        and path.suffix not in ("", ".md", ".txt", ".bak", ".db")
+        and not path.name.startswith(MAC_FILES)
+    ]:
+        raise pins.PinDrift(
+            f"the original checkpoint doesn't include {' or '.join(ascii(str(path)) for path in others)}. "
+            "Move any such file elsewhere"
+        )
+
+
+def checked_weights(pins, size: str) -> dict:
+    check_folder(pins, size)
+    return pins.assert_weights(size)
+
+
 def kernel_snapshot(pins) -> dict:
-    """The pinned hub kernel snapshot on disk: {present, dir, root, layer_norm_py_sha256_ok, searched}; torch-free (a file check)."""
     k = pins.KERNEL
     rel = os.path.join("models--" + k["repo"].replace("/", "--"), "snapshots", k["rev"])
     searched = []
@@ -135,18 +268,35 @@ def kernel_snapshot(pins) -> dict:
             ok = None
             if os.path.isfile(ln):
                 ok = pins.sha256_file(ln) == k["layer_norm_py_sha256"]
-            return {"present": True, "dir": d, "root": root, "layer_norm_py_sha256_ok": ok, "searched": searched, "rev": k["rev"]}
-    return {"present": False, "dir": None, "root": None, "layer_norm_py_sha256_ok": None, "searched": searched, "rev": k["rev"]}
+            return {
+                "present": True,
+                "dir": d,
+                "root": root,
+                "layer_norm_py_sha256_ok": ok,
+                "searched": searched,
+                "rev": k["rev"],
+            }
+    return {
+        "present": False,
+        "dir": None,
+        "root": None,
+        "layer_norm_py_sha256_ok": None,
+        "searched": searched,
+        "rev": k["rev"],
+    }
 
 
 def probe_gpu_nvidia_smi() -> Optional[dict]:
-    """The first GPU as nvidia-smi reports it: {name, mib, cc, sm, source}; None without nvidia-smi or a GPU."""
     exe = shutil.which("nvidia-smi")
     if not exe:
         return None
     try:
-        out = subprocess.run([exe, "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20)
+        out = subprocess.run(
+            [exe, "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0 or not out.stdout.strip():
@@ -163,9 +313,10 @@ def probe_gpu_nvidia_smi() -> Optional[dict]:
 
 
 def probe_gpu_torch(force: bool = False) -> Optional[dict]:
-    """The first GPU as torch reports it — only when torch is already imported AND its CUDA context already exists (a device query
-    would otherwise create one in this process; the wrapper command's parent never holds a context while its child runs); `force`
-    queries regardless (the env route: the process is the one that scores)."""
+    """Return the first GPU as torch reports it, or None.
+
+    Without `force`, avoid creating a CUDA context.
+    """
     torch = sys.modules.get("torch")
     if torch is None:
         return None
@@ -176,46 +327,77 @@ def probe_gpu_torch(force: bool = False) -> Optional[dict]:
             return None
         p = torch.cuda.get_device_properties(0)
         cc = f"{p.major}.{p.minor}"
-        return {"name": torch.cuda.get_device_name(0), "mib": int(p.total_memory // (1 << 20)), "cc": cc, "sm": "sm" + cc.replace(".", ""),
-                "source": "torch"}
+        return {
+            "name": torch.cuda.get_device_name(0),
+            "mib": int(p.total_memory // (1 << 20)),
+            "cc": cc,
+            "sm": "sm" + cc.replace(".", ""),
+            "source": "torch",
+        }
     except Exception:  # noqa: BLE001
         return None
 
 
 def probe_gpu() -> Optional[dict]:
-    """nvidia-smi first (torch-free, no CUDA context in this process); torch's view when its context already exists, or as the fallback."""
+    """Probe the GPU, creating a CUDA context only as a last resort."""
     return probe_gpu_torch() or probe_gpu_nvidia_smi() or probe_gpu_torch(force=True)
 
 
 def card_gate(gpu: Optional[dict]) -> dict:
-    """{ok, class, notes, reason}: the probed card's CLASS — a tested card by name, or the same silicon under another name by (compute
-    capability, memory.total) — with everything else about the card NAMED in `notes` (a card of no tested class, a memory reading off
-    the class's nominal, a `--config` whose target class is not this card's): the kit runs there, its levers engaging wherever their mechanism
-    applies, the notes worded on the ACTIVE line's `notes=`. The one refusal (`ok` False) is no GPU at all: nothing can run."""
+    """Classify the GPU and note anything unusual.
+
+    Fail only when no GPU is visible.
+    """
     if not gpu:
-        return {"ok": False, "class": None, "notes": [], "reason": "no GPU visible (nvidia-smi absent or no device)"}
+        return {
+            "ok": False,
+            "class": None,
+            "notes": [],
+            "reason": "no GPU found (nvidia-smi is missing or lists no device)",
+        }
     name, mib, cc = gpu.get("name"), gpu.get("mib"), str(gpu.get("cc") or "")
     notes = []
     if name in CARDS:
         cls, want = CARDS[name]
-    else:   # by capability: the class whose (compute capability, memory.total) this card has — the same silicon under another marketing name
-        hit = next(((c, m) for (c_cc, m), c in CARD_CAPABILITY.items() if c_cc == cc and mib is not None and abs(int(mib) - m) <= CARD_MIB_TOLERANCE * m), None)
+    else:
+        hit = next(
+            (
+                (c, m)
+                for (c_cc, m), c in CARD_CAPABILITY.items()
+                if c_cc == cc and mib is not None and abs(int(mib) - m) <= CARD_MIB_TOLERANCE * m
+            ),
+            None,
+        )
         cls, want = hit if hit is not None else (None, None)
         if hit is None:
-            notes.append(f"card {name!r} (cc {cc or '?'}, {mib} MiB) is outside the tested classes ({'|'.join(sorted(set(CARD_CAPABILITY.values())))}): the levers engage where their mechanism applies, unmeasured here")
-    if want is not None and (mib is None or abs(int(mib) - want) > CARD_MIB_TOLERANCE * want):   # within 2 % of the card's nvidia-smi memory.total (torch's total_memory reads a few hundred MiB lower)
-        notes.append(f"card {name!r} reports {mib} MiB, its class {cls} has {want} MiB (±{CARD_MIB_TOLERANCE:.0%})")
+            notes.append(
+                f"GPU {name!r} (compute capability {cc or '?'}, {mib} MiB) is not one of the tested types "
+                f"({'|'.join(sorted(set(CARD_CAPABILITY.values())))}), and gets the optimizations that it supports"
+            )
+    if want is not None and (mib is None or abs(int(mib) - want) > CARD_MIB_TOLERANCE * want):
+        notes.append(
+            f"GPU {name!r} reports {mib} MiB, but type {cls} normally has {want} MiB (±{CARD_MIB_TOLERANCE:.0%})"
+        )
     target = (os.environ.get(ENV_TARGET_GPU) or "").strip().lower()
     if target and target != (cls or ""):
-        notes.append(f"the config targets {target} ({ENV_TARGET_GPU}), this card is {('class ' + cls) if cls else 'of no tested class'}: the config's constants are used as given")
+        notes.append(
+            f"using the config for {target} ({ENV_TARGET_GPU}) on a GPU of "
+            f"{('type ' + cls) if cls else 'an untested type'}"
+        )
     return {"ok": True, "class": cls, "notes": notes, "reason": None}
 
 
 def stack_versions() -> dict:
-    """Installed versions from package metadata (no import): the kit's own stack table's packages plus the stock package."""
     out = {}
-    for dist, key in (("torch", "torch"), ("triton", "triton"), ("transformers", "transformers"), ("tokenizers", "tokenizers"),
-                      ("kernels", "kernels"), ("flash-attn", "flash_attn"), ("E1", "E1")):
+    for dist, key in (
+        ("torch", "torch"),
+        ("triton", "triton"),
+        ("transformers", "transformers"),
+        ("tokenizers", "tokenizers"),
+        ("kernels", "kernels"),
+        ("flash-attn", "flash_attn"),
+        ("E1", "E1"),
+    ):
         try:
             out[key] = _md.version(dist)
         except _md.PackageNotFoundError:
@@ -225,38 +407,39 @@ def stack_versions() -> dict:
 
 
 def stack_imports(pins) -> dict:
-    """The stack's accelerator packages judged by IMPORTING the modules the model imports — `flash_attn` (`E1/model/flash_attention.py` L6:
-    its `flash_attn_varlen_func` / `flash_attn_func`; the import loads the compiled extension `flash_attn_2_cuda`) and `kernels`
-    (`E1/modeling.py` L9, L23: `get_kernel`) — not by their dist-info alone: a distribution at the pinned version whose module does not
-    import (an ABI mismatch, a missing extension) is upstream's SILENT fallback route (`E1/model/attention.py` L299-311). NAMED, never
-    refused: `notes` lists what does not import or is off its pin; the levers that need the module then cannot run and say so, and what each
-    model process actually BOUND is worded at run time by the KERNELS proof (accel.py). Returns {<module facts>, notes: [...]}."""
+    """Report whether `flash_attn` and `kernels` can be imported.
+
+    Upstream falls back silently if `flash_attn` fails to import.
+    """
     got, notes = {}, []
     try:
-        import flash_attn                                                                       # noqa: F401 — the import IS the check
-        from flash_attn import flash_attn_func, flash_attn_varlen_func                          # noqa: F401 — the two names E1/model/flash_attention.py L6 imports
+        import flash_attn  # noqa: F401
+        from flash_attn import flash_attn_func, flash_attn_varlen_func  # noqa: F401
+
         got["flash_attn_module"] = str(getattr(flash_attn, "__version__", None))
         got["flash_attn_2_cuda_loaded"] = "flash_attn_2_cuda" in sys.modules
         if got["flash_attn_module"] != pins.STACK["flash_attn"]:
-            notes.append(f"flash_attn module {got['flash_attn_module']} (pin {pins.STACK['flash_attn']})")
-    except Exception as e:                                                                      # noqa: BLE001
+            notes.append(f"flash_attn is version {got['flash_attn_module']} (expected {pins.STACK['flash_attn']})")
+    except Exception as e:  # noqa: BLE001
         got["flash_attn_module"] = None
-        notes.append(f"flash_attn does not import ({type(e).__name__}: {str(e)[:120]}): upstream takes its varlen-flex fallback, the levers on the flash route cannot engage")
+        notes.append(f"can't import flash_attn ({type(e).__name__}: {str(e)[:120]}), so E1 uses flex attention")
     try:
         import kernels
+
         getattr(kernels, "get_kernel")
         got["kernels_module"] = str(getattr(kernels, "__version__", None))
-    except Exception as e:                                                                      # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         got["kernels_module"] = None
-        notes.append(f"kernels does not import or has no get_kernel ({type(e).__name__}: {str(e)[:120]}): upstream falls back to torch rms_norm, the RMSNorm pin cannot engage")
+        notes.append(
+            f"can't import kernels.get_kernel ({type(e).__name__}: {str(e)[:120]}), so E1 can't use the Triton "
+            "RMSNorm kernel, and mode exact can't run"
+        )
     got["notes"] = notes
     return got
 
 
 def stack_key(gpu: Optional[dict] = None, versions: Optional[dict] = None) -> str:
-    """torch<version sans local tag>-cu<CUDA version sans dot>-sm<compute capability digits>, e.g. torch2.8.0-cu128-sm90 — the key a
-    persistent JIT cache directory is kept under. The CUDA version comes from torch's local tag (`+cu128`) or, when torch
-    is loaded, from torch.version.cuda; unknown parts read `NA`."""
+    """Return a key such as torch2.8.0-cu128-sm90 for a persistent JIT cache."""
     versions = versions or stack_versions()
     tv = versions.get("torch") or "NA"
     base, _, local = tv.partition("+")
@@ -271,32 +454,32 @@ def stack_key(gpu: Optional[dict] = None, versions: Optional[dict] = None) -> st
 
 
 def jit_cache_key() -> str:
-    """`stack_key()` for the GPU this box shows (`python -c "from e1_opt.stack import jit_cache_key; print(jit_cache_key())"`)."""
     return stack_key(probe_gpu())
 
 
 def _gate(name: str, fn, checks: dict, refusals: list, refuse_as: Optional[str] = None) -> None:
-    """Run one gate; a PinDrift / OSError / ValueError becomes a named refusal (never a traceback)."""
+    """Run one check and record any exception in `refusals`."""
     try:
         checks[name] = {"ok": True, "detail": fn()}
-    except Exception as e:  # noqa: BLE001 — every gate failure is reported by name
+    except Exception as e:  # noqa: BLE001
         checks[name] = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
         refusals.append(f"{refuse_as or name}: {e}")
 
 
 def gates(variant: Optional[str], *, need_gpu: bool = True, hash_weights: bool = True) -> dict:
-    """Every gate, evaluated (none short-circuits: the report names them all). Returns {checks, refusals, notes, gpu, card, pins, versions}.
-    `refusals` are the few reasons nothing can run as asked — the kit's files missing or disagreeing with the mode table, the installed E1 not
-    the pinned stock (commit / version: a different stock), the weights file absent, no GPU. `notes` NAME what of this host is off the
-    kit's pins — a dependency off its pin, an accelerator module that does not import, the hub kernel snapshot off its pin, a card of
-    no tested class, a stock install without a commit record — and never refuse: the ACTIVE line carries them (`notes=`), the
-    levers engage wherever their mechanism applies, one that cannot run says so on its own LEVER line."""
+    """Run all checks without stopping at the first failure.
+
+    Entries in `refusals` block activation. Entries in `notes` are informational.
+    """
     checks, refusals, notes = {}, [], []
     pins = None
     ks = kit_entry()
     if not os.path.isfile(ks):
-        checks["kit_tree"] = {"ok": False, "detail": f"kit entry not found at {ks} (set {ENV_HOME} to the e1/ directory)"}
-        refusals.append(f"kit missing: {ks}")
+        checks["kit_tree"] = {
+            "ok": False,
+            "detail": f"kit files not found at {ks} (set {ENV_HOME} to the e1/ directory)",
+        }
+        refusals.append(f"kit files are missing: {ks}")
     else:
         checks["kit_tree"] = {"ok": True, "detail": ks}
     try:
@@ -304,40 +487,54 @@ def gates(variant: Optional[str], *, need_gpu: bool = True, hash_weights: bool =
         checks["pins_module"] = {"ok": True, "detail": pins_path()}
     except Exception as e:  # noqa: BLE001
         checks["pins_module"] = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
-        refusals.append(f"pins module: {e}")
+        refusals.append(f"can't load pins.py: {e}")
     if os.path.isfile(ks):
         lock = modes.lock_check(kit_dir())
         checks["modes_lock"] = {"ok": not lock, "detail": lock}
         if lock:
-            refusals.append("mode table lock: " + "; ".join(lock))
+            refusals.append("kit files are inconsistent: " + "; ".join(lock))
     if pins is not None:
-        _gate("stock_commit", pins.assert_stock_commit, checks, refusals, "not the pinned stock")   # a different commit / version refuses (a different stock); no VCS record is named below
+        _gate("stock_commit", pins.assert_stock_commit, checks, refusals, "the supported version of E1 is required")
         sc = checks["stock_commit"].get("detail")
         if isinstance(sc, dict) and not sc.get("commit_recorded", True):
-            notes.append(sc.get("why") or "stock commit not recorded by the installer")
-        st = pins.stack_report()                                                                # the dependency stack beside its pins: drift named, never refused
+            notes.append(sc.get("why") or "the installed E1's commit is unknown")
+        st = pins.stack_report()
         checks["stack"] = {"ok": not st["drift"], "detail": st}
-        notes.extend(f"stack: {d}" for d in st["drift"])
-        si = stack_imports(pins)                                                                # the accelerator modules import (not dist-info alone): named
+        notes.extend(f"version mismatch: {d}" for d in st["drift"])
+        si = stack_imports(pins)
         checks["stack_imports"] = {"ok": not si["notes"], "detail": si}
         notes.extend(si["notes"])
         pj = registry.cross_check(pins, pins_json_path())
         checks["pins_json"] = {"ok": not pj, "detail": pj or pins_json_path()}
         if pj:
-            refusals.append("kit files: stock/PINS.json disagrees with the pins module: " + "; ".join(pj))
+            refusals.append("stock/PINS.json doesn't match pins.py: " + "; ".join(pj))
         kern = kernel_snapshot(pins)
         ok = kern["present"] and kern["layer_norm_py_sha256_ok"] is not False
         checks["kernel"] = {"ok": ok, "detail": kern}
         if not ok:
-            notes.append("hub kernel snapshot " + (f"{kern['dir']}: layer_norm.py does not hash to the pin" if kern["present"]
-                         else f"of revision {str(kern['rev'])[:12]} not found under {kern['searched']} (upstream fetches it, or falls back to torch rms_norm: the KERNELS line words which)"))
+            notes.append(
+                "RMSNorm kernel "
+                + (
+                    f"in {kern['dir']}: layer_norm.py has an unexpected checksum"
+                    if kern["present"]
+                    else (
+                        f"revision {str(kern['rev'])[:12]} not found under {kern['searched']} (E1 downloads it, or "
+                        "uses PyTorch's RMSNorm instead)"
+                    )
+                )
+            )
+            if own_kernel():
+                notes.append("run.sh and E1_OPT=exact use the copy in stock/hub_kernel instead")
         if variant:
             if hash_weights:
-                _gate("weights", lambda: pins.assert_weights(variant), checks, refusals, "weights")
+                _gate("weights", lambda: checked_weights(pins, variant), checks, refusals, "weights")
             else:
                 snap = registry.snapshot_dir(variant, pins)
                 present = os.path.isfile(os.path.join(snap, "model.safetensors"))
-                checks["weights"] = {"ok": present, "detail": {"snapshot": snap, "present": present, "sha256": "not hashed"}}
+                checks["weights"] = {
+                    "ok": present,
+                    "detail": {"snapshot": snap, "present": present, "sha256": "not hashed"},
+                }
                 if not present:
                     refusals.append(f"weights: {variant}: no model.safetensors at {snap}")
     gpu = probe_gpu() if need_gpu else None
@@ -346,34 +543,39 @@ def gates(variant: Optional[str], *, need_gpu: bool = True, hash_weights: bool =
     if need_gpu and not card["ok"]:
         refusals.append(card["reason"])
     notes.extend(card.get("notes") or [])
-    return {"checks": checks, "refusals": refusals, "notes": notes, "gpu": gpu, "card": card, "pins": pins, "versions": stack_versions()}
+    return {
+        "checks": checks,
+        "refusals": refusals,
+        "notes": notes,
+        "gpu": gpu,
+        "card": card,
+        "pins": pins,
+        "versions": stack_versions(),
+    }
 
 
-# ------------------------------------------------------------------------------------------------------------------- resolution
 def _effective_variant(variant: Optional[str], pins) -> Optional[str]:
-    """The variant: the argument, else E1_VARIANT; a set variable that disagrees with the argument is refused (one variant per process)."""
+    """Return the variant from the argument or E1_VARIANT, rejecting a conflict."""
     env_v = (os.environ.get(ENV_VARIANT) or "").strip().lower() or None
     v = registry.check_variant(variant, pins) if variant else None
     if v and env_v and env_v != v:
-        raise ValueError(f"variant {v} disagrees with {ENV_VARIANT}={env_v}")
+        raise ValueError(f"variant {v} conflicts with {ENV_VARIANT}={env_v}")
     return v or (registry.check_variant(env_v, pins) if env_v else None)
-
 
 
 def _mode_vs_env(mode: str) -> Optional[str]:
     env_m = (os.environ.get(ENV) or "").strip().lower() or None
     if env_m and env_m != mode:
-        return f"mode {mode} disagrees with {ENV}={env_m}"
+        return f"mode {mode} conflicts with {ENV}={env_m}"
     return None
 
 
 def det_level(environ=None) -> int:
-    """The det switch of the environment (E1_OPT_DET=0|1; the CLI's --det overrides by exporting it) — the ONE reader of E1_OPT_DET: absent or
-    empty = 0; any value outside _names.DET_VALUES is refused by name (ActivationError: the NOT ACTIVE line, exit 3), never read as 0."""
+    """Return the E1_OPT_DET level, rejecting any value but 0 or 1."""
     environ = os.environ if environ is None else environ
     v = (environ.get(ENV_DET) or "0").strip()
     if v not in DET_VALUES:
-        raise ActivationError(f"{ENV_DET}={v!r}: 0 or 1 only")
+        raise ActivationError(f"{ENV_DET} must be 0 or 1, got {v!r}")
     return int(v)
 
 
@@ -382,7 +584,7 @@ def status() -> dict:
 
 
 def _instances_exist() -> List[str]:
-    """Names of the upstream classes that already have live instances (gc scan; only for modules already imported)."""
+    """Return names of E1 classes that already have live instances."""
     found = []
     for modname, cls in (("E1.predictor", "E1Predictor"), ("E1.scorer", "E1Scorer")):
         m = sys.modules.get(modname)
@@ -396,18 +598,34 @@ def _instances_exist() -> List[str]:
     return found
 
 
-def activate(mode: Optional[str], variant: Optional[str] = None, *, strict: bool = False, trigger: Optional[str] = None,
-             arm: bool = False, dry_run: bool = False, route: Optional[str] = None, hash_weights: bool = True,
-             extra: Optional[dict] = None, quiet: bool = False) -> dict:
-    """Resolve, gate and report; arm the constructor wrap on request (the env / API route). See the module docstring.
-    Returns the activation report and prints its ONE line (unless quiet)."""
+def activate(
+    mode: Optional[str],
+    variant: Optional[str] = None,
+    *,
+    strict: bool = False,
+    trigger: Optional[str] = None,
+    arm: bool = False,
+    dry_run: bool = False,
+    route: Optional[str] = None,
+    hash_weights: bool = True,
+    extra: Optional[dict] = None,
+    quiet: bool = False,
+) -> dict:
+    """Check a mode, print its status line, and optionally wrap the E1 constructors."""
     global _REPORT
-    if _REPORT is not None and not dry_run:
+    if _REPORT is not None and not dry_run and _REPORT.get("own_weights") != (extra or {}).get("own_weights"):
+        _REPORT = None  # That report is about other weights.
+    adds_a_size = variant and _REPORT and not _REPORT.get("variant") and _REPORT.get("mode") == modes.check_mode(mode)
+    if _REPORT is not None and not dry_run and not adds_a_size:
         same = _REPORT.get("mode") == modes.check_mode(mode) and (variant is None or _REPORT.get("variant") == variant)
         if same:
             return dict(_REPORT)
-        rep = dict(_REPORT, active=False, reason=f"already activated in this process as mode={_REPORT.get('mode')} variant={_REPORT.get('variant')}; "
-                   f"a different mode or variant is refused")
+        rep = dict(
+            _REPORT,
+            active=False,
+            reason=f"already activated in this process as mode={_REPORT.get('mode')} variant={_REPORT.get('variant')}. "
+            f"Start a new process to change the mode or variant",
+        )
         if not quiet:
             report.emit(report.not_active_line(rep["reason"]))
         if strict:
@@ -416,12 +634,30 @@ def activate(mode: Optional[str], variant: Optional[str] = None, *, strict: bool
     t0 = time.perf_counter()
     try:
         det_now, det_error = det_level(), None
-    except ActivationError as e:                        # E1_OPT_DET outside 0|1: refused by name through the printed line (never silent)
+    except ActivationError as e:
         det_now, det_error = None, str(e)
-    rep = {"active": False, "mode": None, "variant": variant, "kit": None, "kit_mode": None, "gpu": None, "stack_key": None,
-           "package_version": PACKAGE_VERSION, "reason": None, "route": route or ("env" if trigger else "api"), "trigger": trigger,
-           "det": det_now, "dry_run": bool(dry_run), "would_refuse": None, "pins": None, "versions": None, "paths": paths(),
-           "e1_opt_env": os.environ.get(ENV), "e1_variant_env": os.environ.get(ENV_VARIANT), "python": platform.python_version()}
+    rep = {
+        "active": False,
+        "mode": None,
+        "variant": variant,
+        "kit": None,
+        "kit_mode": None,
+        "gpu": None,
+        "stack_key": None,
+        "package_version": PACKAGE_VERSION,
+        "reason": None,
+        "route": route or ("env" if trigger else "api"),
+        "trigger": trigger,
+        "det": det_now,
+        "dry_run": bool(dry_run),
+        "would_refuse": None,
+        "pins": None,
+        "versions": None,
+        "paths": paths(),
+        "e1_opt_env": os.environ.get(ENV),
+        "e1_variant_env": os.environ.get(ENV_VARIANT),
+        "python": platform.python_version(),
+    }
     if extra:
         rep.update(extra)
 
@@ -460,35 +696,73 @@ def activate(mode: Optional[str], variant: Optional[str] = None, *, strict: bool
     try:
         pins = load_pins()
     except Exception as e:  # noqa: BLE001
-        return finish(f"kit missing: {e}")
+        return finish(f"kit files are missing: {e}")
     try:
         v = _effective_variant(variant, pins)
     except ValueError as e:
         return finish(str(e))
-    if v is None:
-        return finish(f"no variant: pass variant= ({'|'.join(registry.variants(pins))}) or set {ENV_VARIANT}")
+    if v is None and not arm:
+        return finish(f"no variant given. Pass one ({'|'.join(registry.variants(pins))}) or set {ENV_VARIANT}")
     rep["variant"] = v
-    rep["checkpoint"] = registry.checkpoint(v, pins)
-    g = gates(v, need_gpu=True, hash_weights=hash_weights)
+    rep["checkpoint"] = v and registry.checkpoint(v, pins)
+    # A program may load weights of its own, so it needs neither a size nor the original weights.
+    own = rep.get("own_weights") or arm and not (v and os.path.lexists(registry.snapshot_dir(v, pins)))
+    g = gates(None if own else v, need_gpu=True, hash_weights=hash_weights)
+    if arm and own and not quiet:
+        report.emit(f"{report.PREFIX} NOTE: No installed size was named, so no weights were checked.", sys.stderr)
+    for size in pins.WEIGHTS if arm and own else ():
+        _gate("folder", lambda: check_folder(pins, size), g["checks"], g["refusals"], "weights")
     rep["pins"] = {k: c for k, c in g["checks"].items()}
     rep["versions"] = g["versions"]
     rep["gpu"] = g["gpu"]
-    rep["card"] = g["card"]["class"] or ("untested" if g["gpu"] else None)   # the tested class, or the word: the notes say which card
+    rep["card"] = g["card"]["class"] or ("untested" if g["gpu"] else None)
     rep["mib"] = (g["gpu"] or {}).get("mib")
     rep["sm"] = (g["gpu"] or {}).get("sm")
     rep["stack_key"] = stack_key(g["gpu"], g["versions"])
-    rep["pins_ok"] = not g["refusals"] and not [n for n in g["notes"] if n not in (g["card"].get("notes") or [])]   # the pins word: the stock / stack / kernel notes; the card's notes ride notes= alone
-    rep["pins_summary"] = "ok" if rep["pins_ok"] else ("drift" if not g["refusals"] else "refused")   # drift: something of this host is off its pin — named on the line (pins=drift, notes=), the run proceeds
+    rep["pins_ok"] = not g["refusals"] and not [n for n in g["notes"] if n not in (g["card"].get("notes") or [])]
+    rep["pins_summary"] = "ok" if rep["pins_ok"] else ("drift" if not g["refusals"] else "refused")
     rep["notes"] = list(g["notes"])
     rep["pins"] = {"checks": g["checks"], "refusals": g["refusals"], "notes": g["notes"]}
+    if arm and "E1.tools.score" in sys.orig_argv:
+        from .cli import warn_of_repeated_headers
+
+        warn_of_repeated_headers(sys.argv)
+    if int((g["versions"]["transformers"] or "0").split(".")[0]) >= 5:
+        report.warn_twice(
+            f"E1 doesn't load properly under transformers {g['versions']['transformers']}, so results can be wrong in "
+            f"every mode. Install transformers=={pins.STACK['transformers']}."
+        )
+    if re.match(r" *0*\d\d?(\D|$)", os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "")):
+        report.emit(
+            f"{report.PREFIX} WARNING: CUDA_MPS_ACTIVE_THREAD_PERCENTAGE is below 100, so on an H100 or H200 results "
+            "can be wrong with no error. On those GPUs, request a whole GPU.",
+            sys.stderr,
+        )
     wrec = (g["checks"].get("weights") or {}).get("detail")
     if not quiet and isinstance(wrec, dict) and wrec.get("word"):
-        report.emit(report.weights_line(wrec, pins), sys.stderr)   # the digest worded against the pin, on stderr: either word runs, the line says which
+        report.emit(report.weights_line(wrec, pins), sys.stderr)
+        report.emit(
+            f"{report.PREFIX} NOTE: That check covers only the cached model.safetensors and "
+            f"config.json{', not what your program loads' if arm else ''}.",
+            sys.stderr,
+        )
+    for pin in pins.WEIGHTS.values() if arm else ():
+        if read_ref(kernel_cache_roots()[-1], pin["repo"]) not in (None, pin["rev"]):
+            report.emit(
+                f"{report.PREFIX} WARNING: In this cache, the name {pin['repo']} doesn't mean the checked weights.",
+                sys.stderr,
+            )
+    if arm and g["refusals"] == [g["card"]["reason"]]:
+        g["refusals"].clear()
+        report.emit(
+            f"{report.PREFIX} WARNING: No GPU was found, so the original E1 runs on the CPU, which is slow "
+            "and needs USE_FLASH_ATTN=0.",
+            sys.stderr,
+        )
     if g["refusals"]:
-        return finish("; ".join(g["refusals"]))                    # every failed gate by name, in gate order
+        return finish("; ".join(g["refusals"]))
     if m == "off":
         return finish(report.OFF_REASON, active=False)
-    # exact: the kit applies at construction; the wrap is armed here (the command line's child arms it through the E1_OPT autoload)
     if arm and not dry_run:
         if _ARMED["done"]:
             pass
@@ -497,28 +771,30 @@ def activate(mode: Optional[str], variant: Optional[str] = None, *, strict: bool
                 kit_on_sys_path()
                 kit = importlib.import_module(KIT_MODULE)
             except Exception as e:  # noqa: BLE001
-                return finish(f"kit missing: cannot import the kit package from {forward_root()}: {type(e).__name__}: {e}")
+                return finish(f"can't import the kit from {forward_root()}: {type(e).__name__}: {e}")
             try:
                 applied = bool(getattr(kit, "_state", {}).get("applied"))
             except Exception:  # noqa: BLE001
                 applied = False
             if applied:
-                return finish("late activation refused: the kit reports itself already applied in this process")
+                return finish("the optimizations were already applied in this process")
             live = _instances_exist()
             if live:
-                return finish(f"late activation refused: {','.join(live)} instance(s) already exist in this process (a model served before activation)")
+                return finish(f"enable the kit before creating a predictor or scorer (found {','.join(live)})")
             try:
                 _arm(rep, v)
             except Exception as e:  # noqa: BLE001
-                return finish(f"cannot arm the constructor wrap: {type(e).__name__}: {e}")
+                return finish(f"can't set up the optimizations: {type(e).__name__}: {e}")
     return finish(None, active=True)
 
 
-# ------------------------------------------------------------------------------------------------- the wrap (env / API route)
 def _refuse_det_env(missing: list) -> None:
-    """E1_OPT_DET=1 with a recipe environment entry absent or at another value: refuse by name (the line, the report, ActivationError)."""
-    reason = "det=1 but the recipe's environment is not in force: " + ", ".join(f"{k}={v!r} (want {w!r})" for k, v, w in missing) + \
-             " — export them before the interpreter starts (the autoload does when E1_OPT_DET=1 is set at start), or run with E1_OPT_DET=0"
+    reason = (
+        "deterministic runs need other environment settings: "
+        + ", ".join(f"{k}={v!r} (expected {w!r})" for k, v, w in missing)
+        + ". Export them before starting Python (or export E1_OPT and E1_OPT_DET=1, which sets them), "
+        "or run with E1_OPT_DET=0"
+    )
     report.emit(report.not_active_line(reason))
     if _REPORT is not None:
         _REPORT["active"] = False
@@ -527,24 +803,49 @@ def _refuse_det_env(missing: list) -> None:
 
 
 def apply_kit_once(model, variant: str, rep: Optional[dict] = None, det: Optional[bool] = None) -> Optional[dict]:
-    """The kit's `apply(model, size=variant)`; once per process (one model per process: the kit refuses a second apply itself).
-    Returns the kit's record (None when already applied). The kit prints its own KIT / LEVER lines. `det`: None = the E1_OPT_DET switch,
-    False = never (True applies the recipe's torch switches before the kit, det.py)."""
+    """Apply the kit to `model` once per process.
+
+    Returns the kit's record, or None if already applied or if the kit declines `model`.
+    """
+    width = getattr(getattr(model, "config", None), "hidden_size", None)
+    named = variant  # The program may have loaded another size than it named.
+    variant = next(
+        (size for size, pin in load_pins().WEIGHTS.items() if pin["hidden_size"] == width), variant or "600m"
+    )
+    if _ARMED.setdefault("size", variant) != variant:
+        sys.modules[KIT_MODULE].pin_another_size(_ARMED["size"], variant)
     if _ARMED["applied"] is not None:
         return None
     kit_on_sys_path()
     kit = importlib.import_module(KIT_MODULE)
     use_det = bool(det_level() if det is None else det)
-    if use_det:
+    _ARMED["given"] = True
+    if use_det and not _ARMED.get("seeded"):
         from . import det as _det
+
         _pins = load_pins()
-        missing = _det.env_missing(_pins, 1)             # the recipe's environment entries (CUBLAS_WORKSPACE_CONFIG, the numpy / OpenBLAS entries) must already
-        if missing:                                      # be in force: exported at interpreter start by the autoload (_autoload._export_recipe_env) or by the
-            _refuse_det_env(missing)                     # caller — a det=1 run that is not the recipe does not run: NOT ACTIVE naming the variables, exit 3
-        _det.apply_torch(_pins)                          # then the torch switches, before the pin / any forward
-    rec = kit.apply(model, size=variant, det=use_det)
+        # Deterministic mode needs its environment variables set before NumPy or torch is imported.
+        missing = _det.env_missing(_pins, 1)
+        if missing:
+            _refuse_det_env(missing)
+        _det.apply_torch(_pins)  # Apply PyTorch's deterministic settings before the kit and before any forward pass.
+    declined = hasattr(kit, "declines") and kit.declines(model, variant, use_det)
+    rec = None if declined else kit.apply(model, size=variant, det=use_det)
+    if named != variant:  # The program may still call another size directly.
+        for size in load_pins().WEIGHTS:
+            kit.pin_another_size(variant, size)
+    if declined:
+        _ARMED["declined"] = True
+        _ARMED["seeded"] = use_det or _ARMED.get("seeded")
+        return None
     _ARMED["applied"] = rec
-    applied = {"kit": (rec or {}).get("kit"), "mode": (rec or {}).get("mode"), "size": (rec or {}).get("size"), "levers_on": (rec or {}).get("n_on"), "lines": (rec or {}).get("lines")}
+    applied = {
+        "kit": (rec or {}).get("kit"),
+        "mode": (rec or {}).get("mode"),
+        "size": (rec or {}).get("size"),
+        "levers_on": (rec or {}).get("n_on"),
+        "lines": (rec or {}).get("lines"),
+    }
     if rep is not None:
         rep["applied"] = applied
     if _REPORT is not None:
@@ -560,12 +861,17 @@ def _wrap_init(cls, variant: str, rep: dict, name: str) -> None:
     def __init__(self, model, *args, **kwargs):
         try:
             apply_kit_once(model, variant, rep, det=rep.get("det") if rep.get("child") else None)
-        except ActivationError:                          # refused by name (the NOT ACTIVE line is printed): the process stops here, exit 3, never stock
+        except ActivationError:
             sys.exit(3)
-        except Exception as e:  # noqa: BLE001 — a lever of the mode's set cannot run here: the MODE refuses by name (a mode is all of its levers), never a subset under its name, never stock
-            report.emit(report.not_active_line(f"the kit refused at {name} construction: {type(e).__name__}: {e}"))
+        except Exception as e:  # noqa: BLE001  # Exit rather than fall back to upstream or run a partially applied kit.
+            report.emit(
+                report.not_active_line(
+                    f"couldn't apply the optimizations while creating {name}: {type(e).__name__}: {e}"
+                )
+            )
             sys.exit(3)
         orig(self, model, *args, **kwargs)
+
     __init__._e1_opt_wrapped = True
     __init__.__wrapped__ = orig
     _ARMED["orig"][name] = (cls, orig)
@@ -573,38 +879,68 @@ def _wrap_init(cls, variant: str, rep: dict, name: str) -> None:
 
 
 def arm(mode: str, variant: str, det: Optional[bool] = None) -> dict:
-    """Arm the constructors WITHOUT the gates or the line — for the command line's child (kit_score.py), whose parent ran the gates and
-    printed the ACTIVE line: the kit tree on sys.path, E1Predictor / E1Scorer wrapped so the kit applies once at the first construction
-    (`det`: the recipe's torch switches before the kit; None = the E1_OPT_DET switch). Returns the child's report dict."""
+    """Patch E1 without running the checks or printing the status line.
+
+    Meant for the CLI child process, whose parent has already run the checks.
+    """
     kit_on_sys_path()
-    rep = {"mode": modes.check_mode(mode), "variant": variant, "kit_mode": modes.entry(mode).kit_mode, "det": det, "child": True}
+    rep = {
+        "mode": modes.check_mode(mode),
+        "variant": variant,
+        "kit_mode": modes.entry(mode).kit_mode,
+        "det": det,
+        "child": True,
+    }
     if not _ARMED["done"]:
         _arm(rep, variant)
     return rep
 
 
+def _warn_of_an_early_call() -> None:
+    """Warn if E1 is called before the kit receives a model."""
+    base, first = getattr(sys.modules.get("E1.modeling"), "E1PreTrainedModel", None), iter([True])
+
+    def first_call(self, *args, **kwargs):
+        if next(first, False):  # Only the first call gets True, even when several threads call at once.
+            if vars(base).get("__call__") is first_call:
+                del base.__call__
+            if not _ARMED.get("given"):
+                report.emit(
+                    f"{report.PREFIX} WARNING: SPEED-UP OFF: all optimizations: the model was called before they were "
+                    "applied. Create an E1Predictor or E1Scorer with the model, or call e1_opt.apply(model).",
+                    sys.stderr,
+                )
+        return super(base, self).__call__(*args, **kwargs)
+
+    if base and "__call__" not in vars(base):
+        base.__call__ = first_call
+
+
 def _arm(rep: dict, variant: str) -> None:
-    """Wrap E1Predictor.__init__ (the class the kit applies at; E1Scorer builds one) and E1Scorer.__init__ when its module is already
-    imported; the first construction applies the kit once. The KERNELS proof (accel.py) is armed first, innermost: it reads what the
-    process bound after the kit has applied and the constructor returned and prints `[e1-opt exact] KERNELS route=exact ...` — an
-    accelerator that fell back named by its word and the mode's refusal by name (exit 3)."""
+    """Wrap the E1 constructors so that the first construction applies the kit."""
+    use_own_login()
+    use_own_kernel()
     P = importlib.import_module("E1.predictor")
-    from . import accel
-    accel.install(rep["mode"], rep["mode"], load_pins())   # innermost wrap: fires after the kit-applying wrap below has run
+    from . import accel, det
+
+    det.warm_cpu_cosine()
+    accel.install(rep["mode"], rep["mode"], load_pins())  # `accel` runs its check after the kit is applied.
     _wrap_init(P.E1Predictor, variant, rep, "E1Predictor")
     S = sys.modules.get("E1.scorer")
     if S is not None and hasattr(S, "E1Scorer"):
         _wrap_init(S.E1Scorer, variant, rep, "E1Scorer")
+    _warn_of_an_early_call()
     _ARMED["done"] = True
     rep["armed"] = sorted(_ARMED["orig"])
 
 
 def _reset_for_tests() -> None:
-    """Undo the process-global state (tests only): this module's wraps, then the KERNELS proof's (armed inside them)."""
     global _REPORT
     for name, (cls, orig) in list(_ARMED["orig"].items()):
         cls.__init__ = orig
+    _ARMED.clear()
     _ARMED.update({"done": False, "applied": None, "orig": {}})
     _REPORT = None
     from . import accel
+
     accel._reset_for_tests()

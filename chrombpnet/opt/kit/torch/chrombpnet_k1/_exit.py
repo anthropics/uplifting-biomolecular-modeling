@@ -1,22 +1,28 @@
-"""chrombpnet_k1._exit — exit_fast(): leave the process with os._exit(0) once EVERY output and the stamp are on disk (re-opened, non-empty and
-fsync'd here). What it skips is the interpreter's teardown of a multi-GB process — object GC, CUDA context destruction, shared-library unload —
-which is pure wall time after the results are durable. The call belongs ONLY on the all-outputs-written success path, as the caller's last
-statement; every failure path (an excepthook, a writer-join sentinel, any non-zero rc) reaches the shell exactly as without it.
-K1_EXIT_TEARDOWN=1 keeps the interpreter's normal exit (a debug arm, not a tuning knob)."""
-import os, sys, json
+"""Exit fast once all outputs are on disk."""
+
+import errno, os, sys, json
+
 
 def exit_fast(stamp_path, outputs=(), env="K1_EXIT_TEARDOWN"):
-    """Checks first: the stamp parses as JSON from disk; every path in `outputs` (and the stamp) exists, is non-empty and is fsync'd through a
-    read-only descriptor, so the data is durable before the exit. Then: env == '1' -> print and return 'teardown' (the interpreter exits
-    normally); else flush stdout/stderr and os._exit(0). A missing, empty or truncated file RAISES (the process then leaves through the
-    caller's error path with rc != 0, never through _exit)."""
-    with open(stamp_path) as f: json.load(f)                                       # a truncated stamp raises here (JSONDecodeError)
+    """Check and fsync outputs, then call os._exit(0) unless the variable named by `env` is "1".
+
+    Call only at the end of a successful run.
+    """
+    with open(stamp_path) as f:
+        json.load(f)  # Raises if the file at `stamp_path` is truncated or not valid JSON.
     for p in list(outputs) + [stamp_path]:
-        if not os.path.isfile(p) or os.path.getsize(p) == 0: raise RuntimeError(f"[chrombpnet_k1] exit_fast: output missing or empty before the exit: {p}")
+        if not os.path.isfile(p) or os.path.getsize(p) == 0:
+            raise RuntimeError(f"[chrombpnet_k1] An output file is missing or empty: {p}")
         fd = os.open(p, os.O_RDONLY)
-        try: os.fsync(fd)
-        finally: os.close(fd)
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+                raise  # Some file systems have no fsync.
+        finally:
+            os.close(fd)
     if os.environ.get(env, "0") == "1":
-        print(f"[chrombpnet_k1] exit: interpreter teardown kept ({env}=1; debug arm)", flush=True); return "teardown"
-    sys.stdout.flush(); sys.stderr.flush()
+        return "teardown"
+    sys.stdout.flush()
+    sys.stderr.flush()
     os._exit(0)

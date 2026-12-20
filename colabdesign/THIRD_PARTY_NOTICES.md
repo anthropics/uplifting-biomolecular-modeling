@@ -3,7 +3,7 @@
 This kit carries two upstream source archives under `stock/` (members unmodified; the BindCraft archive without its two prebuilt
 executables, see *BindCraft* below) with reference copies under `stock/src/`, imports BindCraft's
 design step from them at run time, and re-expresses parts of ColabDesign and of the AlphaFold 2 model code it contains inside the kit
-package `opt/colabdesign_opt/`. Every third-party component involved is listed below with the files concerned and the place where its
+package `opt/colabdesign_opt/`. Third-party components are listed below with the files concerned and the place where each
 verbatim licence text sits in this tree (`third_party_licenses/`). The vendored copies under `stock/` are never edited; licence texts
 that are missing inside an upstream archive are supplied beside it here, not inserted into it. No AlphaFold parameters are included in
 this tree or in the container images built from it: `run.sh install --weights DIR` fetches the five AlphaFold-Multimer v3 parameter
@@ -23,7 +23,9 @@ files into `DIR/params/` (their terms: STOCK.md, Licences). The shared library's
 | `stock/colabdesign-e31a56fe.tar.gz` | `git archive` of `colabdesign/ setup.py LICENSE.txt README.md` at the pinned commit, carried unmodified |
 | `stock/src/LICENSE.txt`, `stock/src/README.md`, `stock/src/setup.py`, `stock/src/colabdesign/**` | unmodified copies of archive members, carried for reading and for the pin check's digests |
 | `opt/colabdesign_opt/hoist_prev.py` | restates the recycle loop of upstream `colabdesign/af/design.py` (`_af_design._recycle` and `run`) with the recycle-0 input built on the device; installed over the class at run time under a kit mode |
-| `opt/colabdesign_opt/nosub.py`, `nosub_fn.py`, `lowercache.py`, `kernels/*.py`, `pallas.py`, `txla.py` | wrap or rebind ColabDesign functions and haiku module classes at run time (sub-batching rule, model build, attention / triangle-multiplication / Transition / LayerNorm / outer-product-mean call sites); no ColabDesign source file is copied into `opt/` |
+| `opt/colabdesign_opt/nosub.py`, `nosub_fn.py`, `lowercache.py`, `kernels/*.py`, `pallas.py`, `txla.py` | wrap or rebind ColabDesign functions and haiku module classes at run time (sub-batching rule, model build, attention / triangle-multiplication / Transition / LayerNorm / outer-product-mean call sites); `pallas.py` also restates how `colabdesign/af/model.py` calls a callback |
+| `opt/colabdesign_opt/tests/recipe.py` | a stand-in for the design model, for the tests: it bears the method names and signatures of upstream `colabdesign/af/design.py` and restates about a dozen of its lines |
+| `opt/colabdesign_opt/tests/stubsite/colabdesign/af/prep.py` | restates `_prep_model` of upstream `colabdesign/af/prep.py`, for the tests |
 
 ## AlphaFold 2 model code (inside ColabDesign, `colabdesign/af/alphafold/**`)
 
@@ -36,7 +38,7 @@ files into `DIR/params/` (their terms: STOCK.md, Licences). The shared library's
 | Kit file | Relation to the upstream code |
 |---|---|
 | `stock/colabdesign-e31a56fe.tar.gz` (members `colabdesign/af/alphafold/**`), `stock/src/colabdesign/af/alphafold/model/modules.py` | unmodified upstream files as released inside ColabDesign |
-| `opt/colabdesign_opt/kernels/trimul_fused.py`, `kernels/triatt_lever.py`, `kernels/proj_attn.py`, `kernels/layers_ln.py`, `kernels/layers_opm.py`, `kernels/layers_transition.py`, `pallas.py`, `txla.py` | re-express the arithmetic of the AlphaFold 2 modules `Attention`, `TriangleMultiplication`, `Transition`, `LayerNorm` and `OuterProductMean` for fused execution and hand the calls to the shared library's kernels (`common/opt_core/opt_core/kernels/pallas*`, `triattn_xla`, each with its own NOTICE); no AlphaFold source file is copied into `opt/` |
+| `opt/colabdesign_opt/kernels/trimul_fused.py`, `kernels/triatt_lever.py`, `kernels/proj_attn.py`, `kernels/layers_ln.py`, `kernels/layers_opm.py` with `tests/test_layers_opm.py`, `kernels/layers_transition.py`, `pallas.py`, `txla.py` | re-express the arithmetic of the AlphaFold 2 modules `Attention`, `TriangleMultiplication`, `Transition`, `LayerNorm` and `OuterProductMean` for fused execution and hand the calls to the shared library's kernels (`common/opt_core/opt_core/kernels/pallas*`, `triattn_xla`, each with its own NOTICE) |
 
 ## ESM — MSA Transformer modules (inside ColabDesign, `colabdesign/esm_msa/*`)
 
@@ -53,7 +55,7 @@ files into `DIR/params/` (their terms: STOCK.md, Licences). The shared library's
 
 - The carried upstream archive `stock/colabdesign-e31a56fe.tar.gz` contains 8 ProteinMPNN parameter files (`colabdesign/mpnn/weights/*.pkl`
   and `colabdesign/mpnn/weights_soluble/*.pkl`) as released by ColabDesign, together with ColabDesign's own `colabdesign/af/weights/template_dgram_head.npy`;
-  the same files are present wherever the pinned ColabDesign package is installed (route A/B images, route C environments)
+  the same files are present wherever the pinned ColabDesign package is installed
 - Upstream: https://github.com/dauparas/ProteinMPNN
 - Licence: MIT License
 - Copyright line, exactly as printed in the upstream `LICENSE`: `Copyright (c) 2022 Justas Dauparas`
@@ -83,7 +85,7 @@ files into `DIR/params/` (their terms: STOCK.md, Licences). The shared library's
 |---|---|
 | `stock/bindcraft-efb5bfeb.tar.gz` | `git archive` of the pinned commit without the two prebuilt executables named below (recipe and omission in `stock/PINS.json`); every other member unmodified |
 | `stock/src/bindcraft/**` | unmodified copies of the archive members that make up the design step (`functions/*.py`, settings files, `example/PDL1.pdb`, `LICENSE`) |
-| `opt/colabdesign_opt/bindcraft.py`, `driver.py`, `settings.py` | import and call BindCraft's `binder_hallucination` and its settings files from `stock/src/bindcraft/` at run time; `pyrosetta_utils` is replaced by a module that refuses by name; no BindCraft source is copied into `opt/` |
+| `opt/colabdesign_opt/bindcraft.py`, `driver.py`, `settings.py` | import and call BindCraft's `binder_hallucination` and its settings files from `stock/src/bindcraft/` at run time; `pyrosetta_utils` is replaced by a module that refuses by name |
 
 Executables in BindCraft's repository: BindCraft distributes two prebuilt third-party programs, `functions/dssp` (DSSP, secondary-structure
 assignment) and `functions/DAlphaBall.gcc`, whose licences its repository does not state. Neither is redistributed by this kit: the archive
@@ -106,7 +108,7 @@ Outside `stock/` the kit carries no data file. The data-carrying members of the 
 | archive members `colabdesign/mpnn/weights/*.pkl`, `colabdesign/mpnn/weights_soluble/*.pkl` (8 files) | ProteinMPNN parameter files as released by ColabDesign | section *ProteinMPNN parameters* above (MIT) |
 | archive member `colabdesign/af/weights/template_dgram_head.npy` | see the section above | ColabDesign's licence notice |
 
-No AlphaFold parameters, sequence databases or alignments are in this tree.
+No AlphaFold parameters, sequence databases or alignments are in this kit.
 
 ## Prebuilt binaries the kit binds (shared library, `common/opt_core/opt_core/kernels/triattn_xla/bin/**`)
 
@@ -115,10 +117,9 @@ member by member in `common/opt_core/opt_core/kernels/triattn_xla/NOTICE`. Third
 
 | Binary | Built against | Licence · copyright line as printed upstream | Text in this tree |
 |---|---|---|---|
-| `bin/cuda/sm_90a/libtriattn_m1_xla.so` | NVIDIA CUTLASS headers (release 4.7.1); its source `fa3_utils.h` carries portions adapted from FlashAttention-3 (`hopper/utils.h`, `hopper/softmax.h`) | CUTLASS: BSD-3-Clause, `Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.` · FlashAttention: BSD-3-Clause, `Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.` (the adapted header itself reads `Copyright (c) 2024, Tri Dao.`) | `third_party_licenses/NVIDIA-CUTLASS.LICENSE.txt`, `third_party_licenses/Dao-AILab-flash-attention.LICENSE.txt` |
+| `bin/cuda/sm_90a/libtriattn_m1_xla.so` | NVIDIA CUTLASS headers (release 4.2.0); its source `fa3_utils.h` carries portions adapted from FlashAttention-3 (`hopper/utils.h`, `hopper/softmax.h`) | CUTLASS: BSD-3-Clause, `Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.` · FlashAttention: BSD-3-Clause, `Copyright (c) 2022, the respective contributors, as shown by the AUTHORS file.` (the adapted header itself reads `Copyright (c) 2024, Tri Dao.`) | `third_party_licenses/NVIDIA-CUTLASS.LICENSE.txt`, `third_party_licenses/Dao-AILab-flash-attention.LICENSE.txt` |
 | `bin/cuda/sm_90a/*.so`, `bin/cuda/sm_80/libtriattn_sm80_xla.so` | NVIDIA CUDA Toolkit (nvcc; CUDA runtime linked statically) | NVIDIA CUDA Toolkit EULA (reference only; no text carried) | — |
 | `bin/launcher/ffi-*/libtriattn_xla_launch.so` | jaxlib XLA FFI headers | Apache License, Version 2.0 (the JAX / XLA projects) | `third_party_licenses/AlphaFold.Apache-2.0.txt` is the same licence text |
-| `bin/k2b/sm_*/*.cubin` | machine code produced by the Triton compiler and NVIDIA ptxas from the shared library's own kernel source | Triton: MIT License (compiler; no Triton source or binary is carried) | — |
+| `bin/k2b/sm_*/*.cubin` | machine code produced by the Triton compiler and NVIDIA ptxas from the shared library's kernel source | Triton: MIT License (compiler) | — |
 
-The BSD-3-Clause texts above accompany the binary redistribution as their clause 2 requires; no CUTLASS or FlashAttention source file is
-carried in this kit.
+The BSD-3-Clause texts above accompany the binary redistribution as their clause 2 requires.

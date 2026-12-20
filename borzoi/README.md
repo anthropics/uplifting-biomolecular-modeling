@@ -1,144 +1,84 @@
-# Borzoi — optimization kit
+# Borzoi
 
-Drop-in modes that make stock Borzoi variant scoring faster: `borzoi_sad.py` from calico/borzoi @ `5c93582` on
-calico/baskerville @ `544073b`, TensorFlow 2.15. You call `borzoi_sad.py` exactly as before; the kit adds a `--mode`:
-
-- `off` — stock Borzoi, exactly as released ('stock' below always means this unmodified upstream release).
-- `exact` — identical outputs, faster. **The default.**
-
-No `fast` or `big` mode ships: Borzoi scores a fixed 524,288-bp window on one GPU.
-
-What each optimization changes: `CHANGES.md`. Exact versions, the pinned software stack and all variables: `STOCK.md`.
-How the three setup routes (A — Docker, B — Apptainer, C — Python venv) work in general: the top-level `README.md`.
-
-**At a glance** (H100 80 GB vs stock): `exact` identical outputs, faster than stock.
+This kit speeds up the TensorFlow version of [Borzoi](https://github.com/calico/borzoi), Calico's model for predicting RNA-seq coverage and other genomic tracks from DNA. It scores variants with the original weights and file formats. In [our September 2026 benchmarks](https://doi.org/10.64898/2026.11.29.770035) on an H100, the model ran about 1.8× faster than the original, not counting startup and most data handling. Calico's newer PyTorch version can be faster than this kit.
 
 ## Setup
 
-Pick ONE way to get the pinned stack — stock Borzoi and everything it needs (the 'Stack' section of `STOCK.md` lists
-every pin): **A — Docker**, **B — Apptainer**, or **C — a Python venv on your own host**.
+You need Linux, [Docker](../INSTALL.md#docker), and an NVIDIA GPU with driver 535 or newer. You can also [install without Docker](STOCK.md#install-without-docker).
 
-Every route needs:
-
-- an x86_64 Linux host whose NVIDIA driver runs CUDA 12.2;
-- a host directory for the weights and the genome, written `<weights dir>` in the blocks. It must be writable, because
-  pysam writes the genome's `.fai` index beside the genome on first use (the weights are only read). Under A and B it is
-  mounted at `/weights`; under C use its own path wherever the blocks say `/weights`.
-
-Route C additionally needs `bedtools` and the two upstream checkouts at their pins, with `BORZOI_DIR` and `PATH` set as
-the second block shows; STOCK.md's Stack section is the complete recipe for all of it.
-
-Type the first block from the directory that holds `borzoi/`:
+From the top of this repository, build the image and download the human genome (3 GB):
 
 ```bash
-# first, on the host: make the weights directory and fetch upstream's genome into it (about three gigabytes; pysam adds hg38.ml.fa.fai beside it on first use)
-mkdir -p <weights dir>                      # any host path you choose; it stands for that path below
-curl -L https://storage.googleapis.com/seqnn-share/helper/dependencies/hg38.ml.fa.gz | gunzip -c > <weights dir>/hg38.ml.fa
-# A — Docker (recommended: carries the whole pinned stack, stock and this kit)
 docker build -f borzoi/environment/Dockerfile -t borzoi-kit:dev .
-docker run --rm -it --gpus all -w /kit -v <weights dir>:/weights -v $PWD/out:/kit/borzoi/out borzoi-kit:dev bash   # a shell in /kit; out/ = $PWD/out on the host
-# B — Apptainer (the whole Setup for B): build the .sif once where Docker runs (converts A's image); the cluster then needs only Apptainer
-apptainer build borzoi-kit.sif borzoi/environment/apptainer.def
-mkdir -p out; kit() { apptainer run --nv --bind <weights dir>:/weights --bind "$PWD/out":/kit/borzoi/out borzoi-kit.sif "$@"; }   # kit = B's ./run.sh · other cards: --config a100|h200
-kit install --weights /weights              # /weights: f0/model0_best.h5 fetched if absent or checked
-kit check --config h100                     # each Run line alike: kit sad …; out/… = ./out here
-# C — instead of A or B, on your own host (venv): STOCK.md §Stack is the complete recipe
+mkdir -p ~/weights/borzoi inputs out
+curl -L https://storage.googleapis.com/seqnn-share/helper/dependencies/hg38.ml.fa.gz | gunzip -c > ~/weights/borzoi/hg38.ml.fa
 ```
 
-Route B (Apptainer) is complete at this point; its Run lines are the same commands typed as `kit <command> …` on the
-host, with `BORZOI_DIR` unset there. Under **A** you are now in the container shell, which opens in `/kit`. Under **C**
-you are in your activated environment, in the directory holding `borzoi/` (STOCK.md's Stack section stops before
-`install`, so type the whole block). Run:
+Open a shell in the image, which sets Borzoi's [variables](STOCK.md#variables). Save results in `out/`, or they are deleted when you exit.
 
 ```bash
-[ -f run.sh ] || cd borzoi                  # from the dir above; a no-op once inside the kit dir
-mkdir -p out                                # stock creates the -o dirs non-recursively
-export BORZOI_DIR="${BORZOI_DIR:-$HOME/src/borzoi}"; export PATH="$BORZOI_DIR/src/scripts:$PATH"   # A: image preset wins · C: §Stack's checkout
-bash run.sh install --weights /weights         # + pin check; model0_best.h5 fetched if absent or checked
-bash run.sh check --config h100                # dry run: one DRY-RUN line + the lever list, rc 0
+docker run --rm -it --gpus all \
+  -v "$HOME/weights/borzoi":/weights -v borzoi-nv:/root/.nv \
+  -v "$PWD/inputs":/kit/borzoi/inputs -v "$PWD/out":/kit/borzoi/out \
+  borzoi-kit:dev bash
 ```
 
-What the blocks assume:
+In that shell, download the human model (0.7 GB). After this, the kit runs offline.
 
-- **Weights and genome.** No variable names the weights: the weights file, the genome and the targets file are the stock
-  command's own arguments (STOCK.md's Variables section lists the optional variables). `install --weights /weights`
-  fetches `f0/model0_best.h5` into the weights directory if it is absent, else checks it.
-- **Outputs under A and B.** `out/…` in the Run commands is `$PWD/out` on the host (A mounts it; B's `kit` binds `./out`).
-- **Route C with an existing install.** `install` refuses (exit 3) an upstream install whose files differ from the pins,
-  and only reports another Python or package version (STOCK.md, Stack section).
-- **GPU cards.** `--config h100|a100|h200` loads `configs/<card>.env` (`MODEL_OPT`, `MODEL_OPT_TARGET_GPU`,
-  `PYTHONDONTWRITEBYTECODE`); `sad` and `check` take it.
-- **What `check` does.** It scores nothing and imports no TensorFlow: it reports the entry script, the GPU (from
-  `nvidia-smi`), package versions, and any difference from the pins as `notes=`.
+```bash
+bash run.sh install --weights /weights
+```
 
 ## Run
 
+Score five variants from Borzoi's tutorial. Set `--config` to [your GPU](../INSTALL.md#gpus): `h100`, `h200` or `a100`.
+
 ```bash
-A="-f /weights/hg38.ml.fa --rc --stats SAD,logSAD,D2,logD2 -t ${BORZOI_DIR:-/opt/borzoi}/examples/targets_human.txt -u"   # borzoi_sad.py's own options
-X="${BORZOI_DIR:-/opt/borzoi}/examples/params.json /weights/f0/model0_best.h5 tests/inputs/example_snvs.vcf"              # its positionals; six SNVs ship in tests/inputs/
-bash run.sh sad --config h100 --mode off   $A -o out/off   $X     # stock, in a clean subprocess
-bash run.sh sad --config h100 --mode exact $A -o out/exact $X     # the default when no mode is named
-BORZOI_OPT=exact borzoi_sad.py $A -o out/env $X                # same mode, stock command line unchanged (A/C shell)
+bash run.sh sad --config h100 --mode exact -o out/example \
+  --rc -u --stats SAD,logSAD,D2,logD2 \
+  -f /weights/hg38.ml.fa -t $BORZOI_DIR/examples/targets_human.txt \
+  $BORZOI_DIR/examples/params_pred.json /weights/f0/model0_best.h5 \
+  $BORZOI_DIR/tutorials/legacy/score_variants/snps_expr.vcf
 ```
 
-**Shell definitions.** `A`, `X` and route B's `kit` are definitions of the current shell session: re-type them in a new
-login or a job script. The relative `tests/inputs/…` path also works under route B, because the container starts in
-`/kit/borzoi`, where the kit's files live.
+This writes `out/example/sad.h5`, with scores for each variant in each track, such as `RNA:liver`. `SAD` is the total change in predicted coverage (ALT minus REF). `D2` measures how much the coverage profile changes, up or down. With `params_pred.json`, scores cover 262 kb on each side of the variant (98 kb with `params.json`).
 
-**Options.** `sad` passes `borzoi_sad.py` its own command line verbatim (three positionals, or upstream's worker form).
-The kit's flags go between `sad` and those arguments: `--config` and `--mode` first, then `--det 0|1` and
-`--allow-partial` (both under Notes). `borzoi-opt sad --mode <mode> …` is the same call without `run.sh`.
+To save one score as a CSV file:
 
-**Outputs.** They land where stock writes them: `<-o dir>/sad.h5`.
+```bash
+python -c "
+import h5py, pandas as pd
+f = h5py.File('out/example/sad.h5')
+tracks = [' '.join([name.rstrip('+'), label]) for name, label in zip(f['target_ids'][:].astype(str), f['target_labels'][:].astype(str))]
+table = pd.DataFrame(f['logD2'][:], index=f['snp'][:].astype(str), columns=tracks)
+table.to_csv('out/example/logD2.csv')"
+```
 
-**What a run prints** (on stderr):
+### Your own inputs
 
-- A kit-mode run prints `[borzoi-opt] ACTIVE mode=exact route=cli kit=pipeline_tf.v17 writer=exact …` before the job
-  and `[borzoi-opt] EXIT mode=exact rc=0 …` after it.
-- `--mode off` prints `[borzoi-opt] OFF … pinned=true …`, `[borzoi-opt stock] ENV-CLEAN ok: …` and
-  `[borzoi-opt] EXIT mode=off rc=0 stock_proof=ok …`.
-- `check` prints `[borzoi-opt] DRY-RUN mode=<mode> …` and the list of the mode's optimizations (the kit's output calls
-  them 'levers').
-- If a mode cannot engage — or one of its optimizations could not — the command prints `[borzoi-opt] NOT ACTIVE: <reason>`
-  and exits 3. It never falls back to stock silently.
+Save your variants in `inputs/` as a VCF file. Use hg38 positions on chr1 to chr22 or chrX. Each line needs a unique ID, the genome's REF allele and one ALT allele. Then score that file as above. In both commands, replace `out/example` with a new folder (such as `out/mine`), or your earlier scores are overwritten.
 
-**Exit codes.**
+Apart from `--config` and `--mode`, the options are those of Borzoi's own `borzoi_sad.py`. Keep `-u` and `-t`, or the scores will be wrong. The `-t` file lists the tracks, so to score fewer, delete rows from a copy. IDs ending in `+` and `-` are the two strands of one track. Keep or delete both, and don't reorder them.
 
-| code | meaning |
-|---|---|
-| 0 | ok |
-| 1 | failed |
-| 2 | usage error |
-| 3 | not active |
+### Your own scripts
 
-**First run.** The first process of a session also compiles TensorFlow's PTX for the card (about a minute on H100,
-cached under `~/.nv/ComputeCache`): compare modes on a second run. Under route A mount the driver's cache into the
-container so it survives between containers, e.g. add `-v $HOME/.nv:/root/.nv` to the `docker run` line; otherwise
-each new container repeats the compile. Route B keeps it under `$HOME` on the host automatically.
+To speed up an existing script, such as `borzoi_sed.py`, run it in the kit's container or environment, with `BORZOI_OPT=exact` before its command. If the script changes the model or TensorFlow, [check a few results](../INSTALL.md#checking-your-results), since the kit can miss some changes. Scripts that take gradients, call Keras's `predict` or add layers get little or no speedup.
 
 ## Modes
 
-- `off` — stock `borzoi_sad.py` as released, in a clean subprocess with nothing of the kit importable.
-- `exact` (default) — the forward pass traced once with `tf.function` (no XLA) and run as one graph from the second
-  variant on, a lookup-table one-hot, thread-pooled post-processing pipelined behind the next forward, and a copy-free
-  forward return. Outputs identical to `off`.
+Choose one with `--mode`.
+
+| Mode | What it does |
+|---|---|
+| `exact` (default) | Runs faster than the original, and should [give the same output](STOCK.md#reproducing-the-original) |
+| `off` | Runs the original code |
 
 ## Notes
 
-- **A100, H200** (`--config a100` / `--config h200`): these load `configs/<card>.env`, the H100 settings with the
-  target-GPU word changed; every optimization engages on all three cards. No other card is configured: another card, a
-  card that is not the config's target, or a stack differing from `stock/PINS.json` is named on the `ACTIVE` line
-  (`notes=…`) and the run proceeds.
-- **`--det 1`** selects the deterministic recipe (cuDNN autotuning off, numpy CPU dispatch and BLAS threads pinned;
-  STOCK.md): `exact --det 1` equals `off --det 1` bit for bit on any host. At `--det 0` (the default) cuDNN autotunes per
-  process, so `exact` matches `off` as closely as two `off` runs match each other.
-- **Example input.** `tests/inputs/example_snvs.vcf` holds six illustrative site-level SNV records on hg38 coordinates, used only as an
-  input-format example; no sample or genotype columns.
-- **Post-processing coverage.** The pipelined post-processing covers `-t <targets with strand_pair>` and `--stats` taken
-  from `SAD SADlog logSAD sqrtSAD SAX D1 logD1 sqrtD1 D2 logD2 sqrtD2 JS logJS`. Other option sets run stock's
-  post-processing inside the kit entry (a `ROUTED post=stock:<reason>` line; outputs unaffected).
-- **`--allow-partial`** (or `BORZOI_OPT_ALLOW_PARTIAL=1`) lets a run in which an optimization could not engage keep the
-  job's own exit code instead of 3; the `PARTIAL` line names the optimization.
-- **Your own programs.** `BORZOI_OPT=exact <program>` (or `import borzoi_opt; borzoi_opt.enable("exact")`) gives any
-  program that imports `baskerville` the forward-call and one-hot optimizations, the program unmodified. Only the pinned
-  `borzoi_sad.py` also gets the post-processing optimizations (`CHANGES.md`).
+- Scores for insertions and deletions aren't comparable with those for substitutions.
+- Runs can't be resumed, so split large VCF files. A run that stops early leaves zeros for the remaining variants, or an unreadable file if it is killed.
+- In a Slurm job, put `srun` before the command. At the time limit, `exact` can then save its scores so far as `sad.h5.stopped-<time>` (or `sed.h5.stopped-<time>` for `borzoi_sed.py`).
+
+## License
+
+Our code and Borzoi's code are under the Apache 2.0 license (see the [third-party notices](THIRD_PARTY_NOTICES.md)). Calico sets the terms for [the weights](https://github.com/calico/borzoi).

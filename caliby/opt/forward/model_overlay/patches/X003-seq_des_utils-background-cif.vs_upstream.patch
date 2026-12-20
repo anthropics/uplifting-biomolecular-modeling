@@ -1,0 +1,143 @@
+--- a/caliby/eval/eval_utils/seq_des_utils.py
++++ b/caliby/eval/eval_utils/seq_des_utils.py
+@@ -1,3 +1,6 @@
++# From Caliby's caliby/eval/eval_utils/seq_des_utils.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): writes CIF files
++# in the background, checks constraints, and falls back to upstream's sampler when needed.
+ """
+ Utils for sampling from sequence design models.
+ """
+@@ -31,6 +34,20 @@
+ from caliby.model.seq_denoiser.lit_sd_model import LitSeqDenoiser
+ from caliby.model.seq_denoiser.sd_model import SeqDenoiser
+ from caliby.weights import resolve_ckpt_path
++import caliby_opt.bg_writers as _x_bg  # Background CIF writers (KIT).
++import caliby_opt.constraints as _x_constraints
++from caliby_opt.fast_sampler import repeat_without as _x_repeat_without, with_fallback as _x_with_fallback
++
++
++def _x_write_cifs(items):
++    """Write each (path, AtomArray) pair as a CIF file.
++
++    Defined at module level so worker processes can reference it. The two lines that write each file
++    come from upstream's loop in `run_seq_des`.
++    """
++    for path, atom_array in items:
++        with open(path, "w") as f:
++            f.write(to_cif_string(atom_array, include_nan_coords=False))
+ 
+ _VALID_POS_CONSTRAINT_COLUMNS = [
+     "pdb_key",
+@@ -130,6 +147,9 @@
+         num_workers=sampling_cfg.num_workers,
+     )
+ 
++    # KIT: When enabled by CALIBY_X_BG_CIF, background workers write CIFs while the next batch is sampled.
++    _x_writers = _x_bg.from_env(_x_write_cifs, to_text=to_cif_string)
++
+     # Begin sampling.
+     pbar = tqdm(
+         total=len(pdb_paths),
+@@ -156,9 +176,10 @@
+         )
+ 
+         # Run sampling.
+-        id_to_atom_arrays, id_to_aux = model.sample(batch, sampling_inputs=sampling_inputs)
++        id_to_atom_arrays, id_to_aux = _x_with_fallback(model.sample, batch, sampling_inputs)  # KIT
+ 
+         # Save outputs.
++        _x_items = []
+         for example_id, atom_arrays in id_to_atom_arrays.items():
+             aux = id_to_aux[example_id]
+             sample_stems = [f"{example_id}_sample{si}" for si in range(len(atom_arrays))]
+@@ -167,8 +188,11 @@
+             for si, sample_stem in enumerate(sample_stems):
+                 out_file = f"{sample_out_dir}/{sample_stem}.cif"
+                 atom_array = atom_arrays[si]
+-                with open(out_file, "w") as f:
+-                    f.write(to_cif_string(atom_array, include_nan_coords=False))
++                if _x_writers is not None:
++                    _x_items.append((out_file, atom_array))  # Queued for the background writers (KIT).
++                else:
++                    with open(out_file, "w") as f:
++                        f.write(to_cif_string(atom_array, include_nan_coords=False))
+ 
+                 outputs["example_id"].append(example_id)
+                 outputs["out_pdb"].append(out_file)
+@@ -181,10 +205,15 @@
+                 outputs["seq"].append(
+                     ":".join(info["processed_entity_canonical_sequence"] for info in chain_info.values())
+                 )
++        if _x_items:
++            _x_writers.submit_batch(_x_items)
+ 
+         pbar.update(B)
+     pbar.close()
++    if _x_writers is not None:
++        _x_writers.join()  # Wait for all CIF writes and raise any failure (KIT).
+ 
++    _x_constraints.check_rows(outputs.get("example_id", ()), pos_constraint_df)
+     return outputs
+ 
+ 
+@@ -269,7 +298,7 @@
+         )
+ 
+         # Run sampling.
+-        id_to_atom_arrays, id_to_aux = model.sample(batch, sampling_inputs=sampling_inputs)
++        id_to_atom_arrays, id_to_aux = _x_with_fallback(model.sample, batch, sampling_inputs)  # KIT
+ 
+         # Save outputs.
+         for example_id, atom_arrays in id_to_atom_arrays.items():
+@@ -295,6 +324,7 @@
+                     ":".join(info["processed_entity_canonical_sequence"] for info in chain_info.values())
+                 )
+ 
++    _x_constraints.check_rows(outputs.get("example_id", ()), pos_constraint_df)
+     return outputs
+ 
+ 
+@@ -340,7 +370,8 @@
+         batch["seq_cond_mask"] = batch["token_resolved_mask"].clone()
+ 
+         # Run sampling.
+-        atom_arrays = model.sidechain_pack(batch, sampling_inputs=sampling_inputs)
++        # KIT: upstream's call, which takes its turn with other threads on this GPU.
++        atom_arrays = _x_repeat_without((), batch["seq_cond_mask"].device, lambda: model.sidechain_pack(batch, sampling_inputs=sampling_inputs))
+ 
+         # Save outputs.
+         for example_id, atom_array in zip(batch["example_id"], atom_arrays):
+@@ -389,7 +420,7 @@
+ 
+         # Score samples.
+         sampling_inputs = OmegaConf.to_container(sampling_cfg, resolve=True)
+-        id_to_aux = model.score_samples(batch, sampling_inputs=sampling_inputs)
++        id_to_aux = _x_with_fallback(model.score_samples, batch, sampling_inputs)  # KIT
+ 
+         # Store results.
+         for example_id, aux in id_to_aux.items():
+@@ -441,7 +472,7 @@
+ 
+         # Score samples.
+         sampling_inputs = OmegaConf.to_container(sampling_cfg, resolve=True)
+-        id_to_aux = model.score_samples(batch, sampling_inputs=sampling_inputs)
++        id_to_aux = _x_with_fallback(model.score_samples, batch, sampling_inputs)  # KIT
+ 
+         # Store results.
+         for example_id, aux in id_to_aux.items():
+@@ -600,6 +631,7 @@
+             pdb_pos, override_abs_pos, override_aatypes = parse_fixed_pos_override_seq_str(
+                 fixed_pos_override_seq, example["atom_array"]
+             )
++            _x_constraints.check_terms(batch, i, "fixed_pos_override_seq", pdb_pos, override_abs_pos)
+             for abs_pos_i, aa in zip(override_abs_pos, override_aatypes):
+                 # Update restype in batch.
+                 batch["restype"][i, abs_pos_i] = F.one_hot(
+@@ -728,6 +760,7 @@
+ 
+         # Parse the restriction string into lists of positions and allowed amino acids
+         pdb_pos, abs_pos, allowed_aatypes = parse_pos_restrict_aatype_str(pos_restrict_aatype, example["atom_array"])
++        _x_constraints.check_terms(batch, i, "pos_restrict_aatype", pdb_pos, abs_pos)
+ 
+         # Mark positions with restrictions
+         restrict_pos_mask[i, abs_pos] = 1.0

@@ -1,1 +1,1 @@
-"""stand-in jax.experimental (tests only)."""
+"""Stub of jax.experimental for tests."""

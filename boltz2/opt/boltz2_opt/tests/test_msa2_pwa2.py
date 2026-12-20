@@ -1,7 +1,11 @@
-"""msa2 pwa2x (the shared core's opt_core.ops.msa_pwa2): the fused PairWeightedAveraging, lever msa_pwa_exact (BOLTZ_MSA2=pwa2x).
-BIT-IDENTICAL to the stock Boltz-2 PairWeightedAveraging(c_m=64, c_z=128, c_h=32, 8 heads) under the trunk's regime (eval, CUDA autocast bf16) for the
-candidate summation structure the class selects: for each (S, N, path) case at least one of pwa2.candidates(N) must be torch.equal to the stock
-module (chunked and unchunked paths, bf16 and fp32 m, N of every alignment class). GPU test on the pinned stack: skipped without CUDA / boltz."""
+"""Test the fused PairWeightedAveraging in opt_core.ops.msa_pwa2 against Boltz-2.
+
+In each case, the kernel must match upstream bit for bit with at least one summation order from
+msa_pwa2.candidates(N). This applies to c_m=64, c_z=128, c_h=32 and 8 heads, in eval mode under CUDA
+bf16 autocast, on the pinned versions. The cases cover the chunked and unchunked paths, bf16 and
+fp32 `m`, and every alignment of N. Skipped without CUDA or boltz.
+"""
+
 import importlib.util
 
 import pytest
@@ -12,19 +16,23 @@ if not torch.cuda.is_available():
 if importlib.util.find_spec("boltz") is None:
     pytest.skip("boltz not importable", allow_module_level=True)
 
+
 def _p2():
     pytest.importorskip("triton")
     import importlib as il
+
     return il.import_module("opt_core.ops.msa_pwa2")
 
 
 def _module(seed=0):
     from boltz.model.layers.pair_averaging import PairWeightedAveraging
+
     torch.manual_seed(seed)
     pwa = PairWeightedAveraging(64, 128, 32, 8).cuda().eval()
     for p in pwa.parameters():
         torch.nn.init.normal_(p, std=0.12)
-    torch.nn.init.normal_(pwa.norm_m.weight, 1.0, 0.2); torch.nn.init.normal_(pwa.norm_m.bias, 0.0, 0.2)
+    torch.nn.init.normal_(pwa.norm_m.weight, 1.0, 0.2)
+    torch.nn.init.normal_(pwa.norm_m.bias, 0.0, 0.2)
     return pwa
 
 
@@ -37,11 +45,18 @@ def _inputs(S, N, dt, seed=1):
     return m, z, t[:, :, None] * t[:, None, :]
 
 
-@pytest.mark.parametrize("S,N,dt", [(512, 400, "bf16"), (1024, 401, "fp32"), (1024, 402, "fp32"), (777, 430, "fp32"), (2048, 500, "fp32"), (600, 777, "fp32"),
-                                    (256, 1292, "fp32"), (512, 256, "bf16"), (1024, 300, "fp32"), (64, 61, "bf16")])
+@pytest.mark.parametrize(
+    "S,N,dt",
+    [
+        (512, 400, "bf16"), (1024, 401, "fp32"), (1024, 402, "fp32"), (777, 430, "fp32"), (2048, 500, "fp32"),
+        (600, 777, "fp32"), (256, 1292, "fp32"), (512, 256, "bf16"), (1024, 300, "fp32"), (64, 61, "bf16"),
+    ],
+)
 def test_some_candidate_is_bitwise(S, N, dt):
-    P = _p2(); pwa = _module()
+    P = _p2()
+    pwa = _module()
     from boltz.model.layers.pair_averaging import PairWeightedAveraging
+
     m, z, mask = _inputs(S, N, dt)
     chunk = N > 384
     assert P.supported(pwa, m, z, mask, chunk) is None
@@ -64,12 +79,14 @@ def test_candidates_by_alignment():
 
 
 def test_fallback_words():
-    P = _p2(); pwa = _module()
+    P = _p2()
+    pwa = _module()
     m, z, mask = _inputs(64, 400, "bf16")
     assert P.supported(pwa, m.half(), z, mask, True) == "dtype"
     assert P.supported(pwa, m.cpu(), z.cpu(), mask.cpu(), True) == "device"
     assert P.supported(pwa, torch.cat([m, m]), torch.cat([z, z]), torch.cat([mask, mask]), True) == "batch"
     assert P.supported(pwa, m, z[:, :300, :300], mask[:, :300, :300], True) == "shape"
     from boltz.model.layers.pair_averaging import PairWeightedAveraging
+
     other = PairWeightedAveraging(64, 128, 16, 4).cuda().eval()
     assert P.supported(other, m, z, mask, True) == "dims"

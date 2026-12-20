@@ -1,7 +1,5 @@
-"""GPU tests of the exact-class constructions `triatt_block_exact` / `transition_exact`: on a CUDA card of PROVEN_CC the served path's
-outputs EQUAL the stock statement's BIT FOR BIT (torch.equal), for the trunk's bf16-parameter modules under bf16 autocast (as the runners run the
-trunk) and for fp32-parameter modules under bf16 autocast (as the confidence pair stack runs), starting AND ending node, a padded pair mask, at
-the served sizes 512 / 640.  Skips without CUDA / atlasfold / opt_core / cuequivariance."""
+"""GPU tests that `triatt_block_exact` matches upstream triangle attention bit for bit."""
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -22,13 +20,17 @@ def _randomize(m, seed):
 @pytest.mark.parametrize("params", ["bf16", "fp32_autocast"])
 def test_triatt_block_exact_bitwise_vs_stock(N, params):
     tu = pytest.importorskip("atlasfold.model.network.primitives.triangle_update")
-    pytest.importorskip("cuequivariance_torch"); pytest.importorskip("opt_core.attn.pair_fused")
+    pytest.importorskip("cuequivariance_torch")
+    pytest.importorskip("opt_core.attn.pair_fused")
     from atlasfold_opt.hooks import triatt_block_exact as X
+
     dev = torch.device("cuda")
     origs = {c: getattr(tu, c).forward for c, _ in X.CLASSES}
     g = torch.Generator().manual_seed(1)
     z = (torch.randn(1, N, N, 128, generator=g) * 0.7).to(dev, torch.bfloat16)
-    valid = torch.ones(1, N, dtype=torch.bool); valid[:, N - 37:] = False                       # a padded bucket: the last 37 tokens masked
+    # Mask the last 37 tokens as padding.
+    valid = torch.ones(1, N, dtype=torch.bool)
+    valid[:, N - 37 :] = False
     mk = (valid[:, :, None] & valid[:, None, :]).to(dev)
     try:
         ins = X.install("exact", "[t]", {"mode": "exact", "det": 1})
@@ -43,7 +45,7 @@ def test_triatt_block_exact_bitwise_vs_stock(N, params):
             assert out.dtype == ref.dtype and out.shape == ref.shape
             assert torch.equal(out, ref), (cls_name, params, N, (out.float() - ref.float()).abs().max().item())
         L = ins.facts["ledger"]
-        assert L.served == 2 and not L.fallbacks, (L.served, L.fallbacks)                  # one starting + one ending call, both served
+        assert L.served == 2 and not L.fallbacks, (L.served, L.fallbacks)
         assert ins.gates[0]().ok
     finally:
         for c, f in origs.items():

@@ -1,5 +1,4 @@
-"""stand-in jax.experimental.serialize_executable (tests only): importable so lever `lowercache` installs on the stand-in stack; the
-stand-in programs are plain callables (no lowering), so the lever takes its traced path and nothing is ever (de)serialized here."""
+"""Importable stub of jax.experimental.serialize_executable whose functions raise."""
 
 
 def serialize(compiled):

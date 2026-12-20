@@ -1,4 +1,4 @@
-"""stand-in colabdesign.af.loss: the names BindCraft's colabdesign_utils imports (used inside loss closures only, never called here)."""
+"""Stub of `colabdesign.af.loss` with the names BindCraft's colabdesign_utils imports."""
 
 
 def get_ptm(inputs, outputs, interface=False):

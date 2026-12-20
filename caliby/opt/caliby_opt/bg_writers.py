@@ -1,20 +1,9 @@
-"""Background CIF writers used by `run_seq_des` (in the kit's lever files fast/seq_des_utils.py; switches
-`CALIBY_X_BG_CIF` and `CALIBY_X_CIF_WORKERS`), layered over the shared core's `opt_core.host.outputs.AsyncWriter`.
-This module keeps the glue: which files a batch hands over (`Writers.submit_batch`), when every write is joined
-(`Writers.join`, before `run_seq_des` returns and before the caller's OUTPUTS_WRITTEN stamp), and the census words
-(`census_word`, read by `report.cif_writers_state`).
+"""Background CIF writers for `run_seq_des`, built on opt_core's `AsyncWriter`."""
 
-`CALIBY_X_BG_CIF` = ``fork`` | ``thread`` | unset/``0`` (unset: each CIF serialised and written synchronously in the
-loop; `from_env` returns None). `CALIBY_X_CIF_WORKERS` = N >= 1 workers of that mode (unset/``0`` = 1: one background
-writer serialising each batch's files while the GPU samples the next batch); a batch's ``(path, AtomArray)`` items
-are split into at most N chunks of >= `CHUNK_MIN` files, one `AsyncWriter.submit` per chunk, at most 2N chunks
-outstanding (the producer blocks in submit; a forked worker touches no CUDA state). Same serialiser (`to_cif_string`)
-on the same objects, same paths, as the synchronous loop. A write that fails is counted by the core and, after the
-join, named on stderr (``[CALIBY_X_BG_CIF] ... failed: the outputs of this run are incomplete``) and raised (the
-core's RuntimeError): the process exits non-zero; nothing is rewritten and nothing is dropped silently. Malformed
-switch values are a usage error (`env_words`).
-"""
+import multiprocessing
+import os
 import sys
+import threading
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from .env_words import choice_word, int_word
@@ -22,21 +11,37 @@ from .env_words import choice_word, int_word
 MODE_SWITCH, WORKERS_SWITCH = "CALIBY_X_BG_CIF", "CALIBY_X_CIF_WORKERS"
 MODES = ("fork", "thread")
 FAILURE_MARKER = f"[{MODE_SWITCH}]"
-CHUNK_MIN = 8                       # files per chunk at least: below that a chunk costs more to hand over than to write
-STRATEGY = "F6.output_overlap"      # opt_core STRATEGIES.json canonical id of the mechanism
+CHUNK_MIN = 8  # Minimum files per chunk, as smaller chunks cost more to hand off than to write.
+STRATEGY = "F6.output_overlap"
 STATE = {"mode": None, "workers": 0, "batches": 0, "chunks": 0, "files": 0, "failed": 0, "joined": False}
+FORKING = threading.RLock()
+
+
+def fork_in_turn() -> None:
+    """Make threads fork one at a time. filelock refuses overlapping forks, and our workers fork often."""
+    as_shipped = os.fork
+
+    def fork() -> int:
+        with FORKING:
+            return as_shipped()
+
+    os.fork = fork
 
 
 def settings() -> Tuple[Optional[str], int]:
-    """(mode | None, workers) from the two switch words; None = the stock synchronous writes."""
+    """Return (mode, workers) from the environment, with mode None for synchronous writes.
+
+    Mode is also None in a daemon process.
+    """
+    from .script_patches import gated
+
     mode = choice_word(MODE_SWITCH, MODES + ("0",), default="0")
     workers = int_word(WORKERS_SWITCH, default=0)
-    return (None if mode == "0" else mode), max(1, workers)
+    gate = "no_workers" if multiprocessing.current_process().daemon else None
+    return (None if mode == "0" or gated(MODE_SWITCH, gate) else mode), max(1, workers)
 
 
 def chunks(items: Sequence[Any], workers: int) -> List[Sequence[Any]]:
-    """``items`` split into k = min(workers, len // CHUNK_MIN) contiguous, balanced chunks (at least one): every chunk holds >= CHUNK_MIN items
-    whenever there is more than one, every item exactly once, in order."""
     if not items:
         return []
     k = max(1, min(int(workers), len(items) // CHUNK_MIN))
@@ -44,65 +49,100 @@ def chunks(items: Sequence[Any], workers: int) -> List[Sequence[Any]]:
     out, start = [], 0
     for i in range(k):
         size = q + (1 if i < r else 0)
-        out.append(items[start:start + size])
+        out.append(items[start : start + size])
         start += size
     return out
 
 
 class Writers:
-    """One design pass's background writers: an `AsyncWriter` of ``mode`` with ``workers`` workers running ``write(chunk)``."""
-
     def __init__(self, write: Callable[[Any], Any], mode: str, workers: int, tag: str = "caliby-opt") -> None:
         from opt_core.host.outputs import AsyncWriter
-        self.mode, self.workers, self.tag = mode, int(workers), tag
+
+        self.mode, self.workers, self.tag, self.paths = mode, int(workers), tag, set()
+        self.unavailable = False
         self.aw = AsyncWriter(write, workers=self.workers, max_pending=2 * self.workers, name="cif", mode=mode)
         STATE.update(mode=mode, workers=self.workers, joined=False)
 
     def lever_line(self) -> str:
-        """``[<tag>] LEVER name=F6.output_overlap state=on impl=host.outputs origin=core part=writer ...`` (the core's evidence line)."""
         return self.aw.active_line(self.tag, STRATEGY)
 
     def submit_batch(self, items: Sequence[Any]) -> int:
-        """Hand one batch's items over, chunked; returns the number of chunks submitted."""
+        paths = {path for path, _ in items}
+        if paths & self.paths:  # Drain first so a later write to the same path lands last.
+            self.aw.drain()
+        self.paths |= paths
         parts = chunks(items, self.workers)
         for part in parts:
-            self.aw.submit(list(part))
+            if self.unavailable or not self._hand_over(list(part)):
+                self.aw.write(part)
         STATE["batches"] += 1
         STATE["chunks"] += len(parts)
         STATE["files"] += len(items)
         return len(parts)
 
+    def _hand_over(self, part: List[Any]) -> bool:
+        """Submit a chunk, returning False if workers can't start."""
+        try:
+            self.aw.submit(part)
+        except (OSError, RuntimeError) as error:
+            # Never fall back once a chunk has been submitted. A TimeoutError is the caller's
+            # timeout, not a startup failure.
+            if self.aw.tally()["submitted"] or isinstance(error, TimeoutError):
+                raise
+            from .script_patches import gated
+
+            self.unavailable = gated(MODE_SWITCH, "no_workers")
+        return not self.unavailable
+
     def join(self) -> None:
-        """Wait for every write, close the workers; a failed write is the FAILURE_MARKER line on stderr and the core's RuntimeError."""
+        """Wait for all writes, then report any failure on stderr and re-raise.
+
+        Call before `run_seq_des` returns, so no CIF file is still being written.
+        """
         try:
             self.aw.close()
         except RuntimeError:
             failed = int(self.aw.tally().get("failed", 0)) or 1
             STATE["failed"] = failed
-            sys.stderr.write(f"{FAILURE_MARKER} {failed} background CIF write(s) failed ({self.mode} mode, {self.workers} worker(s)): "
-                             f"the outputs of this run are incomplete\n")
+            sys.stderr.write(
+                f"{FAILURE_MARKER} {failed} background CIF write(s) failed ({self.mode} mode, {self.workers} "
+                "worker(s)): the outputs of this run are incomplete\n"
+            )
             sys.stderr.flush()
             raise
         finally:
             STATE["joined"] = True
 
 
-def from_env(write: Callable[[Any], Any], tag: str = "caliby-opt") -> Optional[Writers]:
-    """The pass's writers from the switch words — announced by the core's LEVER line on stderr (`report.say`) — or None for the stock
-    synchronous writes."""
+def _has_custom_writer(*writers) -> bool:
+    from atomworks.io.utils.io_utils import _to_cif_or_bcif, pdbx, to_cif_buffer
+    from .script_patches import gated, is_shipped
+
+    return gated(
+        MODE_SWITCH,
+        None
+        if all(map(is_shipped, (*writers, to_cif_buffer, _to_cif_or_bcif, pdbx.set_structure, pdbx.CIFFile.write)))
+        else "own_writer",
+    )
+
+
+def from_env(
+    write: Callable[[Any], Any], tag: str = "caliby-opt", to_text: Optional[Callable] = None
+) -> Optional[Writers]:
     mode, workers = settings()
-    if mode is None:
+    if mode is None or to_text and _has_custom_writer(write, to_text):
         STATE.update(mode="0", workers=0)
         return None
     writers = Writers(write, mode, workers, tag)
-    from . import report                    # report imports this module lazily too (cif_writers_state): no import cycle at load
-    report.say(writers.lever_line())
+    from . import report, script_patches
+
+    script_patches.warn_of_patches("atomworks.io.utils", "biotite.file", "biotite.structure.io.pdbx")
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        report.say(writers.lever_line())
     return writers
 
 
 def census_word() -> str:
-    """The exit line's ``cif_writers=`` value: ``unused`` (run_seq_des never ran here: the ensemble route writes elsewhere) | ``sync``
-    (`CALIBY_X_BG_CIF` unset: stock writes) | ``<mode>:<workers>w/<chunks>chunks/<files>files[,failed:<n>]``."""
     if STATE["mode"] is None:
         return "unused"
     if STATE["mode"] == "0":

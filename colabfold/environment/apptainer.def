@@ -1,18 +1,15 @@
-# ColabFold optimization kit — Apptainer / Singularity image made FROM the container image of colabfold/environment/Dockerfile: the same stack and
-# the same /kit, for hosts that run Apptainer instead of Docker. The source is the image tagged colabfold-kit:dev in the local Docker daemon (build
-# it first: `docker build -f colabfold/environment/Dockerfile -t colabfold-kit:dev .` from the directory holding colabfold/ and common/); for a published tag the two header lines read `Bootstrap: docker` / `From: <registry>/colabfold-kit:<tag>`.
-#   apptainer build colabfold.sif colabfold/environment/apptainer.def
-#   apptainer run --nv --cleanenv --bind /path/to/af2_params:/weights --env COLABFOLD_OPT_DATA_DIR=/weights --bind "$PWD/out":/out colabfold.sif \
-#     pred --config h100 --mode fast /kit/colabfold/tests/inputs/1BRS_AD.a3m /out/fast
-# The image is read-only: give every verb a results directory on a bound, writable path; the compile cache and the weights digest memo go under
-# $HOME/.cache (bound by default); %environment keeps a host user site-packages (PEP 370) from shadowing the pinned stack, --cleanenv keeps the
-# host's variables out.
+# Apptainer image built from the local colabfold-kit:dev Docker image.
+#
+#     apptainer build colabfold.sif colabfold/environment/apptainer.def
+#
+# PYTHONNOUSERSITE=1 keeps host user site-packages from shadowing the pinned packages.
 Bootstrap: docker-daemon
 From: colabfold-kit:dev
 
 %environment
     export PYTHONNOUSERSITE=1
-    # Triton <= 3.5 links its launcher stub with -lcuda: offer the unversioned name when --nv bound only libcuda.so.1
+    [ -n "$(ls -A /opt/jit_cache)" ] || unset JAX_COMPILATION_CACHE_DIR   # The image's folder is read-only here.
+    # Triton 3.5 and older link with -lcuda, which needs an unversioned libcuda.so.
     if [ -z "${TRITON_LIBCUDA_PATH:-}" ] && [ -e /opt/culib/libcuda.so ]; then export TRITON_LIBCUDA_PATH=/opt/culib; fi
 
 %post
@@ -22,8 +19,5 @@ From: colabfold-kit:dev
     cd /kit/colabfold && exec bash /kit/colabfold/run.sh "$@"
 
 %help
-    ColabFold optimization kit: drop-in modes that make stock ColabFold 1.6.1 (colabfold_batch on the AlphaFold2-Multimer v3 weights,
-    alphafold-colabfold 2.3.13) faster and lighter on GPU memory without changing how it is called — off = stock exactly; exact = identical
-    outputs, faster; fast = small documented numeric differences, faster still (the default); big = fast's levers plus --n_gpu P sharding.
-    `apptainer run --nv colabfold.sif <verb> ...` = `bash /kit/colabfold/run.sh <verb> ...` (verbs: install, pred, check, warm;
-    /kit/colabfold/README.md inside the image). Requires an NVIDIA driver that runs CUDA 12 (550 or newer) and COLABFOLD_OPT_DATA_DIR naming the parameters root.
+    This kit speeds up ColabFold. 'apptainer run' passes its arguments to the kit's run.sh.
+    See the kit's README.md for usage, and STOCK.md for the Apptainer steps.
