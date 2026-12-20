@@ -1,36 +1,20 @@
-"""The ``confhoist`` lever (exact-class): the confidence head's sample-invariant prologue (``rf3.model.layers.af3_auxiliary_heads.
-ConfidenceHead.forward``, af3_auxiliary_heads.py:97-127 at the pin — the fp32 casts of the trunk's ``S_trunk_I`` / ``Z_trunk_II`` /
-``S_inputs_I``, their three whole-tensor layer norms, the two ``process_s_inputs_*`` projections and the outer-sum add into the pair track)
-computed ONCE per prediction and reused by every diffusion sample's confidence call, instead of once per sample. Stock calls the head D
-times per item (``RF3WithConfidence.forward``'s per-sample loop, D = diffusion_batch_size, 5 shipped) with the SAME three trunk tensors and a
-different ``X_pred_L``; everything before the distance embedding does not read ``X_pred_L``. The hoisted statements are upstream's,
-verbatim, executed once: the same kernels on the same operands in the same order, so every sample's logits are bit-identical to stock
-(the lever's numerics class is exact).
+# Parts are from foundry's af3_auxiliary_heads.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): the samples share the first part of
+# ConfidenceHead.forward, which can also use a faster layer norm.
+"""Compute the confidence head's sample-invariant prologue once per prediction.
 
-Cache discipline. The prologue's outputs (``S_trunk`` after its layer norm, fp32 [1, I, 384]; ``Z`` after its layer norm plus the outer
-sum, fp32 [1, I, I, 128]) are kept under the identity of the call's operands — the head instance and the three input tensor OBJECTS
-(``is``) plus their in-place version counters — so a call with other tensors (the next item, a probe) recomputes, never reads a stale
-entry; ``S_trunk`` is handed to the pairformer as a fresh ``clone()`` per sample (1.8 MB at 1200 tokens; the cached tensor is never an
-operand of an in-place kernel), ``Z`` is consumed by upstream's out-of-place ``Z + process_pred_distances(..)`` first, so the cached pair
-tensor is read-only by construction. The entry is dropped when ``RF3WithConfidence.forward`` returns (a wrapper installed on the model
-class: the cache never outlives the item, so the next item's trunk and sampler see no held pair tensor) and whenever the operands change.
-Memory: one extra fp32 pair tensor (I^2 x 512 B: 2.0 GB at 2000 tokens) is alive during the confidence phase only.
+The prologue follows `rf3.model.layers.af3_auxiliary_heads.ConfidenceHead.forward`,
+af3_auxiliary_heads.py:97-127. Diffusion samples reuse it until `RF3WithConfidence.forward` returns.
+The patch is installed only if upstream's source matches `FORWARD_NORM_SHA256`. Without `confln`,
+logits are bit-identical to upstream's. `confln` computes the whole-tensor layer norms in a
+different summation order.
 
-Upstream drift. The per-sample remainder is upstream's statements af3_auxiliary_heads.py:99-102 and 129-218, carried here verbatim; the
-lever engages only when the running class's ``forward`` source still hashes to the pin's (``FORWARD_NORM_SHA256``, whitespace-normalised)
-— another ``foundry`` refuses it BY NAME (``refused:upstream_bytes:<sha12>``, :func:`problems`), never a silent replacement of code this
-module has not read. No CUDA device / the class absent are named the same way. CPU helper processes (no CUDA) are a named no-op like pf.py's.
+The hoisted code is upstream's, verbatim.
 
-The companion lever ``confln`` (fast-class, numerics-changing; needs ``confhoist``): the prologue's three WHOLE-TENSOR layer norms
-(``F.layer_norm(x, normalized_shape=x.shape)``: no affine, one mean / variance over every element — stock runs them as ONE row of the
-row-wise LayerNorm kernel, a single thread block reducing I^2 x 128 elements, which dominates the head's
-time) computed as ``(x - mean) * rsqrt(var + eps)`` from ``torch.var_mean`` (a multi-block reduction) — the same formula in fp32, a
-different summation order (not bitwise; fast-class numerics), a multi-block kernel instead of a single-block one.
-
-Surface: :func:`arm` (called once at activation with the kit's import-watch installer: patches the class when its module executes, wraps
-the model's forward when ``rf3.model.RF3`` executes — or at once when they are imported already), :func:`enable` / :func:`disable`,
-:func:`describe` (state + census for the exit tally), :func:`problems` (the pred verdict's failures), :func:`lever_tokens` (the LEVER line).
+The per-sample remainder is upstream's code at af3_auxiliary_heads.py:99-102 and 129-218, carried
+here verbatim.
 """
+
 import hashlib
 import inspect
 import sys
@@ -38,35 +22,50 @@ import threading
 from typing import Callable, Dict, List, Optional
 
 NAME = "confhoist"
-LN_NAME = "confln"                                        # the companion fast-class lever: the prologue's whole-tensor layer norms by torch.var_mean (needs confhoist)
-LN_EPS = 1e-5                                             # F.layer_norm's default eps (upstream passes none)
-LN_REQUIRES = f"{LN_NAME} rides {NAME}'s prologue: name {NAME} with it (the whole-tensor layer norms it replaces are the hoisted statements)"
-HEADS_MODULE = "rf3.model.layers.af3_auxiliary_heads"      # ConfidenceHead lives here (patched when this module executes)
-MODEL_MODULE = "rf3.model.RF3"                            # RF3WithConfidence lives here (its forward is wrapped to drop the cache per item)
-FORWARD_NORM_SHA256 = "cfe7bf1001fad48e7aa57964c15745f58aaeb0b6d97fe839673e376a91d26dc9"   # sha256 of ConfidenceHead.forward's source at foundry 4010e3e2e,
-                                                          # each line stripped, blank lines dropped, joined by \n (af3_auxiliary_heads.py:86-218)
-CPU_PROCESS = "no CUDA device in this process: the confidence head never runs here (a CPU helper process); the hoist is not installed"
-CONFLICT_N_GPU = ("the confidence head runs as the row-sharded statement under n_gpu > 1 (rowpair: tp_conf.run_confidence_sharded owns ConfidenceHead.forward); "
-                  "the prologue hoist is a single-GPU lever and steps aside by name")
+LN_NAME = "confln"
+LN_EPS = 1e-5  # Default eps of F.layer_norm, which upstream uses.
+LN_REQUIRES = f"{LN_NAME} requires {NAME} to be enabled as well"
+HEADS_MODULE = "rf3.model.layers.af3_auxiliary_heads"
+MODEL_MODULE = "rf3.model.RF3"
+# Expected sha256 of the normalized `ConfidenceHead.forward` source, as in af3_auxiliary_heads.py:86-218.
+FORWARD_NORM_SHA256 = "cfe7bf1001fad48e7aa57964c15745f58aaeb0b6d97fe839673e376a91d26dc9"
+CPU_PROCESS = "no CUDA device in this process (CPU helper), so the confhoist optimization is not applied"
+CONFLICT_N_GPU = (
+    "the single-GPU confhoist optimization is skipped with n_gpu > 1 (the confidence head runs row-sharded)"
+)
 
-STATE: Dict[str, object] = {"on": False, "armed": False, "installed": False, "model_wrapped": False, "reason": None, "refusal": None,
-                            "calls": 0, "prologues": 0, "reused": 0, "cleared": 0, "stale": 0, "passthrough": 0, "upstream_sha12": None,
-                            "conflict": None, "fastln": False, "fastln_calls": 0, "fastln_refusal": None}
+STATE: Dict[str, object] = {
+    "on": False,
+    "armed": False,
+    "installed": False,
+    "model_wrapped": False,
+    "reason": None,
+    "refusal": None,
+    "calls": 0,
+    "prologues": 0,
+    "reused": 0,
+    "cleared": 0,
+    "stale": 0,
+    "passthrough": 0,
+    "upstream_sha12": None,
+    "conflict": None,
+    "fastln": False,
+    "fastln_calls": 0,
+    "fastln_refusal": None,
+}
 _PREV: Dict[str, object] = {"forward": None, "cls": None, "model_forward": None, "model_cls": None}
 _CACHE: Dict[str, object] = {"entry": None}
 _LOCK = threading.Lock()
 
 
-# ------------------------------------------------------------------------------------------------------------ source pin
 def norm_sha256(src: str) -> str:
-    """sha256 of a source block with each line stripped and blank lines dropped (indentation / trailing-space / blank-line neutral)."""
+    """Return the sha256 of source with lines stripped and blank lines dropped."""
     return hashlib.sha256("\n".join(l.strip() for l in src.splitlines() if l.strip()).encode()).hexdigest()
 
 
 def upstream_digest(cls) -> Optional[str]:
-    """The normalised digest of ``cls.forward``'s source, or None when it has no readable source (derived / replaced in this process)."""
     fn = getattr(cls, "forward", None)
-    for _ in range(8):                                                        # a report-only wrapper (functools convention) or this module's own forward: look through it
+    for _ in range(8):
         nxt = getattr(fn, "__wrapped_confhoist__", None) or getattr(fn, "__wrapped__", None)
         if nxt is None:
             break
@@ -77,13 +76,15 @@ def upstream_digest(cls) -> Optional[str]:
         return None
 
 
-# ------------------------------------------------------------------------------------------------------------ the hoisted forward
 def _versions(ts) -> tuple:
     return tuple(int(getattr(t, "_version", 0)) for t in ts)
 
 
 def _prologue(self, S_inputs_I, S_trunk_I, Z_trunk_II):
-    """af3_auxiliary_heads.py:97-98, 101, 104-127 verbatim (the statements that do not read X_pred_L / seq / rep_atoms)."""
+    """Compute the part of the confidence head that does not read `X_pred_L`.
+
+    Follows af3_auxiliary_heads.py:97-98, 101, 104-127 verbatim.
+    """
     import torch.nn.functional as F
     # stopgrad on S_trunk_I, Z_trunk_II, X_pred_L but not S_inputs_I (4.3.5)
     S_trunk_I = S_trunk_I.detach().float()  # B, L, 384
@@ -101,7 +102,7 @@ def _prologue(self, S_inputs_I, S_trunk_I, Z_trunk_II):
         S_inputs_I = F.layer_norm(
             S_inputs_I, normalized_shape=(S_inputs_I.shape[-1])
         )
-    elif STATE["fastln"]:                                                     # lever confln: the same three whole-tensor normalisations by a multi-block reduction (_whole_layer_norm)
+    elif STATE["fastln"]:  # Faster whole-tensor layer norms, enabled by `confln`.
         S_trunk_I = _whole_layer_norm(S_trunk_I)
         Z_trunk_II = _whole_layer_norm(Z_trunk_II)
         S_inputs_I = _whole_layer_norm(S_inputs_I)
@@ -122,19 +123,25 @@ def _prologue(self, S_inputs_I, S_trunk_I, Z_trunk_II):
 
 
 def _whole_layer_norm(x, eps: float = LN_EPS):
-    """``F.layer_norm(x, normalized_shape=x.shape)`` (no weight / bias: one mean and one biased variance over EVERY element) as
-    ``(x - mean) * rsqrt(var + eps)`` with ``torch.var_mean(x, correction=0)`` — fp32 in, fp32 out, a grid-wide reduction instead of the
-    row-wise kernel's single block. Counted (``fastln_calls``)."""
+    """Apply a whole-tensor layer norm using `torch.var_mean`.
+
+    Matches `F.layer_norm(x, normalized_shape=x.shape)` up to summation order.
+    """
     import torch
+
     var, mean = torch.var_mean(x, correction=0)
     STATE["fastln_calls"] = int(STATE["fastln_calls"]) + 1
     return (x - mean) * torch.rsqrt(var + eps)
 
 
 def _tail(self, S_trunk_I, Z_trunk_II, X_pred_L, seq, rep_atoms, frame_atom_idxs):
-    """af3_auxiliary_heads.py:99-100, 102, 129-218 verbatim (everything from the distance embedding on), on the prologue's outputs."""
+    """Run the per-sample remainder of the confidence head on the prologue's outputs.
+
+    Follows af3_auxiliary_heads.py:99-100, 102, 129-218 verbatim.
+    """
     import torch
     import torch.nn.functional as F
+
     M = sys.modules[HEADS_MODULE]
     discretize_distance_matrix, calc_Cb_distances = M.discretize_distance_matrix, M.calc_Cb_distances
     if X_pred_L is not None:
@@ -234,10 +241,19 @@ def _tail(self, S_trunk_I, Z_trunk_II, X_pred_L, seq, rep_atoms, frame_atom_idxs
 
 
 def forward(self, S_inputs_I, S_trunk_I, Z_trunk_II, X_pred_L, seq, rep_atoms, frame_atom_idxs=None):
-    """``ConfidenceHead.forward`` with the sample-invariant prologue read from the per-item cache (computed on its first call)."""
+    """Run `ConfidenceHead.forward`, reusing the cached prologue when inputs match.
+
+    Each sample gets a clone of the cached `S_trunk_I`, but the cached pair tensor is shared, so
+    `_tail` must not modify it in place.
+    """
     prev = _PREV["forward"]
-    if not STATE["on"] or Z_trunk_II is None or not getattr(Z_trunk_II, "is_cuda", False) or (X_pred_L is None and self.use_Cb_distances):
-        STATE["passthrough"] = int(STATE["passthrough"]) + 1                  # off, or a call shape the hoist does not take (CPU tensors): the class's own forward
+    if (
+        not STATE["on"]
+        or Z_trunk_II is None
+        or not getattr(Z_trunk_II, "is_cuda", False)
+        or (X_pred_L is None and self.use_Cb_distances)
+    ):
+        STATE["passthrough"] = int(STATE["passthrough"]) + 1
         return prev(self, S_inputs_I, S_trunk_I, Z_trunk_II, X_pred_L, seq, rep_atoms, frame_atom_idxs=frame_atom_idxs)
     STATE["calls"] = int(STATE["calls"]) + 1
     key = (self, S_inputs_I, S_trunk_I, Z_trunk_II)
@@ -245,7 +261,7 @@ def forward(self, S_inputs_I, S_trunk_I, Z_trunk_II, X_pred_L, seq, rep_atoms, f
     with _LOCK:
         e = _CACHE["entry"]
         hit = e is not None and len(e["key"]) == 4 and all(a is b for a, b in zip(e["key"], key))
-        if hit and e["ver"] != ver:                                            # an operand was modified in place since the prologue ran: recompute, named
+        if hit and e["ver"] != ver:  # An input changed in place, so recompute.
             STATE["stale"] = int(STATE["stale"]) + 1
             hit = False
         if hit:
@@ -265,7 +281,6 @@ forward.__confhoist__ = True
 
 
 def clear(reason: str = "item") -> bool:
-    """Drop the cached prologue (end of an item). Returns whether an entry was held."""
     with _LOCK:
         held = _CACHE["entry"] is not None
         _CACHE["entry"] = None
@@ -275,14 +290,12 @@ def clear(reason: str = "item") -> bool:
 
 
 def _model_forward(self, *a, **k):
-    """``RF3WithConfidence.forward`` unchanged, the prologue cache dropped when it returns (or raises): nothing outlives the item."""
     try:
         return _PREV["model_forward"](self, *a, **k)
     finally:
         clear("item")
 
 
-# ------------------------------------------------------------------------------------------------------------ install
 def _cuda_ok():
     try:
         import torch
@@ -294,7 +307,6 @@ def _cuda_ok():
 
 
 def enable(heads_module=None) -> dict:
-    """Install the hoisted forward on ``ConfidenceHead`` (class-wide: every instance, the model's one). Idempotent. Returns :func:`describe`."""
     if STATE["installed"]:
         STATE["on"] = True
         return describe()
@@ -302,9 +314,12 @@ def enable(heads_module=None) -> dict:
     if M is None:
         try:
             import importlib
+
             M = importlib.import_module(HEADS_MODULE)
-        except Exception as e:                                                  # noqa: BLE001 — upstream absent: named, not installed
-            STATE.update(on=False, reason=f"{HEADS_MODULE} is not importable: {type(e).__name__}: {e}", refusal="upstream_absent")
+        except Exception as e:  # noqa: BLE001
+            STATE.update(
+                on=False, reason=f"{HEADS_MODULE} is not importable: {type(e).__name__}: {e}", refusal="upstream_absent"
+            )
             return describe()
     cls = getattr(M, "ConfidenceHead", None)
     if cls is None:
@@ -316,9 +331,16 @@ def enable(heads_module=None) -> dict:
         return describe()
     dg = upstream_digest(cls)
     STATE["upstream_sha12"] = (dg or "unreadable")[:12]
-    if dg != FORWARD_NORM_SHA256:                                              # another foundry: the carried tail is not its code — refused by name, stock's forward stays
-        STATE.update(on=False, reason=f"ConfidenceHead.forward's source ({STATE['upstream_sha12']}) is not the pin's ({FORWARD_NORM_SHA256[:12]}): "
-                                      f"the hoist carries the pin's statements and does not replace code it has not read", refusal=f"upstream_bytes:{STATE['upstream_sha12']}")
+    if dg != FORWARD_NORM_SHA256:  # Leave upstream's forward in place if its source differs from the pinned one.
+        STATE.update(
+            on=False,
+            reason=(
+                "ConfidenceHead.forward source does not match the supported version (checksum "
+                f"{STATE['upstream_sha12']}, expected {FORWARD_NORM_SHA256[:12]}), so the confhoist "
+                "optimization is not applied"
+            ),
+            refusal=f"upstream_bytes:{STATE['upstream_sha12']}",
+        )
         return describe()
     _PREV["forward"], _PREV["cls"] = cls.forward, cls
     forward.__wrapped_confhoist__ = cls.forward
@@ -329,7 +351,7 @@ def enable(heads_module=None) -> dict:
 
 
 def wrap_model(model_module=None) -> bool:
-    """Wrap ``RF3WithConfidence.forward`` so the cache is dropped per item (idempotent; a no-op until ``rf3.model.RF3`` has executed)."""
+    """Wrap `RF3WithConfidence.forward` so the prologue cache is dropped after each call."""
     if STATE["model_wrapped"]:
         return True
     M = model_module or sys.modules.get(MODEL_MODULE)
@@ -343,7 +365,6 @@ def wrap_model(model_module=None) -> bool:
 
 
 def disable() -> None:
-    """Restore the class's own forward(s); the cache is dropped."""
     clear("disable")
     if STATE["installed"] and _PREV["cls"] is not None:
         _PREV["cls"].forward = _PREV["forward"]
@@ -353,25 +374,20 @@ def disable() -> None:
 
 
 def decline(kind: str, why: str) -> dict:
-    """Off BY NAME for this process (``conflict:<kind>`` on the LEVER line; the tally block carries the sentence): nothing is installed."""
     STATE.update(on=False, conflict=kind, reason=why)
     return describe()
 
 
 def arm(rep: dict, install_watch: Callable) -> dict:
-    """Activation-time hook: when the row names ``confhoist``, patch ``ConfidenceHead`` as soon as its module executes and wrap the model's
-    forward as soon as ``rf3.model.RF3`` executes (``install_watch(trigger, callback, rep)`` is the kit's one import-watch installer, so a
-    watch another lever holds on the same module is chained, never replaced); modules imported already are patched at once. Records
-    ``rep["confhoist"]`` (:func:`describe`)."""
     levers = rep.get("levers") or []
-    if LN_NAME in levers and NAME not in levers:                               # confln without its prologue: refused by name (the tally's ln block carries it; fold's verdict fails)
+    if LN_NAME in levers and NAME not in levers:
         STATE.update(fastln=False, fastln_refusal=LN_REQUIRES)
         rep[LN_NAME] = describe_ln()
     if NAME not in levers or STATE["armed"]:
         return rep
     STATE["armed"] = True
     STATE["fastln"] = LN_NAME in levers
-    if int(rep.get("n_gpu") or 1) > 1:                                        # the row-sharded line owns the head's forward: off by name, every rank alike
+    if int(rep.get("n_gpu") or 1) > 1:  # With multiple GPUs, a sharded implementation handles `ConfidenceHead.forward`.
         rep[NAME] = decline("n_gpu", CONFLICT_N_GPU)
         if STATE["fastln"]:
             rep[LN_NAME] = describe_ln()
@@ -399,38 +415,58 @@ def arm(rep: dict, install_watch: Callable) -> dict:
 
 
 def describe_ln() -> dict:
-    """The confln lever's tally block: on / calls / ok / reason (a refusal without confhoist, or confhoist's own state when it did not engage)."""
     d = describe()
     on = bool(STATE["fastln"]) and d["installed"]
-    out = {"name": LN_NAME, "on": on, "calls": int(STATE["fastln_calls"]), "refusal": STATE["fastln_refusal"], "conflict": d.get("conflict"),
-           "impl": __file__, "construction": "torch.var_mean(correction=0); (x-mean)*rsqrt(var+eps)", "eps": LN_EPS}
+    out = {
+        "name": LN_NAME,
+        "on": on,
+        "calls": int(STATE["fastln_calls"]),
+        "refusal": STATE["fastln_refusal"],
+        "conflict": d.get("conflict"),
+        "impl": __file__,
+        "construction": "torch.var_mean(correction=0); (x-mean)*rsqrt(var+eps)",
+        "eps": LN_EPS,
+    }
     if STATE["fastln_refusal"]:
         out.update(ok=False, reason=f"{LN_NAME}:refused:{STATE['fastln_refusal']}")
     elif d.get("conflict"):
         out.update(ok=True, reason=d.get("reason"))
     else:
-        out.update(ok=bool(on and d["ok"]), reason=None if (on and d["ok"]) else (d.get("reason") or f"{NAME} did not engage"))
+        out.update(
+            ok=bool(on and d["ok"]), reason=None if (on and d["ok"]) else (d.get("reason") or f"{NAME} was not enabled")
+        )
     return out
 
 
-# ------------------------------------------------------------------------------------------------------------ report surface
 def describe() -> dict:
     census = {k: int(STATE[k]) for k in ("calls", "prologues", "reused", "cleared", "stale", "passthrough")}
-    d = {"name": NAME, "on": bool(STATE["on"]), "installed": bool(STATE["installed"]), "model_wrapped": bool(STATE["model_wrapped"]),
-         "armed": bool(STATE["armed"]), "reason": STATE["reason"], "refusal": STATE["refusal"], "conflict": STATE["conflict"],
-         "upstream_sha12": STATE["upstream_sha12"], "pin_sha12": FORWARD_NORM_SHA256[:12], "impl": __file__, "census": census}
+    d = {
+        "name": NAME,
+        "on": bool(STATE["on"]),
+        "installed": bool(STATE["installed"]),
+        "model_wrapped": bool(STATE["model_wrapped"]),
+        "armed": bool(STATE["armed"]),
+        "reason": STATE["reason"],
+        "refusal": STATE["refusal"],
+        "conflict": STATE["conflict"],
+        "upstream_sha12": STATE["upstream_sha12"],
+        "pin_sha12": FORWARD_NORM_SHA256[:12],
+        "impl": __file__,
+        "census": census,
+    }
     bad = problems(d)
-    d["ok"] = not bad and (d["installed"] or d["conflict"] is not None)     # the pred verdict (fold.lever_failures): engaged cleanly or declined by name; the CPU helper's no-op is ok=False with no problems (pf.py's convention)
+    d["ok"] = not bad and (d["installed"] or d["conflict"] is not None)
     if bad:
         d["reason"] = "; ".join(bad)
     elif not d["ok"] and not d["reason"]:
-        d["reason"] = f"{HEADS_MODULE} never executed in this process (the hoist was armed, nothing to patch)"
+        d["reason"] = (
+            f"{HEADS_MODULE} was never imported in this process, so the confhoist optimization was not applied"
+        )
     return d
 
 
 def problems(desc: Optional[dict] = None) -> List[str]:
-    """The pred verdict's failures for this lever: a refusal by name (upstream bytes / absent / no torch), or samples served while the model
-    wrapper that bounds the cache to the item is missing. The CPU helper's named no-op and a process that never ran the head are not failures."""
+    """Return this optimization's installation and cache errors."""
     d = desc or describe()
     out = []
     if d.get("refusal"):
@@ -443,7 +479,12 @@ def problems(desc: Optional[dict] = None) -> List[str]:
 
 
 def lever_tokens(desc: Optional[dict] = None) -> List[tuple]:
-    """(key, value) tokens for the LEVER line: calls / prologues / reused / cleared (+ upstream sha12)."""
     d = desc or describe()
     c = d["census"]
-    return [("calls", c["calls"]), ("prologues", c["prologues"]), ("reused", c["reused"]), ("cleared", c["cleared"]), ("upstream", d.get("upstream_sha12"))]
+    return [
+        ("calls", c["calls"]),
+        ("prologues", c["prologues"]),
+        ("reused", c["reused"]),
+        ("cleared", c["cleared"]),
+        ("upstream", d.get("upstream_sha12")),
+    ]

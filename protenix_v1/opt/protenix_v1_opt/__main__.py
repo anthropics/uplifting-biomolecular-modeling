@@ -1,21 +1,31 @@
-"""``python -m protenix_v1_opt ...`` / the ``protenix-v1-opt`` console script -> :func:`protenix_v1_opt.cli.main`. Statement one is the
-core pin gate (_core_gate.gate: the ``opt_core`` this interpreter would import, located without importing it, is the one
-opt/pyproject.toml [tool.opt_core] pins — else ``NOT ACTIVE: reason=core_missing:opt_core | core_mismatch: … | core_pin_unreadable: …``,
-exit 3); statement two the producers gate (_producers: every core module this package imports resolves, else
-``reason=producer_missing:<modules>``, exit 3); only then the package resolves."""
+"""Entry point that checks the pinned `opt_core` and required modules, then runs the CLI."""
+
+import os
 import sys
 
-TAG = "protenix-v1-opt"          # == report.TAG (the gate runs before report can import)
+# Must match `report.TAG`. Not imported from `report`, because the `opt_core` check runs before `report` can load.
+TAG = "protenix-v1-opt"
 
 
 def main(argv=None):
     from ._core_gate import gate
+
     gate(__file__, tag=TAG)
     from ._producers import refuse_if_missing
+
     refuse_if_missing()
     from .cli import main as cli_main
-    return cli_main(argv)
+
+    code = cli_main(argv)
+    # With several GPUs, a failed process can hang on exit while the others wait for it, so limit that time.
+    # Do so only in the first GPU's process, since another one's exit could interrupt it as it writes the outputs.
+    if code and (rowpair := sys.modules.get(f"{__package__}.rowpair")) and rowpair.STATE["rank"] == 0:
+        rowpair.D.exit_code(code)
+    return code
 
 
+# For the installed command, keep the working directory off sys.path in child processes.
+if sys.argv and os.path.realpath(sys.argv[0]).endswith("-opt"):
+    os.environ["PYTHONSAFEPATH"] = "1"
 if __name__ == "__main__":
     sys.exit(main())

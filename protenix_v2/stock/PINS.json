@@ -48,8 +48,7 @@
     "sha256": "2bc08348d0efba438c109bb27be6fa25b611d371c60b8a8da3de387a4a0698ad",
     "bytes": 86882
    }
-  },
-  "note": "the six files the stock CLI downloads under PROTENIX_ROOT_DIR/common/ when absent (stock/src/runner/inference.py download_inference_cache: the four data caches, and release_date_cache.json + obsolete_to_successor.json under --use_template true); `run.sh install --weights DIR` fetches them and the checkpoint with that routine and checks these digests (opt/protenix_opt/weights.py); every route then reads them in place"
+  }
  },
  "wheel_requires": {
   "torch": "2.7.1",
@@ -66,7 +65,7 @@
   "cuequivariance-torch": "0.11.1",
   "cuequivariance-ops-torch-cu13": "0.11.1"
  },
- "pinned_stack_note": "installed: cuequivariance 0.11.1 (cu13) per pinned_stack; the vendored wheel's Requires-Dist declares ==0.8.0/cu12",
+ "pinned_stack_note": "The kit uses cuequivariance 0.11.1 (cu13), though the Protenix wheel asks for 0.8.0 (cu12).",
  "torch_build": {
   "dist_version": "2.13.0+cu130",
   "runtime_version": "2.13.0+cu130",
@@ -95,7 +94,6 @@
    "PF_",
    "PROTENIX_OPT",
    "CUEQ_TRITON_CACHE_DIR"
-  ],
-  "note": "every entry is a name prefix: the kit's switch families (PTX_*, FPF_*, INFOPT_*, PF_*), the package's own switches (PROTENIX_OPT*) and the cuEquivariance Triton cache override; a stock process carries none of them and no kit directory on PYTHONPATH"
+  ]
  }
 }

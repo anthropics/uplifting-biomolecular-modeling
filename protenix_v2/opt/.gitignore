@@ -1,4 +1,4 @@
-# local build artifacts of `pip install -e .` / setuptools: never part of the tree
+# Build artifacts from `pip install -e .`.
 build/
 *.egg-info/
 __pycache__/

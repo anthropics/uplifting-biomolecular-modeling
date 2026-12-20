@@ -1,25 +1,8 @@
-"""
-ptx_tp.dist -- the tensor-parallel (TP) communication contract: the row
-layout and the collectives (tensors in / tensors out).
+"""Tensor-parallel row layout and collectives for row-sharded pair tensors.
 
-Conventions
------------
-* A "pair" tensor X[N, N, C] is ROW-SHARDED: rank q holds X[q0:q1, :, :]
-  (contiguous), where (q0, q1) = Layout.bounds[q].
-* The row grid is P-INVARIANT: global rows are grouped in blocks of B (=128)
-  rows; rank q owns blocks [q*bpr, (q+1)*bpr) with bpr = ceil(ceil(N/B)/P).
-  Every rank boundary is a multiple of B, so a chunk grid whose chunk size
-  divides B never straddles a rank boundary.
-* Everything here is PURE DATA MOVEMENT (bit-preserving); no arithmetic is
-  performed on payload tensors (except the integer checksums).
-* P == 1 (or no process group) is always supported: identity semantics.
-
-Environment knobs
------------------
-PTX_TP_A2A_CHUNKS   number of channel groups used to stage all-to-all
-                    transposes (default 4; bounds the send+recv transient to
-                    2/chunks of the moved tensor).
+Rank q holds rows Layout.bounds[q] of an [N, N, C] tensor.
 """
+
 from __future__ import annotations
 
 import os
@@ -37,16 +20,8 @@ __all__ = [
 ]
 
 
-# --------------------------------------------------------------------------
-# process-group setup
-# --------------------------------------------------------------------------
 def init_from_env(backend: Optional[str] = None, timeout_s: int = 1800):
-    """Initialise torch.distributed from the torchrun environment.
-
-    Returns (P, rank, device).  NCCL on CUDA machines (device=cuda:LOCAL_RANK,
-    made current), gloo otherwise (CPU tests; also forced by PTX_TP_FORCE_CPU=1).
-    With WORLD_SIZE unset/1 no process group is created (P=1 semantics).
-    """
+    """Initialize torch.distributed from torchrun variables and return (P, rank, device)."""
     rank = int(os.environ.get("RANK", "0"))
     P = int(os.environ.get("WORLD_SIZE", "1"))
     local = int(os.environ.get("LOCAL_RANK", str(rank)))
@@ -60,11 +35,14 @@ def init_from_env(backend: Optional[str] = None, timeout_s: int = 1800):
         device = torch.device("cpu")
     if P > 1 and not dist.is_initialized():
         import datetime
+
         kw = dict(backend=backend, timeout=datetime.timedelta(seconds=timeout_s))
+        if store := os.environ.get("ROWPAIR_STORE"):
+            kw.update(init_method="file://" + store, rank=rank, world_size=P)
         if backend == "nccl":
             try:
                 dist.init_process_group(device_id=device, **kw)
-            except TypeError:  # older torch without device_id
+            except TypeError:  # Older torch versions lack the `device_id` argument.
                 dist.init_process_group(**kw)
         else:
             dist.init_process_group(**kw)
@@ -80,21 +58,10 @@ def barrier():
         dist.barrier()
 
 
-# --------------------------------------------------------------------------
-# Layout: the P-invariant global row grid
-# --------------------------------------------------------------------------
 class Layout:
-    """P-invariant row grid.
+    """Split N rows into B-row blocks spread over P ranks.
 
-    nb = ceil(N/B) blocks of B rows; bpr = ceil(nb/P) blocks per rank; rank q
-    owns global rows [q0,q1) = [min(N, q*bpr*B), min(N, (q+1)*bpr*B)).
-
-    Attributes: N, P, rank, B, nb, bpr, r0, r1, R (=r1-r0), Rmax (=bpr*B),
-    bounds (list of (q0,q1)), replicated (True iff N < P*B: then every tp_*
-    function must run the stock single-device statement on every rank and
-    all tensors stay whole; bounds become (0,N) for every rank).
-    Trailing ranks may own ZERO rows when N is small relative to P*B; all
-    primitives handle R == 0.
+    If N < P * B, every rank holds all rows. Otherwise, trailing ranks may own zero rows.
     """
 
     def __init__(self, N: int, P: int, rank: int, B: int = 128):
@@ -122,9 +89,10 @@ class Layout:
         return q1 - q0
 
     def chunks(self, chunk: int, q: Optional[int] = None) -> Iterator[Tuple[int, int]]:
-        """GLOBAL chunk grid range(0, N, chunk) clipped to rank q's rows:
-        yields (c0, c1) global with q0 <= c0 < c1 <= q1.  If `chunk` divides
-        B these are exactly stock's chunks that fall inside the rank's rows."""
+        """Yield global (c0, c1) chunks of range(0, N, chunk) clipped to rank q's rows.
+
+        These match upstream's chunks when `chunk` divides B.
+        """
         q0, q1 = self.bounds[self.rank if q is None else q]
         c = (q0 // chunk) * chunk
         while c < q1:
@@ -134,7 +102,6 @@ class Layout:
             c += chunk
 
     def local_blocks(self, rows_per_block: int, q: Optional[int] = None) -> Iterator[Tuple[int, int]]:
-        """LOCAL row sub-blocks [i0, i1) (local coordinates) of rank q's shard."""
         R = self.nrows(q)
         i = 0
         rows_per_block = max(1, int(rows_per_block))
@@ -146,22 +113,17 @@ class Layout:
         return self.rank if self.replicated else min(self.P - 1, i // self.Rmax)
 
     def __repr__(self) -> str:
-        return (f"Layout(N={self.N}, P={self.P}, rank={self.rank}, B={self.B}, r0={self.r0}, r1={self.r1}, "
-                f"R={self.R}, Rmax={self.Rmax}, replicated={self.replicated})")
+        return (
+            f"Layout(N={self.N}, P={self.P}, rank={self.rank}, B={self.B}, r0={self.r0}, r1={self.r1}, "
+            f"R={self.R}, Rmax={self.Rmax}, replicated={self.replicated})"
+        )
 
 
-
-# --------------------------------------------------------------------------
-# storage-agnostic pair-shard accessors (tensor fallbacks; when a ptx_tp.zstore
-# module is importable its storage-aware versions are bound instead, below)
-# --------------------------------------------------------------------------
 def _t_zrows(z, i0: int, i1: int) -> torch.Tensor:
-    """rows i0:i1 (LOCAL indices) of the shard as bf16/stock-dtype [i1-i0, N, C]; a VIEW for tensors."""
     return z[i0:i1]
 
 
 def _t_zwrite(z, i0: int, i1: int, x: torch.Tensor) -> None:
-    """copy rows back (no-op when x is the view itself)."""
     dst = z[i0:i1]
     if x.data_ptr() == dst.data_ptr() and x.shape == dst.shape and x.stride() == dst.stride():
         return
@@ -169,36 +131,31 @@ def _t_zwrite(z, i0: int, i1: int, x: torch.Tensor) -> None:
 
 
 def _t_zadd(z, i0: int, i1: int, delta: torch.Tensor) -> None:
-    """in-place z[i0:i1] += delta."""
     z[i0:i1] += delta
 
 
 def zmeta(z):
-    """(R, N, C, dtype, device) of a shard (tensor or ZStore duck-type)."""
     if hasattr(z, "zmeta"):
         return z.zmeta()
     return z.shape[0], z.shape[1], z.shape[2], z.dtype, z.device
 
 
-try:  # real implementations (fp8 storage aware) when the zstore module is installed
-    from ptx_tp.zstore import zrows, zwrite, zadd  # type: ignore  # noqa: F401
-except Exception:  # pragma: no cover
-    def zrows(z, i0, i1):
-        return z.zrows(i0, i1) if hasattr(z, "zrows") else _t_zrows(z, i0, i1)
+def _zrows(z, i0, i1):
+    return z.zrows(i0, i1) if hasattr(z, "zrows") else _t_zrows(z, i0, i1)
 
-    def zwrite(z, i0, i1, x):
-        return z.zwrite(i0, i1, x) if hasattr(z, "zwrite") else _t_zwrite(z, i0, i1, x)
 
-    def zadd(z, i0, i1, delta):
-        return z.zadd(i0, i1, delta) if hasattr(z, "zadd") else _t_zadd(z, i0, i1, delta)
+def _zwrite(z, i0, i1, x):
+    return z.zwrite(i0, i1, x) if hasattr(z, "zwrite") else _t_zwrite(z, i0, i1, x)
 
-# --------------------------------------------------------------------------
-# internal helpers
-# --------------------------------------------------------------------------
+
+def _zadd(z, i0, i1, delta):
+    return z.zadd(i0, i1, delta) if hasattr(z, "zadd") else _t_zadd(z, i0, i1, delta)
+
+
+zrows, zwrite, zadd = _zrows, _zwrite, _zadd
+
+
 def _pad_rows(x: torch.Tensor, rows: int, dim: int = 0) -> torch.Tensor:
-    """Contiguous tensor with `rows` entries along `dim`, leading entries = x
-    (bit copy), padding zeroed.  No copy if x already has that shape and is
-    contiguous."""
     n = x.shape[dim]
     if n == rows and x.is_contiguous():
         return x
@@ -222,12 +179,12 @@ def _p2p_exchange(sends: Sequence[Tuple[torch.Tensor, int]], recvs: Sequence[Tup
 
 
 def _all_to_all_single(out: torch.Tensor, inp: torch.Tensor):
-    """all_to_all_single with P equal blocks along dim 0; P2P fallback."""
+    """Run all_to_all_single over dim 0, falling back to point-to-point ops."""
     P = dist.get_world_size()
     try:
         dist.all_to_all_single(out, inp)
         return
-    except (RuntimeError, NotImplementedError, ValueError):  # backend dependent
+    except (RuntimeError, NotImplementedError, ValueError):
         pass
     rank = dist.get_rank()
     out[rank].copy_(inp[rank])
@@ -236,13 +193,8 @@ def _all_to_all_single(out: torch.Tensor, inp: torch.Tensor):
     _p2p_exchange(sends, recvs)
 
 
-# --------------------------------------------------------------------------
-# gathers
-# --------------------------------------------------------------------------
 def all_gather_rows(x_shard: torch.Tensor, layout: Layout) -> torch.Tensor:
-    """x_shard[R_rank, ...] -> full [N, ...] on every rank (rank order).
-    Pad to Rmax, all_gather_into_tensor, return the leading-N view (global
-    row i lands at padded position i, so no unpad copy is needed)."""
+    """Gather row shards into the full [N, ...] tensor on every rank."""
     if layout.replicated or not is_dist() or layout.P == 1:
         return x_shard
     assert x_shard.shape[0] == layout.R, (tuple(x_shard.shape), repr(layout))
@@ -251,14 +203,13 @@ def all_gather_rows(x_shard: torch.Tensor, layout: Layout) -> torch.Tensor:
     out = x_shard.new_empty([layout.P * layout.Rmax] + rest)
     try:
         dist.all_gather_into_tensor(out, buf)
-    except (RuntimeError, NotImplementedError, ValueError):  # gloo fallback
-        dist.all_gather([out[q * layout.Rmax:(q + 1) * layout.Rmax] for q in range(layout.P)], buf)
+    except (RuntimeError, NotImplementedError, ValueError):
+        dist.all_gather([out[q * layout.Rmax : (q + 1) * layout.Rmax] for q in range(layout.P)], buf)
     return out[: layout.N]
 
 
 def gather_rows_to_rank0(x_shard: torch.Tensor, layout: Layout) -> Optional[torch.Tensor]:
-    """x_shard[R_rank, ...] -> full [N, ...] on rank 0 (None elsewhere);
-    point-to-point, only rank 0 allocates the full tensor."""
+    """Gather row shards on rank 0 only, returning None elsewhere."""
     if layout.replicated or not is_dist() or layout.P == 1:
         return x_shard if layout.rank == 0 else None
     assert x_shard.shape[0] == layout.R
@@ -267,16 +218,12 @@ def gather_rows_to_rank0(x_shard: torch.Tensor, layout: Layout) -> Optional[torc
         out = x_shard.new_empty([layout.P * layout.Rmax] + rest)
         if layout.R > 0:
             out[: layout.R].copy_(x_shard)
-        _p2p_exchange([], [(out[q * layout.Rmax:(q + 1) * layout.Rmax], q) for q in range(1, layout.P)])
+        _p2p_exchange([], [(out[q * layout.Rmax : (q + 1) * layout.Rmax], q) for q in range(1, layout.P)])
         return out[: layout.N]
     _p2p_exchange([(_pad_rows(x_shard.contiguous(), layout.Rmax, 0), 0)], [])
     return None
 
 
-# --------------------------------------------------------------------------
-# all-to-all window transpose (behind transpose_shards and the column-layout
-# contractions)
-# --------------------------------------------------------------------------
 def alltoall_window(
     provider: Callable[[int, int], torch.Tensor],
     layout: Layout,
@@ -290,21 +237,9 @@ def alltoall_window(
     chunks: Optional[int] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Generalised distributed transpose of a row-sharded X[N, N, C].
+    """Transpose a window of a row-sharded X[N, N, C] across ranks.
 
-    provider(c0, c1) must return THIS rank's block X[r0:r1, c0:c1, :] as a
-    tensor [R, c1-c0, C] (a view, or computed just in time); it is called once
-    per destination rank with that destination's column window.
-    For destination d the window is global columns [d0+off, min(d1, d0+off+width))
-    ((d0,d1) = bounds[d]); width=None means d's whole row range (off must be 0).
-
-    Every rank receives the data of ITS window rows i in [r0+off, min(r1, r0+off+width))
-    (W_v rows) over all j in [0, N):
-        out_layout "rows"   : out[w, j, c] = X[j, r0+off+w, c]  -> [W_v, N, C]
-        out_layout "gemm_a" : out[c, w, j] = X[j, r0+off+w, c]  -> [C, W_v, N]
-        out_layout "gemm_b" : out[c, j, w] = X[j, r0+off+w, c]  -> [C, N, W_v]
-    Bit-preserving.  Staged in `chunks` channel groups (PTX_TP_A2A_CHUNKS,
-    default 4): transient = provider blocks + out + 2/chunks*(W*N*C) send/recv.
+    provider(c0, c1) must return this rank's block X[r0:r1, c0:c1, :].
     """
     P, rank, N = layout.P, layout.rank, layout.N
     if width is None:
@@ -323,7 +258,6 @@ def alltoall_window(
         out = torch.empty(shape, dtype=dtype, device=device)
 
     def place(src_q: int, blk: torch.Tensor, c0: int, c1: int):
-        # blk: [R_src (j range = bounds[src_q]), Wv, c1-c0]
         j0, j1 = layout.bounds[src_q]
         if j1 <= j0 or Wv == 0:
             return
@@ -366,18 +300,10 @@ def alltoall_window(
     return out
 
 
-def transpose_shards(z_shard, layout: Layout, chunks: Optional[int] = None, *,
-                     block_rows: Optional[int] = None, out=None):
-    """z_shard[R, N, C] (rows r0:r1 of Z) -> zT_shard[R, N, C] with
-    zT_shard[i-r0, j, :] = Z[j, i, :]  (all_to_all over padded
-    [P, Rmax, W, C/chunks] blocks + local block transpose; bit-preserving).
-
-    z_shard / out may be plain tensors or ZStore objects (accessed only via
-    zrows / zwrite in row blocks).  block_rows (env PTX_TP_TRANSPOSE_BLOCK_ROWS,
-    default 0 = whole shard in one exchange) streams the transpose in output
-    row windows of that many rows (use multiples of 128) so that a full
-    stock-dtype copy of the shard is never materialised at once:
-    transient ~= 3 * block_rows * N * C elements (+ 2/chunks of one window)."""
+def transpose_shards(
+    z_shard, layout: Layout, chunks: Optional[int] = None, *, block_rows: Optional[int] = None, out=None
+):
+    """Return this rank's rows of Z transposed: out[i - r0, j] = Z[j, i]."""
     R, N, C, dtype, device = zmeta(z_shard)
     if layout.replicated or not is_dist() or layout.P == 1:
         zt = zrows(z_shard, 0, R).transpose(0, 1).contiguous()
@@ -388,10 +314,9 @@ def transpose_shards(z_shard, layout: Layout, chunks: Optional[int] = None, *,
     assert R == layout.R and N == layout.N, ((R, N, C), repr(layout))
     if block_rows is None:
         block_rows = int(os.environ.get("PTX_TP_TRANSPOSE_BLOCK_ROWS", "0"))
-    rb = int(os.environ.get("PTX_TP_ZROWS_BLOCK", "128"))  # read granularity for zrows
+    rb = int(os.environ.get("PTX_TP_ZROWS_BLOCK", "128"))
 
     def provider(c0, c1):
-        # my rows, columns c0:c1, read through zrows in row blocks
         if c1 <= c0:
             return torch.empty((R, 0, C), dtype=dtype, device=device)
         if not hasattr(z_shard, "zrows") and torch.is_tensor(z_shard):
@@ -403,42 +328,33 @@ def transpose_shards(z_shard, layout: Layout, chunks: Optional[int] = None, *,
         return blk
 
     if not block_rows or block_rows >= layout.Rmax:
-        res = alltoall_window(provider, layout, 0, None, C=C, dtype=dtype, device=device,
-                              out_layout="rows", chunks=chunks)
+        res = alltoall_window(
+            provider, layout, 0, None, C=C, dtype=dtype, device=device, out_layout="rows", chunks=chunks
+        )
         if out is None:
             return res
         zwrite(out, 0, res.shape[0], res)
         return out
     if out is None:
         out = torch.empty((R, N, C), dtype=dtype, device=device)
-    for w0 in range(0, layout.Rmax, block_rows):      # same schedule on every rank
+    for w0 in range(0, layout.Rmax, block_rows):  # Every rank must run the same window schedule.
         w1 = min(layout.Rmax, w0 + block_rows)
-        res = alltoall_window(provider, layout, w0, w1 - w0, C=C, dtype=dtype, device=device,
-                              out_layout="rows", chunks=chunks)
+        res = alltoall_window(
+            provider, layout, w0, w1 - w0, C=C, dtype=dtype, device=device, out_layout="rows", chunks=chunks
+        )
         if res.shape[0] > 0:
             zwrite(out, w0, w0 + res.shape[0], res)
         del res
     return out
 
 
-# --------------------------------------------------------------------------
-# ring streaming
-# --------------------------------------------------------------------------
-def ring_blocks(x_shard: torch.Tensor, layout: Layout, *, rows: Optional[Tuple[int, int]] = None,
-                dim: int = 0) -> Iterator[Tuple[int, torch.Tensor]]:
-    """Stream every rank's block around the ring; yields (q, x_q) for EVERY
-    rank q exactly once: t=0 the own block, then q = (rank - t) % P.
+def ring_blocks(
+    x_shard: torch.Tensor, layout: Layout, *, rows: Optional[Tuple[int, int]] = None, dim: int = 0
+) -> Iterator[Tuple[int, torch.Tensor]]:
+    """Stream each rank's block around the ring, yielding (q, x_q) once per rank.
 
-    rows=None    : x_shard is the rank's whole shard along `dim` (R_rank
-                   entries); blocks travel padded to Rmax; x_q has R_q entries.
-    rows=(j0,RB) : x_shard is the rank's LOCAL sub-slab [j0:j0+RB] (clipped to
-                   R) along `dim`; blocks travel padded to RB; x_q has
-                   clip(R_q - j0, 0, RB) entries (may be 0 -> still yielded).
-    isend/irecv double-buffered on padded buffers.  The generator MUST be run to
-    exhaustion on every rank (the prefetch for step t+1 is posted before x_t is
-    yielded).  The consumer must be done READING x_q before calling next() (on CUDA ordinary stream ordering is
-    enough: the later irecv into that buffer is ordered after kernels already
-    enqueued on the current stream)."""
+    Run the generator to exhaustion on every rank, and finish reading x_q before calling next().
+    """
     P, rank = layout.P, layout.rank
     if rows is None:
         unit = layout.Rmax
@@ -451,20 +367,21 @@ def ring_blocks(x_shard: torch.Tensor, layout: Layout, *, rows: Optional[Tuple[i
         yield rank, x_shard
         return
     assert x_shard.shape[dim] == valid(rank), (tuple(x_shard.shape), dim, valid(rank), rows)
-    own = _pad_rows(x_shard, unit, dim)          # == x_shard itself when already padded & contiguous
+    own = _pad_rows(x_shard, unit, dim)
     cur = own
-    bufs = [torch.empty_like(own), None]         # recv targets alternate: step t receives into bufs[t % 2]
+    bufs = [torch.empty_like(own), None]
     nxt_rank, prv_rank = (rank + 1) % P, (rank - 1) % P
     for t in range(P):
         q = (rank - t) % P
         reqs = None
         if t < P - 1:
-            if bufs[t % 2] is None:              # t == 1: reuse our private padded copy if we made one
+            if bufs[t % 2] is None:
                 bufs[1] = own if own is not x_shard else torch.empty_like(own)
             tgt = bufs[t % 2]
             assert tgt.data_ptr() != cur.data_ptr()
-            reqs = dist.batch_isend_irecv([dist.P2POp(dist.isend, cur, nxt_rank),
-                                           dist.P2POp(dist.irecv, tgt, prv_rank)])
+            reqs = dist.batch_isend_irecv(
+                [dist.P2POp(dist.isend, cur, nxt_rank), dist.P2POp(dist.irecv, tgt, prv_rank)]
+            )
         yield q, cur.narrow(dim, 0, valid(q))
         if reqs is not None:
             for r in reqs:
@@ -472,9 +389,7 @@ def ring_blocks(x_shard: torch.Tensor, layout: Layout, *, rows: Optional[Tuple[i
             cur = bufs[t % 2]
 
 
-# --------------------------------------------------------------------------
-# replicated-tensor checks / object broadcast
-# --------------------------------------------------------------------------
+# These definitions of _int_view and _xor_fold are overridden below.
 def _int_view(t: torch.Tensor) -> torch.Tensor:
     t = t.detach().contiguous().reshape(-1)
     nb = t.element_size() * t.numel()
@@ -495,14 +410,12 @@ def _xor_fold(v: torch.Tensor) -> int:
         if n % 2 == 1:
             v = torch.cat([v, v.new_zeros(1)])
             n += 1
-        v = torch.bitwise_xor(v[: n // 2], v[n // 2:])
+        v = torch.bitwise_xor(v[: n // 2], v[n // 2 :])
     return int(v.item()) if v.numel() else 0
 
 
 def allreduce_checksum(t: torch.Tensor, name: str = "tensor", raise_on_mismatch: bool = True):
-    """Assert a REPLICATED tensor is bitwise identical on all ranks.
-    checksum = (numel, wrapping int64 sum of the int view, xor-fold).
-    Returns the list of per-rank checksums."""
+    """Gather per-rank checksums of `t` and raise if they differ."""
     v = _int_view(t)
     local = (int(t.numel()), int(v.sum().item()) if v.numel() else 0, _xor_fold(v))
     if not is_dist():
@@ -515,7 +428,6 @@ def allreduce_checksum(t: torch.Tensor, name: str = "tensor", raise_on_mismatch:
 
 
 def broadcast_obj(obj, src: int = 0):
-    """Broadcast a picklable object from src; returns it on every rank."""
     if not is_dist():
         return obj
     box = [obj if dist.get_rank() == src else None]
@@ -523,12 +435,6 @@ def broadcast_obj(obj, src: int = 0):
     return box[0]
 
 
-# =====================================================================================================================
-# Additional helpers. (a) pure data-movement helpers used by the confidence seam -- zclone / zalloc_like / zblocks /
-# gather_cat_to_rank0 / transpose_blocks (bit-preserving; transpose_shards above is the whole-shard form); (b) small driver
-# conveniences used by the launcher / bcast / trimul code -- world(), allreduce_(), checksum(), zlen(). Nothing above is redefined
-# except _int_view / _xor_fold: the later bindings are the ones every function of this module resolves at call time.
-# =====================================================================================================================
 ZBLOCK = 128
 
 
@@ -542,11 +448,8 @@ def _is_nccl() -> bool:
     return dist.is_initialized() and dist.get_backend() == "nccl"
 
 
-# ----------------------------------------------------------------------------- layout
-
-
 def world():
-    """(P, rank) of the default group, or from the torchrun env without a process group."""
+    """Return (world_size, rank), falling back to torchrun's environment variables."""
     if is_dist():
         return dist.get_world_size(), dist.get_rank()
     return int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0"))
@@ -556,8 +459,10 @@ REDUCE_OPS = ("sum", "max", "min")
 
 
 def allreduce_(t: torch.Tensor, op: str = "sum") -> torch.Tensor:
-    """In place ``t = op over ranks (t)`` (``sum`` | ``max`` | ``min``) on the default group; returns ``t``. The identity at P == 1.
-    Called at points every rank reaches (it is a collective)."""
+    """Reduce `t` in place across ranks with sum, max or min.
+
+    This is a collective, so every rank must call it.
+    """
     if op not in REDUCE_OPS:
         raise ValueError(f"allreduce_: op {op!r} not in {REDUCE_OPS}")
     if not is_dist():
@@ -567,7 +472,6 @@ def allreduce_(t: torch.Tensor, op: str = "sum") -> torch.Tensor:
 
 
 def zlen(z) -> int:
-    """number of LOCAL rows of a shard (tensor or store-like with .R / __len__)."""
     return int(z.shape[0]) if hasattr(z, "shape") else int(getattr(z, "R", None) or len(z))
 
 
@@ -586,7 +490,6 @@ def _int_view(t: torch.Tensor) -> torch.Tensor:
 
 
 def checksum(t: torch.Tensor):
-    """(numel, sum of the integer view, xor-fold of the integer view) -- cheap bitwise fingerprint (driver/bcast debug)."""
     iv = _int_view(t).reshape(-1)
     if iv.numel() == 0:
         return 0, 0, 0
@@ -597,17 +500,15 @@ def checksum(t: torch.Tensor):
         if n % 2:
             x = torch.cat([x, x.new_zeros(1)])
             n += 1
-        x = torch.bitwise_xor(x[: n // 2], x[n // 2:])
+        x = torch.bitwise_xor(x[: n // 2], x[n // 2 :])
     return int(t.numel()), s, int(x.item())
 
 
 def zclone(z):
-    """Private per-sample copy of a shard (tensor fallback: .clone())."""
     return z.clone()
 
 
 def zalloc_like(z, dtype=None, rows: Optional[int] = None):
-    """New shard container shaped like z (tensor fallback: torch.empty)."""
     shape = list(z.shape)
     if rows is not None:
         shape[0] = rows
@@ -615,17 +516,12 @@ def zalloc_like(z, dtype=None, rows: Optional[int] = None):
 
 
 def zblocks(R: int, step: int = ZBLOCK):
-    """LOCAL row blocks (i0, i1) of size `step` (tail shorter)."""
     for i0 in range(0, R, step):
         yield i0, min(R, i0 + step)
 
 
-# ----------------------------------------------------------------------------- collectives
-
-
 def gather_cat_to_rank0(piece: torch.Tensor, counts: list, device=None) -> Optional[torch.Tensor]:
-    """Variable-length row concat to rank 0: rank q contributes `piece` with counts[q] rows
-    (counts known on every rank).  Returns cat over ranks (rank order) on rank 0, None elsewhere."""
+    """Gather variable-size pieces into one tensor on rank 0, returning None elsewhere."""
     P, rank = _world()
     piece = piece.contiguous()
     assert piece.shape[0] == counts[rank], (piece.shape, counts, rank)
@@ -639,9 +535,9 @@ def gather_cat_to_rank0(piece: torch.Tensor, counts: list, device=None) -> Optio
             n = int(counts[q])
             if n > 0:
                 if q == 0:
-                    full[o: o + n] = piece
+                    full[o : o + n] = piece
                 else:
-                    dist.recv(full[o: o + n], src=q)
+                    dist.recv(full[o : o + n], src=q)
             o += n
         return full
     if counts[rank] > 0:
@@ -650,16 +546,14 @@ def gather_cat_to_rank0(piece: torch.Tensor, counts: list, device=None) -> Optio
 
 
 def transpose_blocks(z_shard, layout: Layout, step: int = ZBLOCK):
-    """Block-streamed transpose.  Yields (i0, i1, zT_blk) for this rank's LOCAL row blocks
-    [i0, i1) (size `step`, ascending; tail shorter) with  zT_blk[i - i0, j, :] = z[j, r0 + i, :]
-    for ALL global j.  zT_blk is a transposed view of a [N, i1-i0, C] column block assembled by
-    ONE all_to_all_single per round (variable split sizes, no padding); peak transient is
-    O(N * step * C) - a full transposed copy of the shard never exists.  Pure data movement
-    (bit-preserving).  Collective: every rank runs max_q ceil(R_q / step) rounds."""
+    """Yield (i0, i1, block) for local rows i0:i1 of the transposed pair tensor.
+
+    This is a collective, so every rank must exhaust the generator.
+    """
     P, R, N, r0 = layout.P, layout.R, layout.N, layout.r0
     if layout.replicated:
         full = zrows(z_shard, 0, N)
-        for (i0, i1) in zblocks(N, step):
+        for i0, i1 in zblocks(N, step):
             yield i0, i1, full[:, i0:i1].transpose(0, 1)
         return
     probe = zrows(z_shard, 0, min(1, R))
@@ -668,13 +562,14 @@ def transpose_blocks(z_shard, layout: Layout, step: int = ZBLOCK):
     for c in C:
         Cn *= int(c)
     n_rounds = max(-(-layout.nrows(q) // step) for q in range(P))
-    if not _is_nccl():  # gloo / CPU debug fallback: all-gather once, slice column blocks
+    if not _is_nccl():
         mine = zrows(z_shard, 0, R)
         full = all_gather_rows(mine.contiguous(), layout)
-        for (i0, i1) in zblocks(R, step):
-            yield i0, i1, full[:, r0 + i0: r0 + i1].transpose(0, 1)
+        for i0, i1 in zblocks(R, step):
+            yield i0, i1, full[:, r0 + i0 : r0 + i1].transpose(0, 1)
         return
-    zr = zrows(z_shard, 0, R)                              # [R, N, C] view of my rows
+    zr = zrows(z_shard, 0, R)
+
     def _blk(q, t):
         q0, q1 = layout.bounds[q]
         g0 = q0 + t * step
@@ -683,11 +578,11 @@ def transpose_blocks(z_shard, layout: Layout, step: int = ZBLOCK):
 
     for t in range(n_rounds):
         in_pieces, in_sizes, out_sizes = [], [], []
-        _, my_b = _blk(layout.rank, t)                     # width of MY t-th block (0 if none)
+        _, my_b = _blk(layout.rank, t)
         for q in range(P):
             g0, b_q = _blk(q, t)
             if b_q > 0 and R > 0:
-                in_pieces.append(zr[:, g0:g0 + b_q].reshape(R * b_q, Cn))   # copy: (row j, col) row-major
+                in_pieces.append(zr[:, g0 : g0 + b_q].reshape(R * b_q, Cn))
             in_sizes.append(R * b_q)
             out_sizes.append(layout.nrows(q) * my_b)
         inp = torch.cat(in_pieces, 0) if in_pieces else probe.new_zeros((0, Cn))
@@ -696,20 +591,23 @@ def transpose_blocks(z_shard, layout: Layout, step: int = ZBLOCK):
         del inp, in_pieces
         if my_b > 0:
             i0 = t * step
-            colblock = out.view((N, my_b) + C)                # z[:, r0+i0 : r0+i0+my_b, :] (rank-ordered rows)
+            colblock = out.view((N, my_b) + C)
             yield i0, i0 + my_b, colblock.transpose(0, 1)
         del out
 
 
-__all__ = list(__all__) + ["ZBLOCK", "world", "allreduce_", "zlen", "checksum", "zclone", "zalloc_like", "zblocks", "gather_cat_to_rank0", "transpose_blocks"]
+__all__ = list(__all__) + [
+    "ZBLOCK", "world", "allreduce_", "zlen", "checksum", "zclone", "zalloc_like", "zblocks",
+    "gather_cat_to_rank0", "transpose_blocks",
+]
 
 
-def _xor_fold(v):     # same fold as above: odd lengths are padded with a zero element (xor-neutral) at every halving; this later binding is the one used
+def _xor_fold(v):
     v = v.reshape(-1)
     while v.numel() > 1:
         n = v.numel()
         if n % 2:
             v = torch.cat([v, v.new_zeros(1)])
             n += 1
-        v = torch.bitwise_xor(v[: n // 2], v[n // 2:])
+        v = torch.bitwise_xor(v[: n // 2], v[n // 2 :])
     return int(v.item()) if v.numel() else 0

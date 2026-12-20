@@ -1,7 +1,5 @@
-"""The multi-GPU line's rank-side routing (tp_route): the frozen ROUTES table accounts for every public function/class of the carried
-modules it names (each is routed or in CARRIED with a reason); with the shared core's rowpair package importable, every routed name
-exists in its core module; install() rebinds the carried names to the core's objects at the carried module's import and prints the
-TP-ROUTE evidence line; bridge_env derives the core's rank environment from torchrun's; nothing is installed without the rank env."""
+"""Tests for routing bundled tensor-parallel modules to opt_core rowpair."""
+
 import ast
 import importlib
 import io
@@ -29,7 +27,9 @@ def test_routes_account_for_every_public_function_of_the_carried_modules():
         routed = set(names)
         kept = {n for (m, n) in tp_route.CARRIED if m == carried}
         assert routed <= defs, f"{carried}: routed names not defined in the carried module: {sorted(routed - defs)}"
-        assert defs == routed | kept, f"{carried}: public functions neither routed nor named CARRIED: {sorted(defs - routed - kept)}"
+        assert defs == routed | kept, (
+            f"{carried}: public functions neither routed nor named CARRIED: {sorted(defs - routed - kept)}"
+        )
         assert not (routed & kept)
         assert len(names) == len(set(names))
         assert core_module.startswith(tp_route.CORE_PKG + ".")
@@ -42,7 +42,9 @@ def _core_rowpair():
     try:
         return importlib.import_module(tp_route.CORE_PKG)
     except ImportError as e:
-        pytest.skip(f"the pinned core has no {tp_route.CORE_PKG} ({e}): the routing needs the core that carries mem.rowpair")
+        pytest.skip(
+            f"the pinned core has no {tp_route.CORE_PKG} ({e}): the routing needs the core that carries mem.rowpair"
+        )
 
 
 def test_every_routed_name_exists_in_its_core_module():
@@ -50,7 +52,9 @@ def test_every_routed_name_exists_in_its_core_module():
     try:
         import torch  # noqa: F401
     except ImportError:
-        pytest.skip("the core's rowpair modules import torch lazily at first attribute use; checked by source instead below")
+        pytest.skip(
+            "the core's rowpair modules import torch lazily at first attribute use; checked by source instead below"
+        )
     for carried, (core_module, names) in tp_route.ROUTES.items():
         for n in names:
             target = tp_route.ELSEWHERE.get((carried, n), core_module)
@@ -69,35 +73,60 @@ def test_every_routed_name_exists_in_its_core_module_by_source():
 
 
 def test_bridge_env_derives_the_core_rank_environment_from_torchruns():
-    env = {"RANK": "1", "WORLD_SIZE": "2", "LOCAL_RANK": "1", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29642", "TORCHELASTIC_RUN_ID": "run:7/x"}
+    env = {
+        "RANK": "1",
+        "WORLD_SIZE": "2",
+        "LOCAL_RANK": "1",
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": "29642",
+        "TORCHELASTIC_RUN_ID": "run:7/x",
+    }
     set_ = tp_route.bridge_env(env)
     assert env["ROWPAIR_RANK"] == "1" and env["ROWPAIR_WORLD"] == "2" and env["ROWPAIR_LOCAL_RANK"] == "1"
     assert env["ROWPAIR_ADDR"] == "127.0.0.1" and env["ROWPAIR_PORT"] == "29642"
-    assert env["ROWPAIR_STORE"].endswith(os.path.join("protenix_opt_rowpair-uid%d" % os.geteuid(), "run_7_x", "c10d_store")) and os.path.isdir(os.path.dirname(env["ROWPAIR_STORE"]))
-    assert set(set_) == {"ROWPAIR_RANK", "ROWPAIR_WORLD", "ROWPAIR_LOCAL_RANK", "ROWPAIR_ADDR", "ROWPAIR_PORT", "ROWPAIR_STORE"}
-    env2 = dict(env); env2["ROWPAIR_RANK"] = "0"; env2["ROWPAIR_STORE"] = "/x/store"
-    assert "ROWPAIR_RANK" not in tp_route.bridge_env(env2) and env2["ROWPAIR_RANK"] == "0" and env2["ROWPAIR_STORE"] == "/x/store"
-    assert tp_route.bridge_env({"PATH": "/bin"}) == {}                       # not a rank: untouched
+    assert env["ROWPAIR_STORE"].endswith(
+        os.path.join("protenix_opt_rowpair-uid%d" % os.geteuid(), "run_7_x", "c10d_store")
+    ) and os.path.isdir(os.path.dirname(env["ROWPAIR_STORE"]))
+    assert set(set_) == {
+        "ROWPAIR_RANK",
+        "ROWPAIR_WORLD",
+        "ROWPAIR_LOCAL_RANK",
+        "ROWPAIR_ADDR",
+        "ROWPAIR_PORT",
+        "ROWPAIR_STORE",
+    }
+    env2 = dict(env)
+    env2["ROWPAIR_RANK"] = "0"
+    env2["ROWPAIR_STORE"] = "/x/store"
+    assert (
+        "ROWPAIR_RANK" not in tp_route.bridge_env(env2)
+        and env2["ROWPAIR_RANK"] == "0"
+        and env2["ROWPAIR_STORE"] == "/x/store"
+    )
+    assert tp_route.bridge_env({"PATH": "/bin"}) == {}
 
 
 def test_rank_env_selects_the_route_and_a_single_gpu_run_installs_nothing(monkeypatch):
     env = tp.rank_env(2, "/o", exports={}, base={"PATH": "/bin"})
-    assert env[tp_route.ENV] == tp_route.WORD and tp_route.ENV in _autoload.DECLARED and tp_route.ENV == _autoload.ENV_TP_ROUTE
+    assert (
+        env[tp_route.ENV] == tp_route.WORD
+        and tp_route.ENV in _autoload.DECLARED
+        and tp_route.ENV == _autoload.ENV_TP_ROUTE
+    )
     monkeypatch.delenv(tp_route.ENV, raising=False)
-    assert not tp_route.selected() and tp_route._patches == []            # this (P=1) process: nothing armed
-    _autoload.route_tp_unit({})                                            # no rank env: a no-op
+    assert not tp_route.selected() and tp_route._patches == []
+    _autoload.route_tp_unit({})
     assert tp_route._patches == []
 
 
 def test_an_undeclared_route_value_exits_3(monkeypatch, capsys):
     with pytest.raises(SystemExit) as ei:
         _autoload.route_tp_unit({tp_route.ENV: "yes"})
-    assert ei.value.code == 3 and "PROTENIX_OPT_TP_ROUTE='yes' is not a declared value" in capsys.readouterr().err
+    assert ei.value.code == 3 and "PROTENIX_OPT_TP_ROUTE='yes' is invalid" in capsys.readouterr().err
 
 
 def test_install_rebinds_the_carried_names_to_the_core_in_a_rank_process():
-    """A child interpreter with the rank env imports the carried modules: every routed name IS the core's object, the CARRIED name is
-    the unit's own, and one TP-ROUTE line per carried module is printed (the events' evidence)."""
+    """Check that a rank process rebinds routed names to opt_core objects."""
     _core_rowpair()
     try:
         import torch  # noqa: F401
@@ -119,9 +148,17 @@ assert c.rowsplit_attention is not getattr(tm, "rowsplit_attention", None) and c
 assert os.environ["ROWPAIR_RANK"] == "0" and os.environ["ROWPAIR_STORE"]
 print("ROUTED-OK", len(tp_route._patches))
 """
-    env = dict(os.environ, RANK="0", WORLD_SIZE="2", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1", MASTER_PORT="29777",
-               PYTHONPATH=os.pathsep.join([UNIT, os.path.dirname(os.path.dirname(tp.__file__))] + [p for p in sys.path if p]))
-    env.pop(tp_route.ENV, None); env.pop("PROTENIX_OPT", None)
+    env = dict(
+        os.environ,
+        RANK="0",
+        WORLD_SIZE="2",
+        LOCAL_RANK="0",
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT="29777",
+        PYTHONPATH=os.pathsep.join([UNIT, os.path.dirname(os.path.dirname(tp.__file__))] + [p for p in sys.path if p]),
+    )
+    env.pop(tp_route.ENV, None)
+    env.pop("PROTENIX_OPT", None)
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stderr[-2000:]
     assert "ROUTED-OK" in r.stdout
@@ -129,4 +166,6 @@ print("ROUTED-OK", len(tp_route._patches))
     assert sorted(set(lines)) == sorted(tp_route.ROUTES), (lines, r.stderr[-1500:])
     n_patches = int(r.stdout.split("ROUTED-OK")[1].split()[0])
     from protenix_opt.tp_bind import census as tp_census
-    assert n_patches == len(tp_route.ROUTES) + 1 + len(tp_census.SITES) + 1   # per carried module + the launcher site + the census marks + the layout guard
+
+    # One patch per routed module and memory logging site, plus the launcher and layout guard.
+    assert n_patches == len(tp_route.ROUTES) + 1 + len(tp_census.SITES) + 1

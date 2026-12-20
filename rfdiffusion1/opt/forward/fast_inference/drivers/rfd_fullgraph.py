@@ -1,45 +1,34 @@
+# Parts are from RFdiffusion's RoseTTAFoldModel.py and Track_module.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): splits the
+# forward pass so that most of it runs as CUDA graphs.
+"""CUDA-graph replay of the RoseTTAFold forward pass in an RFdiffusion v1 denoising step.
+
+Everything through proj_state2 is one graph (A), and by default the output heads are another (B).
+Top-k refinement has a data-dependent edge count, so it runs eagerly. Requires the capture-safe
+patches from rfd_fastpath.
+
+Note that the graphed callables `_seg_A` / `_seg_B` below are line-by-line transcriptions of
+RoseTTAFoldModule.forward / IterativeSimulator.forward, restricted to return_infer=True.
 """
-rfd_fullgraph — lever W1: CUDA-graph replay of the WHOLE RoseTTAFold forward of an RFdiffusion v1 denoising step
-except the 4 data-dependent top-k refinement Str2Str calls (commit 86507b65; requires a torch 2.4 + dgl 2.4 stack and
-the rfd_fastpath levers {'chain_breaks','full_graph','rbf','msa_index'}, whose capture-safe patches the graphs rely on).
 
-Segments of RoseTTAFoldModule.forward(return_infer=True) per step:
-   A  latent_emb + full_emb + recycle(zeros) + templ_emb + simulator prologue + 4 extra IterBlocks + 32 main IterBlocks + proj_state2
-      -> ONE graph  (graphing the 36 blocks alone would leave ~2,000 eager launches/step in embeddings/template/glue)
-   R  4 x str_refiner (make_topk_graph: torch.topk + torch.where -> data-dependent edge count)             -> eager (unchanged code)
-   B  torch.stack(R/T/alpha) + aa_pred + lddt_pred + final-xyz einsum + pLDDT softmax                       -> ONE graph
-Everything is the upstream code called through the module objects (so rfd_fastpath's patched functions are used); the graphed
-callables `_seg_A` / `_seg_B` below are line-by-line transcriptions of RoseTTAFoldModule.forward / IterativeSimulator.forward
-restricted to the return_infer=True path, with the python loop unrolled inside the capture.
-
-Hardening:
- * value-keyed GENERATIONS: key = (idx values, B, N, L, motif_mask bytes, cyclic flag, t1d/t2d dims); one private memory pool per
-   generation shared by its graphs (A, B), captured in execution order, replayed in that order; static input buffers refreshed by
-   copy_ before every replay; outputs cloned before being returned; at most RFD_FG_MAX_GENERATIONS (default 2) resident;
-   generation-atomic reset only (reset_all()).
- * eager-first: the call that triggers a capture returns the EAGER result computed before warm-up/capture; the graph serves from
-   the next call on.
- * any capture error -> that generation falls back to eager permanently (counted, reported), never a silent mixed state.
- * non-infer calls (return_raw / return_full / use_checkpoint) and models with a timestep_embedder go to the upstream forward.
-
-Use:  rfd_fastpath.apply({...4 levers...}); rfd_fullgraph.apply(model); ...; rfd_fullgraph.stats()
-"""
-import os, gc
+import functools, os, gc
 import torch
 from opt_core.oom import is_oom
 import torch.nn as nn
 
-_cfg = dict(max_generations=int(os.environ.get('RFD_FG_MAX_GENERATIONS', '2')),
-            warmup=int(os.environ.get('RFD_FG_WARMUP', '2')),
-            graph_heads=int(os.environ.get('RFD_FG_HEADS', '1')))
+_cfg = dict(
+    max_generations=int(os.environ.get('RFD_FG_MAX_GENERATIONS', '2')),
+    warmup=int(os.environ.get('RFD_FG_WARMUP', '2')),
+    graph_heads=int(os.environ.get('RFD_FG_HEADS', '1')),
+)
 _state = dict(enabled=True, generations={}, n_replay=0, n_capture=0, n_generations_created=0, n_resets=0,
               individual_graph_pops=0, capture_errors=[], eager_fallback_calls=0,
               upstream_calls=0, capture_s=[])
 
 
-# --------------------------------------------------------------------------------------------- graphed segments (upstream code)
+# Graphed segments (upstream code).
 def _seg_A(model, msa_latent, msa_full, seq, xyz, idx, t1d, t2d, xyz_t, alpha_t, motif_mask, cyclic_reses):
-    """RoseTTAFoldModule.forward up to (and including) the 32 main blocks + proj_state2; returns what the refinement needs."""
+    """Run RoseTTAFoldModule.forward through the main blocks and proj_state2."""
     einsum = _upstream_einsum()
     B, N, L = msa_latent.shape[:3]
     msa_latent, pair, state = model.latent_emb(msa_latent, seq, idx, cyclic_reses)
@@ -53,7 +42,6 @@ def _seg_A(model, msa_latent, msa_full, seq, xyz, idx, t1d, t2d, xyz_t, alpha_t,
     state = state + state_recycle
     pair, state = model.templ_emb(t1d, t2d, alpha_t, xyz_t, pair, state, use_checkpoint=False)
     is_frozen_residue = motif_mask if model.freeze_track_motif else torch.zeros_like(motif_mask).bool()
-    # ---- IterativeSimulator.forward (extra + main part) ----
     sim = model.simulator
     xyz_in = xyz[:, :, :3]
     mm = is_frozen_residue
@@ -63,40 +51,64 @@ def _seg_A(model, msa_latent, msa_full, seq, xyz, idx, t1d, t2d, xyz_t, alpha_t,
     state = sim.proj_state(state)
     R_s, T_s, alpha_s = [], [], []
     for i_m in range(sim.n_extra_block):
-        R_in = R_in.detach(); T_in = T_in.detach()
+        R_in = R_in.detach()
+        T_in = T_in.detach()
         xyz_c = einsum('bnij,bnaj->bnai', R_in, xyz_in) + T_in.unsqueeze(-2)
-        msa_full, pair, R_in, T_in, state, alpha = sim.extra_block[i_m](msa_full, pair, R_in, T_in, xyz_c, state, idx,
-                                                                          motif_mask=mm, use_checkpoint=False, cyclic_reses=cyclic_reses)
-        R_s.append(R_in); T_s.append(T_in); alpha_s.append(alpha)
+        msa_full, pair, R_in, T_in, state, alpha = sim.extra_block[i_m](
+            msa_full,
+            pair,
+            R_in,
+            T_in,
+            xyz_c,
+            state,
+            idx,
+            motif_mask=mm,
+            use_checkpoint=False,
+            cyclic_reses=cyclic_reses,
+        )
+        R_s.append(R_in)
+        T_s.append(T_in)
+        alpha_s.append(alpha)
     msa = msa_latent
     for i_m in range(sim.n_main_block):
-        R_in = R_in.detach(); T_in = T_in.detach()
+        R_in = R_in.detach()
+        T_in = T_in.detach()
         xyz_c = einsum('bnij,bnaj->bnai', R_in, xyz_in) + T_in.unsqueeze(-2)
-        msa, pair, R_in, T_in, state, alpha = sim.main_block[i_m](msa, pair, R_in, T_in, xyz_c, state, idx,
-                                                                   motif_mask=mm, use_checkpoint=False, cyclic_reses=cyclic_reses)
-        R_s.append(R_in); T_s.append(T_in); alpha_s.append(alpha)
+        msa, pair, R_in, T_in, state, alpha = sim.main_block[i_m](
+            msa, pair, R_in, T_in, xyz_c, state, idx, motif_mask=mm, use_checkpoint=False, cyclic_reses=cyclic_reses
+        )
+        R_s.append(R_in)
+        T_s.append(T_in)
+        alpha_s.append(alpha)
     state = sim.proj_state2(state)
     return (msa, pair, state, R_in, T_in, xyz_in, tuple(R_s), tuple(T_s), tuple(alpha_s))
 
 
 def _seg_R(model, msa, pair, state, R_in, T_in, xyz_in, idx, motif_mask, cyclic_reses):
-    """the 4 top-k refinement calls — eager, upstream code."""
+    """Run the 4 top-k refinement calls — eager, upstream code."""
     einsum = _upstream_einsum()
     sim = model.simulator
     mm = motif_mask if model.freeze_track_motif else torch.zeros_like(motif_mask).bool()
     R_r, T_r, A_r = [], [], []
     for i_m in range(sim.n_ref_block):
-        R_in = R_in.detach(); T_in = T_in.detach()
+        R_in = R_in.detach()
+        T_in = T_in.detach()
         xyz_c = einsum('bnij,bnaj->bnai', R_in, xyz_in) + T_in.unsqueeze(-2)
-        R_in, T_in, state, alpha = sim.str_refiner(msa, pair, R_in, T_in, xyz_c, state, idx, top_k=64, motif_mask=mm, cyclic_reses=cyclic_reses)
-        R_r.append(R_in); T_r.append(T_in); A_r.append(alpha)
+        R_in, T_in, state, alpha = sim.str_refiner(
+            msa, pair, R_in, T_in, xyz_c, state, idx, top_k=64, motif_mask=mm, cyclic_reses=cyclic_reses
+        )
+        R_r.append(R_in)
+        T_r.append(T_in)
+        A_r.append(alpha)
     return state, tuple(R_r), tuple(T_r), tuple(A_r)
 
 
 def _seg_B(model, msa, pair, state, xyz, R_all, T_all, A_all):
-    """heads: equal statements to the return_infer branch of RoseTTAFoldModule.forward."""
+    """Compute the heads with the same code as the return_infer branch of RoseTTAFoldModule.forward."""
     einsum = _upstream_einsum()
-    R = torch.stack(R_all, dim=0); T = torch.stack(T_all, dim=0); alpha_s = torch.stack(A_all, dim=0)
+    R = torch.stack(R_all, dim=0)
+    T = torch.stack(T_all, dim=0)
+    alpha_s = torch.stack(A_all, dim=0)
     logits_aa = model.aa_pred(msa)
     lddt = model.lddt_pred(state)
     xyz_out = einsum('bnij,bnaj->bnai', R[-1], xyz[:, :, :3] - xyz[:, :, 1].unsqueeze(-2)) + T[-1].unsqueeze(-2)
@@ -109,9 +121,9 @@ def _seg_B(model, msa, pair, state, xyz, R_all, T_all, A_all):
 
 
 def _upstream_einsum():
-    """upstream binds `einsum` to opt_einsum.contract (RoseTTAFoldModel.py / Track_module.py via util_module import *), NOT torch.einsum;
-    the two pick different contraction kernels -> last-bit differences that the 36-block trunk amplifies to 1e-1. Use the very same symbol."""
+    """Return upstream's `einsum` (opt_einsum.contract) so that results match upstream's."""
     import rfdiffusion.Track_module as TM
+
     return TM.einsum
 
 
@@ -125,13 +137,19 @@ def _flatten(x):
     return out
 
 
-# --------------------------------------------------------------------------------------------- graph objects
+@functools.lru_cache(maxsize=None)
+def _stream(device, place):
+    """Return a cached side stream, since torch keeps a cuBLAS workspace per stream."""
+    return torch.cuda.Stream(device)
+
+
 class _Generation:
     def __init__(self, key):
         self.key = key
         self.pool = torch.cuda.graph_pool_handle()
-        self.stream = torch.cuda.Stream()
-        self.gA = None; self.gB = None
+        self.stream = _stream(torch.cuda.current_device(), len(_state['generations']))
+        self.gA = None
+        self.gB = None
         self.failed = False
         self.n_calls = 0
 
@@ -154,8 +172,12 @@ def _copy_into(buf, a):
 
 
 class _Captured:
-    """captured replay of fn(*args): tensors (also inside tuples/lists) become static input buffers refreshed by copy_ before
-    every replay; other python objects (the model) are baked in."""
+    """Capture fn(*args) as a CUDA graph with static input buffers.
+
+    Tensors in args, including those in tuples and lists, are copied into the buffers before each
+    replay. Other objects are baked in.
+    """
+
     def __init__(self, fn, args, gen):
         dev = next(a for a in args if torch.is_tensor(a)).device
         self.in_args = [_static_clone(a) for a in args]
@@ -177,7 +199,7 @@ class _Captured:
             _copy_into(buf, a)
         self.graph.replay()
         _state['n_replay'] += 1
-        return self.out          # STATIC buffers — caller must clone what leaves the module
+        return self.out  # Static buffers. Callers must clone what they keep.
 
 
 def _clone_struct(x):
@@ -196,16 +218,19 @@ def reset_all():
     gens = _state['generations']
     _state['generations'] = {}
     for g in list(gens.values()):
-        g.gA = None; g.gB = None
+        g.gA = None
+        g.gB = None
     del gens
     try:
         import rfd_fastpath
+
         rfd_fastpath.reset_caches()
     except Exception:
         pass
     gc.collect()
     if torch.cuda.is_available():
-        torch.cuda.synchronize(); torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
     _state['n_resets'] += 1
 
 
@@ -226,13 +251,19 @@ def _gen_key(idx, motif_mask, cyclic_reses, msa_latent, t1d, t2d):
 
 
 def supported():
+    import sys
+
     try:
         import dgl
+
         major = int(str(dgl.__version__).split('.')[0])
     except Exception as e:
-        return False, f'dgl import failed: {e}'
+        return False, f'dgl could not be imported ({e}).'
     if major < 2:
-        return False, f'dgl {dgl.__version__} < 2.0: CUDA-graph capture of DGL message passing unsupported (needs dgl >= 2.0, as installed in the kit image)'
+        return False, f'they need dgl 2.0 or newer, but dgl {dgl.__version__} is installed.'
+    # Without its tensor adapter, DGL ignores torch's current stream.
+    if 'rfd_se3fast' not in sys.modules and not getattr(dgl._ffi.base, 'tensor_adapter_loaded', True):
+        return False, f'dgl {dgl.__version__} was not built for torch {torch.__version__}.'
     if not torch.cuda.is_available():
         return False, 'no CUDA'
     return True, 'ok'
@@ -242,36 +273,106 @@ def apply(model):
     if hasattr(model, '_fg_orig_forward'):
         return True
     import time
+
     model._fg_orig_forward = model.forward
 
-    def forward(msa_latent, msa_full, seq, xyz, idx, t, t1d=None, t2d=None, xyz_t=None, alpha_t=None,
-                msa_prev=None, pair_prev=None, state_prev=None, return_raw=False, return_full=False, return_infer=False,
-                use_checkpoint=False, motif_mask=None, i_cycle=None, n_cycle=None, cyclic_reses=None):
-        if (not _state['enabled']) or (not return_infer) or return_raw or use_checkpoint or msa_prev is not None \
-                or hasattr(model, 'timestep_embedder') or motif_mask is None:
+    def forward(
+        msa_latent,
+        msa_full,
+        seq,
+        xyz,
+        idx,
+        t,
+        t1d=None,
+        t2d=None,
+        xyz_t=None,
+        alpha_t=None,
+        msa_prev=None,
+        pair_prev=None,
+        state_prev=None,
+        return_raw=False,
+        return_full=False,
+        return_infer=False,
+        use_checkpoint=False,
+        motif_mask=None,
+        i_cycle=None,
+        n_cycle=None,
+        cyclic_reses=None,
+    ):
+        if (
+            (not _state['enabled'])
+            or (not return_infer)
+            or return_raw
+            or use_checkpoint
+            or msa_prev is not None
+            or hasattr(model, 'timestep_embedder')
+            or motif_mask is None
+        ):
             _state['upstream_calls'] += 1
-            return model._fg_orig_forward(msa_latent, msa_full, seq, xyz, idx, t, t1d=t1d, t2d=t2d, xyz_t=xyz_t, alpha_t=alpha_t,
-                                          msa_prev=msa_prev, pair_prev=pair_prev, state_prev=state_prev, return_raw=return_raw,
-                                          return_full=return_full, return_infer=return_infer, use_checkpoint=use_checkpoint,
-                                          motif_mask=motif_mask, i_cycle=i_cycle, n_cycle=n_cycle, cyclic_reses=cyclic_reses)
+            return model._fg_orig_forward(
+                msa_latent,
+                msa_full,
+                seq,
+                xyz,
+                idx,
+                t,
+                t1d=t1d,
+                t2d=t2d,
+                xyz_t=xyz_t,
+                alpha_t=alpha_t,
+                msa_prev=msa_prev,
+                pair_prev=pair_prev,
+                state_prev=state_prev,
+                return_raw=return_raw,
+                return_full=return_full,
+                return_infer=return_infer,
+                use_checkpoint=use_checkpoint,
+                motif_mask=motif_mask,
+                i_cycle=i_cycle,
+                n_cycle=n_cycle,
+                cyclic_reses=cyclic_reses,
+            )
         key = _gen_key(idx, motif_mask, cyclic_reses, msa_latent, t1d, t2d)
         gens = _state['generations']
         gen = gens.get(key)
         if gen is None:
             if len(gens) >= _cfg['max_generations']:
-                reset_all(); gens = _state['generations']
-            gen = _Generation(key); gens[key] = gen; _state['n_generations_created'] += 1
+                reset_all()
+                gens = _state['generations']
+            gen = _Generation(key)
+            gens[key] = gen
+            _state['n_generations_created'] += 1
         gen.n_calls += 1
         if gen.failed:
             _state['eager_fallback_calls'] += 1
-            return model._fg_orig_forward(msa_latent, msa_full, seq, xyz, idx, t, t1d=t1d, t2d=t2d, xyz_t=xyz_t, alpha_t=alpha_t,
-                                          return_infer=True, motif_mask=motif_mask, cyclic_reses=cyclic_reses)
+            return model._fg_orig_forward(
+                msa_latent,
+                msa_full,
+                seq,
+                xyz,
+                idx,
+                t,
+                t1d=t1d,
+                t2d=t2d,
+                xyz_t=xyz_t,
+                alpha_t=alpha_t,
+                return_infer=True,
+                motif_mask=motif_mask,
+                cyclic_reses=cyclic_reses,
+            )
         argsA = (model, msa_latent, msa_full, seq, xyz, idx, t1d, t2d, xyz_t, alpha_t, motif_mask, cyclic_reses)
         if gen.gA is None:
-            # eager-first: this call's result is the plain upstream forward (computed BEFORE warm-up/capture touch anything)
-            eager_out = model._fg_orig_forward(*[a.clone() if torch.is_tensor(a) else a for a in (msa_latent, msa_full, seq, xyz, idx, t)],
-                                               t1d=t1d.clone(), t2d=t2d.clone(), xyz_t=xyz_t.clone(), alpha_t=alpha_t.clone(),
-                                               return_infer=True, motif_mask=motif_mask, cyclic_reses=cyclic_reses)
+            # Return the eager result, computed on cloned inputs before warm-up and capture.
+            eager_out = model._fg_orig_forward(
+                *[a.clone() if torch.is_tensor(a) else a for a in (msa_latent, msa_full, seq, xyz, idx, t)],
+                t1d=t1d.clone(),
+                t2d=t2d.clone(),
+                xyz_t=xyz_t.clone(),
+                alpha_t=alpha_t.clone(),
+                return_infer=True,
+                motif_mask=motif_mask,
+                cyclic_reses=cyclic_reses,
+            )
             eager_out = tuple(o.clone() for o in eager_out)
             torch.cuda.synchronize()
             t0 = time.time()
@@ -279,31 +380,42 @@ def apply(model):
                 gen.gA = _Captured(lambda *a: _seg_A(*a), argsA, gen)
                 _state['n_capture'] += 1
                 if _cfg['graph_heads']:
-                    a_out = gen.gA.replay(argsA)             # run once to get correctly-shaped inputs for R and B
-                    msa, pair, state, R_in, T_in, xyz_in, R_s, T_s, A_s = a_out
-                    state_r, R_r, T_r, A_r = _seg_R(model, msa, pair, state, R_in, T_in, xyz_in, idx, motif_mask, cyclic_reses)
-                    argsB = (model, msa, pair, state_r, xyz, R_s + R_r, T_s + T_r, A_s + A_r)
+                    # Capture the heads with the last block's outputs in place of refinement's,
+                    # since rerunning refinement could change when TorchScript fuses kernels.
+                    msa, pair, state, _, _, _, *per_block = gen.gA.replay(argsA)
+                    argsB = (
+                        model,
+                        msa,
+                        pair,
+                        state,
+                        xyz,
+                        *(x + x[-1:] * model.simulator.n_ref_block for x in per_block),
+                    )
                     gen.gB = _Captured(lambda *a: _seg_B(*a), argsB, gen)
                     _state['n_capture'] += 1
             except Exception as e:
                 if is_oom(e): raise
                 _state['capture_errors'].append(f'{type(e).__name__}: {str(e)[:300]}')
-                gen.failed = True; gen.gA = None; gen.gB = None
+                gen.failed = True
+                gen.gA = None
+                gen.gB = None
+                torch.cuda.set_stream(torch.cuda.default_stream())  # Failed captures leave their stream current.
+                from opt_core.capture.graphs import recover_after_failed_capture
+
+                recover_after_failed_capture(pool=gen.pool)
             torch.cuda.synchronize()
             _state['capture_s'].append(round(time.time() - t0, 2))
             return eager_out
-        # ---- replay path ----
         a_out = gen.gA.replay(argsA)
         msa, pair, state, R_in, T_in, xyz_in, R_s, T_s, A_s = a_out
-        # refinement (eager) reads graph-A's static output buffers; they are only overwritten by the next replay of graph A,
-        # which is issued later on the same stream -> ordered.  It returns fresh tensors.
+        # Refinement reads graph A's static outputs, which only the next replay of A overwrites.
         state_r, R_r, T_r, A_r = _seg_R(model, msa, pair, state, R_in, T_in, xyz_in, idx, motif_mask, cyclic_reses)
         if gen.gB is not None:
             out = gen.gB.replay((model, msa, pair, state_r, xyz, R_s + R_r, T_s + T_r, A_s + A_r))
             out = tuple(o.clone() for o in out)
         else:
             out = _seg_B(model, msa, pair, state_r, xyz, R_s + R_r, T_s + T_r, A_s + A_r)
-            out = tuple(o.clone() for o in out)          # msa[:,0] / pair are views of graph-A static buffers -> clone
+            out = tuple(o.clone() for o in out)  # msa[:, 0] and pair are views of graph A's static buffers.
         return out
 
     model.forward = forward

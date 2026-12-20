@@ -19,11 +19,13 @@ from typing import Optional
 import torch
 
 
-# --- deterministic scatter (optional; see det_segment_reduce.py) ------------------------------------------------
+# This file is from Protenix's protenix/utils/scatter_utils.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): adds an optional
+# deterministic scatter (see det_segment_reduce.py).
 import os as _os
 try:
     if _os.environ.get("PROTENIX_DET_SCATTER", "1") == "1":
-        from protenix.utils import det_segment_reduce as _det      # vendored copy next to this file
+        from protenix.utils import det_segment_reduce as _det
         _DET_SCATTER = True
     else:
         _DET_SCATTER = False
@@ -139,10 +141,7 @@ def scatter(
     dim_size: Optional[int] = None,
     reduce: str = "sum",
 ) -> torch.Tensor:
-    # Deterministic reference path (PROTENIX_DET_SCATTER=1, default ON when det_segment_reduce is importable): the
-    # atom->token aggregation (aggregate_atom_to_token: dim=-2, reduce='mean', float scatter_add_ atomics) is computed
-    # as a segment gather + torch.sum in fp32 with a fixed order. Same function, reordered accumulation; bitwise
-    # run-to-run. Other layouts fall through to the stock implementation below.
+    # Reduce float sums and means along dim -2 in a fixed order for bitwise reproducibility.
     if _DET_SCATTER and src.is_floating_point() and reduce in ("sum", "add", "mean") and out is None:
         d = dim + src.dim() if dim < 0 else dim
         if d == src.dim() - 2 and index.shape[-1] == src.shape[-2]:

@@ -1,9 +1,9 @@
 {
  "so": "libtriatt_procuda_sm90a.so",
- "so_sha256": "e9009ba57e432421cf1943cbbe5c22777bc1a674ca0423448ac2f06b9baecbcf",
+ "so_sha256": "0aa2de1867dee0e0b52897821f32d95e1bae8cb7905fb05c23e39a6a0ae43c2c",
  "src": "csrc/triatt_procuda_sm90.cu",
- "src_sha256": "fc120646461cd993a7d9fc94886a137c74873887da251fa538b1701f7880c1c1",
+ "src_sha256": "d20b5b6776baef4081a1f7da862efa36753670a3bd46b4f4d8ed3635bfac84bf",
  "arch": "sm_90a",
  "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
- "built_utc": "2026-09-11T05:35:06Z"
+ "built_utc": "2026-12-12T22:35:09Z"
 }

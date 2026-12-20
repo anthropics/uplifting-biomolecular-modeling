@@ -1,23 +1,16 @@
-"""Lever `pred_release` (EXACT, every mode): the previous item's prediction tensors leave the device before the
-next item's forward.
+"""Free the previous item's prediction tensors before the next item's forward pass.
 
-The stock loop (`runner/inference.py` infer_predict in the pinned 2.0.0 tree) is `prediction = runner.predict(data)` ->
-`runner.dumper.dump(..., pred_dict=prediction, ...)` (synchronous: the CIF / confidence JSON files are written before it returns) -> log ->
-`torch.cuda.empty_cache()` -> next iteration. The local name `prediction` stays bound while the NEXT item's `runner.predict` runs, so item k's whole
-prediction dict — coordinates plus the full-data confidence tensors, of which the PAE and PDE logits are two [N_sample, N_token, N_token, 64] fp32
-tensors, about 2.4e-6·N² GiB — rides through item k+1's trunk, sampler and confidence head. Every multi-item process of every arm pays it.
+Upstream keeps the previous prediction alive during the next predict call.
 
-The lever wraps `InferenceRunner.predict` (the core's fail-closed import-time patch, `opt_core.autoload.patch_attr_at_import`, like sampler_fuse):
-at the entry of a call, the dict the PREVIOUS call returned (already dumped — the dump precedes the next predict in the one loop that calls predict;
-a caller still holding the dict sees its device tensors replaced by None) has every CUDA tensor dropped and the allocator cache returned; then the
-stock predict runs. Outputs are untouched (written before the release): EXACT, bitwise by construction. phase_timing wraps predict later (cli.py), outermost: the release is inside total_s, outside fwd_s.
-Lines: the applied marker `PRED_RELEASE:armed|patched` (stack.MARKERS) and, per released item,
-`[protenix-opt] PRED-RELEASE item=<previous item> released_gib=<x> allocated_gib=<after>`.
-The TP line (--n_gpu P) runs one item per launch through its own entry: nothing to release there (the wrapper is inert, count 0).
-Switch: PTX_PRED_RELEASE=1 (modes.PACKAGE_POST for exact and fast; big inherits its base's) — MODEL_OPT_LEVERS_OFF=pred_release removes it.
+The previous prediction must be fully written to disk before predict is called again.
 """
+
 from __future__ import annotations
+import os
 import functools
+import gc
+import random
+import sys
 
 TARGET, CLASS, METHOD = "runner.inference", "InferenceRunner", "predict"
 TAG, MARK, ENV = "protenix-opt", "PRED_RELEASE:", "PTX_PRED_RELEASE"
@@ -26,15 +19,17 @@ _STATE = {"on": False, "patch": None, "last": None, "last_name": None, "released
 
 def from_env(environ=None) -> bool:
     import os
+
     v = (environ if environ is not None else os.environ).get(ENV, "0")
     if v not in ("", "0", "1"):
-        raise ValueError(f"{ENV}={v!r} is not 0|1")
+        raise ValueError(f"{ENV} must be 0 or 1, got {v!r}")
     return v == "1"
 
 
 def _purge(obj, depth: int = 0) -> int:
-    """Replace every CUDA tensor inside the nested prediction container (dicts / lists) by None; returns the bytes of the storages dropped."""
+    """Replace CUDA tensors in nested dicts and lists with None and return bytes freed."""
     import torch
+
     if depth > 8:
         return 0
     n = 0
@@ -52,6 +47,15 @@ def _purge(obj, depth: int = 0) -> int:
     return n
 
 
+def _free_sampler_graph(runner, data) -> None:
+    """Free an earlier input's sampler graph if this input is too large to have one."""
+    loop = getattr(getattr(runner, "model", None), "_infopt_sampler", None)
+    if loop and loop.order and 0 < loop.max_tokens < len(data["input_feature_dict"]["restype"]):
+        from fpf_clisampler import policy
+
+        policy.release(loop)
+
+
 def _item_name(data) -> str:
     try:
         return str(data.get("sample_name", "?")) if isinstance(data, dict) else "?"
@@ -59,12 +63,45 @@ def _item_name(data) -> str:
         return "?"
 
 
+def _prepare_retry(data):
+    """Return a function that frees earlier inputs' CUDA graphs and undoes this prediction, or None."""
+    graphs = sys.modules.get("fpf_stackgraph.stackgraph")
+    if graphs is None or graphs.ST.get("pool_gb", 0) < 2:  # Freeing less would rarely help.
+        return None
+    features = dict(data["input_feature_dict"])  # The model deletes some of these as it runs.
+    if features["restype"].is_cuda:  # Keeping them would then cost GPU memory.
+        return None
+    import numpy
+    import torch
+
+    states = {
+        random.setstate: random.getstate(),
+        numpy.random.set_state: numpy.random.get_state(),
+        torch.set_rng_state: torch.get_rng_state(),
+        torch.cuda.set_rng_state: torch.cuda.get_rng_state(),
+    }
+
+    def undo():
+        print(f"[{TAG}] WARNING: out of GPU memory. Retrying after freeing cached CUDA graphs.", file=sys.stderr)
+        data["input_feature_dict"] = features
+        gc.collect()
+        graphs.reset_cache()
+        for restore, state in states.items():
+            restore(state)
+
+    return undo
+
+
 def make_wrapper(orig):
-    """The wrapper factory the core's AttrPatch calls with the stock ``InferenceRunner.predict``."""
+    """Wrap `predict` to free the previous result's CUDA tensors on the next call."""
+    from opt_core import lost
+    from opt_core.oom import is_oom
 
     @functools.wraps(orig)
     def predict(self, data, *a, **k):
         import torch
+
+        _free_sampler_graph(self, data)
         last, name = _STATE["last"], _STATE["last_name"]
         _STATE["last"] = None
         if last is not None:
@@ -74,29 +111,48 @@ def make_wrapper(orig):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache(); alloc = torch.cuda.memory_allocated() / 2**30
             _STATE["released"].append((name, nbytes))
-            print(f"[protenix-opt] PRED-RELEASE item={name} released_gib={nbytes / 2**30:.2f} allocated_gib={alloc:.2f}", flush=True)
-        out = orig(self, data, *a, **k)
-        _STATE["last"] = out; _STATE["last_name"] = _item_name(data)
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                print(
+                    f"[protenix-opt] PRED-RELEASE item={name} released_gib={nbytes / 2**30:.2f} "
+                    f"allocated_gib={alloc:.2f}",
+                    flush=True,
+                )
+        undo = _prepare_retry(data)
+        while True:
+            try:
+                out = lost.interruptible(orig)(self, data, *a, **k)
+                break
+            except RuntimeError as error:
+                if undo is None or not is_oom(error):
+                    raise
+            undo()  # Do this outside the handler, since the error keeps the failed attempt's tensors alive.
+            undo = None
+        _STATE["last"] = out
+        _STATE["last_name"] = _item_name(data)
         return out
+
     predict._pred_release = True
     return predict
 
 
 def install() -> str:
-    """Arm the lever: ``InferenceRunner.predict`` patched now if ``runner.inference`` is imported, else at its import (the core's
-    ``patch_attr_at_import``: fail-closed). Returns the applied marker ``PRED_RELEASE:patched|armed``."""
     from opt_core.autoload import patch_attr_at_import
+
     _STATE["on"] = True
     _STATE["patch"] = patch_attr_at_import(TARGET, f"{CLASS}.{METHOD}", make_wrapper, tag=TAG, name="pred_release")
     return f"{MARK}{'patched' if _STATE['patch'].state == 'installed' else 'armed'}"
 
 
 def state() -> dict:
-    """The lever's end-of-run record: switch on, patch state, items released, GiB released."""
     p = _STATE["patch"]
     rel = _STATE["released"]
-    return {"on": _STATE["on"], "patch": (p.state if p is not None else None), "items_released": len(rel),
-            "released_gib": round(sum(b for _, b in rel) / 2**30, 3), "error": _STATE["error"]}
+    return {
+        "on": _STATE["on"],
+        "patch": (p.state if p is not None else None),
+        "items_released": len(rel),
+        "released_gib": round(sum(b for _, b in rel) / 2**30, 3),
+        "error": _STATE["error"],
+    }
 
 
 def evidence() -> list:

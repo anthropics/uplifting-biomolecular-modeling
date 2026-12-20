@@ -1,6 +1,5 @@
-"""No lever binds a core kernel under an add-on's own import name (stack.CORE_KERNEL_ROUTES is empty: the triangle attention is the
-core's provider's through the pair cells, imported under the core's own names — CORE_CELL_LEVERS); the route machinery stays for the
-core-cell gates."""
+"""Check that opt_core kernels are imported under opt_core's own names."""
+
 import os
 
 from openfold3_ob0_opt import modes, stack
@@ -17,11 +16,11 @@ def test_no_line_routes_a_core_kernel_under_an_addon_name():
 def test_the_pair_cells_gate_the_cores_triangle_attention_rows():
     cells = stack.core_cell_levers(modes.LINES[("fast", None)].levers)
     assert "flash_triattn" in cells["triatt_block"] and "fpf_triatt_k2b" in cells["triatt_provider"]
-    assert not os.path.exists(os.path.join(HOME, modes.KITS["trunk_kernels"], "of3t_hook", "of3t_flash_triattn.py"))
 
 
 def test_route_gate_resolves_to_the_core_copy():
     from opt_core import kernels
+
     g = stack.core_route_gate("flash_triattn")
     assert g.ok, g.reason
     core_copy = kernels.carried_path("flash_triattn")

@@ -1,33 +1,18 @@
-"""Lever ``hostlean``: host-side work inside the item's forward clock that no output of the fold consumes.
+"""Skip RF3's symmetry resolution in `validation_step` when no metric reads ground truth.
 
-Upstream's ``validation_step`` (``rf3/trainers/rf3.py``: ``RF3Trainer`` and ``RF3TrainerWithConfidence``) runs, after the model forward and
-before the metrics, the two symmetry resolutions of the loss module (``rf3/loss/af3_losses.py``: ``SubunitSymmetryResolution``,
-``ResidueSymmetryResolution``). They permute the NATIVE coordinates against the prediction — their only writes are
-``metrics_extra_info["X_gt_L"]`` and ``["crd_mask_L"]`` (the prediction is read, never written) — with Python loops over entities,
-chains, automorphic residues and diffusion samples: thousands of small kernels, boolean-index host syncs and device-to-host copies per
-item, a visible share of an inference forward. The permuted natives reach only metrics that read ground truth
-(``extra_info.X_gt_L`` / ``crd_mask_L``, ``ground_truth_atom_array_stack``: lddt / distogram / chirality metrics); the inference
-engine's metric set (ptm, iptm, count_clashing_chains) reads none of them, so there the resolutions are dead computations.
-
-The rule, decided per ``validation_step`` call from the trainer's OWN metric table and logged: no configured metric declares a
-ground-truth input (``Metric.kwargs_to_compute_args``) → both resolutions return their input unchanged (counted ``skipped``); any
-metric that reads ground truth, or whose inputs cannot be read (no declaration table, its own ``compute_from_kwargs``) → the
-resolutions run as stock (counted ``kept:<metric>``) — a named step-aside, never silent. Output-identical by construction (dead-code
-elimination): every value a consumer reads is computed by the statements stock runs. The training step's resolutions (the loss path)
-are untouched: the skip is armed only inside ``validation_step``.
-
-``enable()`` patches the two trainer classes' ``validation_step`` and the two resolution classes' ``forward`` (class level, so it
-may run before or after the engine builds its trainer); ``describe()`` / ``lever_evidence()`` feed the exit tally.
+Symmetry resolution only permutes the ground truth to match the prediction. It still runs if a
+metric's inputs cannot be determined.
 """
+
 import sys
 from collections import Counter
 from typing import Callable, Dict, List, Optional
 
 NAME = "hostlean"
-TRAINERS_MODULE = "rf3.trainers.rf3"                          # the trigger: both trainer classes live here (it imports rf3.loss.af3_losses itself)
+TRAINERS_MODULE = "rf3.trainers.rf3"
 
-GT_STACK_ARGS = ("ground_truth_atom_array_stack",)          # MetricManager kwargs that ARE ground truth
-GT_EXTRA_KEYS = ("X_gt_L", "crd_mask_L")                    # the extra_info keys the resolutions write
+GT_STACK_ARGS = ("ground_truth_atom_array_stack",)
+GT_EXTRA_KEYS = ("X_gt_L", "crd_mask_L")
 TRAINER_CLASSES = ("RF3Trainer", "RF3TrainerWithConfidence")
 RESOLUTION_CLASSES = ("SubunitSymmetryResolution", "ResidueSymmetryResolution")
 
@@ -35,11 +20,11 @@ STATE: Dict[str, object] = {"on": False, "installed": False, "reason": None, "ar
 CENSUS: Counter = Counter()
 _ACTIVE = {"skip": False, "depth": 0}
 _ORIG: Dict[str, object] = {}
-_CONSUMERS: Dict[int, List[str]] = {}                        # id(MetricManager) -> the metrics that read ground truth
+_CONSUMERS: Dict[int, List[str]] = {}
 
 
 class HostleanRefused(RuntimeError):
-    """The lever cannot be installed (upstream classes absent or reshaped)."""
+    """Raised when upstream classes or their patched methods are missing."""
 
 
 def _path(key) -> tuple:
@@ -52,10 +37,10 @@ def _path(key) -> tuple:
 
 
 def reads_ground_truth(metric) -> Optional[str]:
-    """Why this metric reads ground truth (a word), or None when its declared inputs provably do not."""
+    """Return why this metric may read ground truth, or None if it does not."""
     try:
         from foundry.metrics.metric import Metric
-    except Exception:                                        # pragma: no cover - the CPU tests pass a base explicitly
+    except Exception:  # pragma: no cover
         Metric = None
     if Metric is not None and type(metric).compute_from_kwargs is not Metric.compute_from_kwargs:
         return "own compute_from_kwargs"
@@ -75,8 +60,7 @@ def reads_ground_truth(metric) -> Optional[str]:
 
 
 def gt_consumers(metric_manager) -> List[str]:
-    """Names (with the reason) of the manager's metrics that read ground truth; [] when none does; a manager without a readable
-    ``metrics`` table counts as one unknown consumer (conservative)."""
+    """List the metrics that may read ground truth, with reasons."""
     if metric_manager is None:
         return []
     metrics = getattr(metric_manager, "metrics", None)
@@ -100,7 +84,7 @@ def consumers_of(trainer) -> List[str]:
 
 def _wrap_validation_step(orig):
     def validation_step(self, *args, **kwargs):
-        if _ACTIVE["depth"] > 0:                            # a nested call (a subclass step calling its base): the outer call decided and counted
+        if _ACTIVE["depth"] > 0:  # Nested call from a subclass's validation_step keeps the outer call's skip decision.
             return orig(self, *args, **kwargs)
         consumers = consumers_of(self) if STATE["on"] else ["<lever off>"]
         skip = not consumers
@@ -112,6 +96,7 @@ def _wrap_validation_step(orig):
         finally:
             _ACTIVE["depth"] -= 1
             _ACTIVE["skip"] = False
+
     validation_step.__wrapped__ = orig
     validation_step.__name__ = "validation_step_hostlean"
     return validation_step
@@ -121,28 +106,30 @@ def _wrap_resolution(orig, name):
     def forward(self, network_output, loss_input, *rest, **kwargs):
         if _ACTIVE["skip"]:
             CENSUS[f"skipped:{name}"] += 1
-            return loss_input                               # what stock returns: the same dict (stock mutates and returns it)
+            return loss_input  # Upstream mutates and returns the same dict.
         CENSUS[f"resolved:{name}"] += 1
         return orig(self, network_output, loss_input, *rest, **kwargs)
+
     forward.__wrapped__ = orig
     forward.__name__ = f"{name}_forward_hostlean"
     return forward
 
 
 def enable(trainers=None, losses=None) -> dict:
-    """Install the lever on upstream's classes (``rf3.trainers.rf3`` / ``rf3.loss.af3_losses`` unless given). Idempotent."""
+    """Patch upstream trainer and resolution classes, skipping those already patched."""
     if trainers is None:
         import rf3.trainers.rf3 as trainers
     if losses is None:
         import rf3.loss.af3_losses as losses
-    missing = [c for c in TRAINER_CLASSES if not hasattr(getattr(trainers, c, None), "validation_step")] + \
-              [c for c in RESOLUTION_CLASSES if not hasattr(getattr(losses, c, None), "forward")]
+    missing = [c for c in TRAINER_CLASSES if not hasattr(getattr(trainers, c, None), "validation_step")] + [
+        c for c in RESOLUTION_CLASSES if not hasattr(getattr(losses, c, None), "forward")
+    ]
     if missing:
-        STATE.update({"on": False, "installed": False, "reason": f"upstream classes absent: {','.join(missing)}"})
+        STATE.update({"on": False, "installed": False, "reason": f"RF3 classes not found: {','.join(missing)}"})
         raise HostleanRefused(STATE["reason"])
     for c in TRAINER_CLASSES:
         cls = getattr(trainers, c)
-        vs = cls.__dict__.get("validation_step")            # each class defines its own; wrap each once
+        vs = cls.__dict__.get("validation_step")
         if vs is not None and getattr(vs, "__name__", "") != "validation_step_hostlean":
             _ORIG[f"{c}.validation_step"] = vs
             cls.validation_step = _wrap_validation_step(vs)
@@ -157,10 +144,7 @@ def enable(trainers=None, losses=None) -> dict:
 
 
 def arm(rep: dict, install_watch: Callable) -> dict:
-    """Activation-time hook: when the row names ``hostlean``, patch the trainer / resolution classes as soon as ``rf3.trainers.rf3``
-    executes (``install_watch(trigger, callback, rep)``: the kit's one import-watch installer, chained with any other lever's watch on the
-    same module); a module imported already is patched at once. Records ``rep["hostlean"]`` (:func:`describe`); a reshaped upstream is a
-    named refusal on the record (``on: False, reason``), never a raise out of the hook."""
+    """Call `enable` once `rf3.trainers.rf3` is imported, if the mode enables `hostlean`."""
     if NAME not in (rep.get("levers") or []) or STATE.get("armed"):
         return rep
     STATE["armed"] = True
@@ -181,7 +165,6 @@ def arm(rep: dict, install_watch: Callable) -> dict:
 
 
 def lever_tokens(desc: Optional[dict] = None) -> List[tuple]:
-    """(key, value) tokens for the LEVER line: skipped / resolved / steps_kept (+ kept=<reasons> when a metric keeps the resolutions)."""
     d = desc or describe()
     c = d.get("census") or census()
     out = [("skipped", c["skipped"]), ("resolved", c["resolved"]), ("steps_kept", c["steps_kept"])]
@@ -191,7 +174,6 @@ def lever_tokens(desc: Optional[dict] = None) -> List[tuple]:
 
 
 def disable(trainers=None, losses=None) -> None:
-    """Restore upstream's functions (tests; an engine never calls it)."""
     if trainers is None:
         import rf3.trainers.rf3 as trainers
     if losses is None:
@@ -207,17 +189,28 @@ def disable(trainers=None, losses=None) -> None:
 
 def census() -> dict:
     c = dict(CENSUS)
-    return {"skipped": sum(v for k, v in c.items() if k.startswith("skipped:")), "resolved": sum(v for k, v in c.items() if k.startswith("resolved:")),
-            "steps_skip": c.get("steps:skip", 0), "steps_kept": sum(v for k, v in c.items() if k.startswith("steps:kept:")),
-            "kept_reasons": sorted(k[len("steps:kept:"):] for k in c if k.startswith("steps:kept:")), "by_key": c}
+    return {
+        "skipped": sum(v for k, v in c.items() if k.startswith("skipped:")),
+        "resolved": sum(v for k, v in c.items() if k.startswith("resolved:")),
+        "steps_skip": c.get("steps:skip", 0),
+        "steps_kept": sum(v for k, v in c.items() if k.startswith("steps:kept:")),
+        "kept_reasons": sorted(k[len("steps:kept:") :] for k in c if k.startswith("steps:kept:")),
+        "by_key": c,
+    }
 
 
 def describe() -> dict:
-    return {"on": STATE["on"], "installed": STATE["installed"], "reason": STATE["reason"],
-            "rule": "symmetry resolution skipped when no configured metric reads ground truth (else kept, by name)",
-            "census": census() if STATE["installed"] else None}
+    return {
+        "on": STATE["on"],
+        "installed": STATE["installed"],
+        "reason": STATE["reason"],
+        "rule": "symmetry resolution is skipped when no configured metric reads ground truth",
+        "census": census() if STATE["installed"] else None,
+    }
 
 
 def lever_evidence() -> list:
     c = census()
-    return [("skipped", c["skipped"]), ("resolved", c["resolved"]), ("steps_kept", c["steps_kept"])] + ([("kept", "|".join(c["kept_reasons"]))] if c["kept_reasons"] else [])
+    return [("skipped", c["skipped"]), ("resolved", c["resolved"]), ("steps_kept", c["steps_kept"])] + (
+        [("kept", "|".join(c["kept_reasons"]))] if c["kept_reasons"] else []
+    )

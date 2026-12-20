@@ -5,10 +5,10 @@
    "repo": "https://github.com/RosettaCommons/RFdiffusion",
    "commit": "86507b6538f51fce57b5a72477165f03999ed7ae",
    "tag": null,
-   "tag_note": "no tag at the pin; the head of main at the time of the kits (commit message 'Fix github workflow tests (#458)'); setup.py declares version 1.1.0 (tag v1.1.0 is a different commit, 9273ef67)",
+   "tag_note": "setup.py declares version 1.1.0 (tag v1.1.0 is a different commit, 9273ef67)",
    "version": "1.1.0",
    "archive": "stock/rfdiffusion-86507b65.tar.gz",
-   "install": "an editable checkout at $RFD_ROOT: `pip install --no-deps env/SE3Transformer` then `pip install --no-deps -e .` (environment/Dockerfile, README.md 'Setup'); pip records the checkout as {\"dir_info\": {\"editable\": true}, \"url\": \"file://<RFD_ROOT>\"}",
+   "install": "an editable checkout at $RFD_ROOT: `pip install --no-deps env/SE3Transformer` then `pip install --no-deps -e .`",
    "entry_point": "scripts/run_inference.py (hydra; config/inference/base.yaml)",
    "vendored": {
     "se3-transformer": {
@@ -41,7 +41,7 @@
    ".rosetta-ci",
    ".gitignore"
   ],
-  "excluded_note": "example inputs, images, tutorials, upstream CI and helper scripts: nothing a run reads (the kit ships its own copies of the two example PDBs it uses, opt/forward/fast_inference/inputs_public/)",
+  "excluded_note": "example inputs, images, tutorials, upstream CI and helper scripts (the kit ships its own copies of the two example PDBs it uses, opt/forward/fast_inference/inputs_public/)",
   "members": 75
  },
  "weights": {
@@ -49,24 +49,20 @@
   "Complex_base_ckpt.pt": {
    "sha256": "76e4e260aefee3b582bd76b77ab95d2592e64f00c51bf344968ab9239f3250bc",
    "size_bytes": 483619179,
-   "role": "the pinned checkpoint: auto-selected by upstream for hotspot (ppi.hotspot_res) runs (rfdiffusion/inference/model_runners.py); every mode",
-   "url_kit_installer": "https://files.ipd.uw.edu/pub/RFdiffusion/e29311f6f1bf1af907f9ef9f44b8328b/Complex_base_ckpt.pt",
-   "url_doc": "upstream README.md:77-78 and scripts/download_models.sh (wget, http); the kit fetches the same file over https and checks its sha256 (opt/rfdiffusion1_opt/weights.py)"
+   "role": "the pinned checkpoint: auto-selected by upstream for hotspot (ppi.hotspot_res) runs",
+   "url_kit_installer": "https://files.ipd.uw.edu/pub/RFdiffusion/e29311f6f1bf1af907f9ef9f44b8328b/Complex_base_ckpt.pt"
   },
   "Base_ckpt.pt": {
    "sha256": "0fcf7d7c32b4848030aca3a051e6768de194616f96ba6c38186351a33bfc6eca",
    "size_bytes": 483616107,
-   "role": "upstream's default checkpoint for runs without hotspots (the README's first example); not measured by either kit",
-   "url_kit_installer": "https://files.ipd.uw.edu/pub/RFdiffusion/6f5902ac237024bdd0c176cb93063dc4/Base_ckpt.pt",
-   "url_doc": "upstream README.md:77-78 and scripts/download_models.sh (wget, http); the kit fetches the same file over https and checks its sha256 (opt/rfdiffusion1_opt/weights.py)"
+   "role": "upstream's default checkpoint for runs without hotspots; not measured",
+   "url_kit_installer": "https://files.ipd.uw.edu/pub/RFdiffusion/6f5902ac237024bdd0c176cb93063dc4/Base_ckpt.pt"
   }
  },
- "weights_note": "sha256 values and sizes as `run.sh install --weights DIR` checks them (opt/rfdiffusion1_opt/weights.py: each file is fetched from its url_kit_installer when absent, then its size and sha256 are compared with these values; a mismatch is named, exit 1); WEIGHTS = the directory holding the files (inference.model_directory_path)",
  "pinned_stack": {
-  "id": "rfd1stackb",
-  "tested_on": "NVIDIA H100 80GB HBM3 (sm90) and NVIDIA A100-SXM4-80GB (sm80) with this stack as environment/Dockerfile lays it down (python 3.11.5, torch 2.4.0+cu121, dgl 2.4.0+cu124, triton 3.0.0); documentation only — nothing compares against this line",
+  "id": "torch2.4.0-cu121",
+  "tested_on": "NVIDIA H100 80GB HBM3 (sm90) and NVIDIA A100-SXM4-80GB (sm80)",
   "base_image": "nvidia/cuda:12.4.1-runtime-ubuntu22.04 + python 3.11.5 (python-build-standalone 20230826), environment/Dockerfile",
-  "install": "environment/Dockerfile: environment/requirements.lock installed with `pip install --no-deps -r`, then stock and the kit (README.md 'Setup', routes A-C)",
   "python": "3.11.5",
   "torch": "2.4.0",
   "cuda": "12.1",
@@ -82,10 +78,9 @@
   "pyrsistent": "0.20.0",
   "stack_check": {
    "torch": "2.4.0",
-   "dgl": "2.4.0+cu124",
-   "note": "stock/check_pins.py compares the installed distribution versions of these two with these values, local tags (+cu121 / +cu124) stripped on both sides: torch's pip metadata version reads 2.4.0 for the 2.4.0+cu121 wheel while torch.__version__ reads 2.4.0+cu121; the CUDA-graph levers refuse below dgl 2.0 on their own (opt/forward/fast_inference/drivers/rfd_fullgraph.py supported())"
+   "dgl": "2.4.0+cu124"
   },
-  "torch_index": "PyPI: torch 2.4.0's default Linux wheel is the CUDA 12.1 build (the pip metadata version reads 2.4.0, torch.__version__ reads 2.4.0+cu121); its CUDA / cuDNN / NCCL runtime libraries are the nvidia-*-cu12 lines of environment/requirements.lock"
+  "torch_index": "PyPI: torch 2.4.0's default Linux wheel is the CUDA 12.1 build"
  },
  "upstream_declared": {
   "docker/Dockerfile": {
@@ -103,8 +98,7 @@
    "dgl": "dgl-cuda11.1 (unversioned)",
    "e3nn": "0.3.3 (env/SE3Transformer/requirements.txt)",
    "lines": "stock/src/env/SE3nv.yml"
-  },
-  "note": "neither declared environment is the pinned stack"
+  }
  },
  "cli_defaults": {
   "source": "stock/src/config/inference/base.yaml",
@@ -129,6 +123,14 @@
    "diffuser.T": 78
   }
  },
+ "other_weights": {
+  "ActiveSite_ckpt.pt": "beca1f672049161df0bc6a2d2523828f19fd9c8a2b449988e246dde42e7ea986",
+  "Base_epoch8_ckpt.pt": "b8e5d57f0b8a8f8cb30779c106b75210b46a914a4d19fb180676ae647f5ae23d",
+  "Complex_Fold_base_ckpt.pt": "0ac3b4024aea811078cec41482528291d6d7d7084bf8190ec118f54642fb81a1",
+  "Complex_beta_ckpt.pt": "5a0b1cafc23c60b1aabcec1e49391986ac4fd02cc1b6b4cc41714ca9fe882e9e",
+  "InpaintSeq_Fold_ckpt.pt": "51849c9fe64c16a38fe41c75db76abe044e4d3493926f6cfd29a5bde0331b7cc",
+  "InpaintSeq_ckpt.pt": "3b71b2b954e87d46b75a88ba64e0420fbf27f592604b10b6c3561b8c8ab70ab6"
+ },
  "stock_environment": {
   "reads": [
    "RFD_ROOT",
@@ -136,14 +138,17 @@
    "DGLBACKEND"
   ],
   "must_be_absent_prefixes": [
-   "RFD_",
+   "RFD_FG_",
+   "RFD_PDBIO",
+   "RFD_PREP",
+   "RFD_SE3FAST",
+   "RFD_TRITON_LN",
    "RFDIFFUSION1_",
    "ALLOW_ANY_GPU"
   ],
   "allowed_exceptions": [
    "RFD_ROOT",
    "WEIGHTS"
-  ],
-  "note": "must_be_absent_prefixes: an entry ending in '_' is a prefix, any other entry an exact name — the kit namespace only: the kits' switches (RFD_*), this package's own (RFDIFFUSION1_*) and the base driver's card override (ALLOW_ANY_GPU); torch's, CUDA's and the caller's own environment (NVIDIA_TF32_OVERRIDE, TORCH_ALLOW_TF32_CUBLAS_OVERRIDE, CUDA_MPS_*, BLAS / ISA words, …) reaches the stock process as the caller set it and is the caller's to record; allowed_exceptions name the two data paths the stock CLI is given"
+  ]
  }
 }

@@ -1,0 +1,113 @@
+# The paper's 111 held-out structures. For each protein: its entity in the PDB entry, its copies, and its first and last resolved residue (label_seq_id).
+pdb	name	group	entities	copies	ranges
+9GNP	Granulovirus granulin	T	1	1	1-243
+9Y83	Ornithine carbamoyltransferase	T	1	1	8-339
+8IC8	Exo-alpha-D-arabinofuranosidase	T	1	1	2-372
+8BDW	CnaB2 domain	O	1	1	1-97
+9BXP	Pseudomonas ferritin FtnA, stabilized mutant	O	1	1	12-165
+8WPV	Ureaplasma ferritin	O	1	1	12-170
+9VWI	Salmon lectin CSL2	O	1	1	1-195
+7RVB	Artemin	O	1	1	22-230
+9WXD	BetTC cage	O	1	2	45-188
+9RDN	Sulfur oxygenase reductase	O	1	1	4-313
+9DAE	PEP synthase PEP-binding domain	O	1	1	522-844
+22KG	MucD cage	O	1	1	28-473
+7SQT	Phage Goslar chimallin cube	O	1	1	48-634
+9EZ8	Vicia faba lumazine synthase	I	1	1	1-157
+7EPP	Alfalfa mosaic virus-like particle	I	1	1	70-236
+8UH4	Maize streak virus, single head	I	1	1	31-243
+9YZ1	Canine circovirus-like particle	I	1	1	29-267
+9RY4	Rhodospirillum encapsulin	I	1	1	1-272
+9HAS	Phage ESO003 virus-like particle	I	1	3	1-113
+9HAU	Phage Hubei14 virus-like particle	I	1	3	1-117
+9NEK	Syngnathus scovelli chapparvovirus-like particle	I	1	1	1-355
+9HAT	Phage Beihai26 virus-like particle	I	1	3	1-123
+8TWC	Phage AP205 virus-like particle, T=3	I	1	3	1-129
+9HAR	Phage ESE017 virus-like particle	I	1	3	1-132
+9BHU	Streptomyces family 2B encapsulin	I	1	1	40-470
+9N5M	Turkey parvovirus capsid	I	1	1	30-535
+8TW2	Phage AP205 virus-like particle, T=4	I	1	4	1-129
+9C27	Parvovirus B19 capsid	I	1	1	2-554
+9K3N	Phage PJNS002 capsid	I	1,2	1,1	2-429,1-177
+9EAC	Seneca Valley virus empty rotated particle	I	2,1,3	1,1,1	1-238,1-230,1-217
+9SM4	Zuzalysin dodecahedron	I	1	1	13-828
+9Y2Z	Turnip crinkle virus, expansion intermediate	I	1	3	52-351
+9S3S	Chaetoceros lorenzianus DNA virus capsid	I	1	3	46-388
+9NAU	Human astrovirus 1 capsid	I	1	3	59-418
+9GYI	cf-PICI EcCI2 capsid	I	1	4	93-383
+8PHH	Atkinsonella hypoxylon virus-like particle	I	1	2	69-652
+27ZD	Norovirus GII.3 capsid	I	1	3	12-538
+8VWG	Copia retrotransposon capsid	I	1	9	4-187
+12ZE	Papaya meleira virus capsid	I	1	2	1-866
+9RCH	Yadonushi virus 1 capsid	I	2,1	1,1	1-1017,1-978
+30YS	Phage OE33PA capsid	I	1	7	116-410
+9VVQ	Phage E1004 capsid	I	1	7	2-346
+9ZYS	Phage Oekolampad capsid	I	1,2	7,2	3-366,1-48
+9S9B	Phage LUZ19 capsid	I	1,2,3	7,4,2	2-334,2-81,5-53
+9T9V	Phage NO16 capsid	I	1,3,2	10,3,1	2-264,2-55,2-89
+9GAZ	Phage phiCD508 capsid	I	1,2	7,7	57-343,3-127
+8SKG	Phage CUS-3 capsid	I	1	7	1-416
+9KMG	Phage FCWL1 capsid	I	1,2	7,7	28-319,3-158
+9OCB	Phage Sf11 capsid	I	1,2	7,7	46-355,2-153
+8ZDH	Phage Douge capsid	I	1,2	9,2	2-382,2-49
+9GS0	Haloferax tailed virus 1 capsid	I	1,2,3	7,7,6	101-396,2-137,2-115
+9D82	Phage B2 capsid	I	1,2	9,9	2-389,2-48
+8GIU	Phage Patience capsid	I	2,3,1	7,7,2	20-400,2-232,2-102
+9C3A	Phage Sf14 capsid	I	1,2,3	9,9,1	2-367,2-125,2-121
+7DN2	Phage KHP30 capsid	I	1,2	9,9	1-381,1-126
+8H89	Phage GP4 capsid	I	1,2	9,9	2-369,2-156
+9SZB	Phage Nocturne116 portal and connector	C12	1,2	1,1	35-302,2-93
+9KHX	Phage Mu neck	C12	2,1	1,1	3-388,2-140
+9LW9	Phage Mycofy1 head-to-tail interface	C12	1,2	1,1	43-445,3-182
+11BP	Phage P7-1 neck	C12	1,2	1,1	10-454,1-147
+9S5J	Phage LUZ19 portal and adaptor	C12	1,2	1,1	3-469,1-184
+9VVJ	Erlin1/2 complex	C13	1,2	1,1	1-304,1-304
+9CPK	Chaperonin MmCpn, closed	D8	1	1	10-522
+7EEP	Phage Pam1 portal and adaptor	C12	1,2	1,1	4-590,1-182
+9DO7	OlyA/PlyB pore	C13	1,2	1,2	12-482,2-136
+12DR	Borrelia flagellar MS ring, RBM3	C41	1	1	230-520
+9ZDW	Phage DEV neck and tail	C12	1,3,2	1,1,1	21-677,2-244,2-154
+9H73	Wheat G10 resistosome, back to back	D8	1	1	36-919
+8YYM	MyD88 TIR cylinder	C26	1	4	7-144
+9V2S	Runella gasdermin pore	D46	1	1	1-242
+9YDO	Vibrio flagellar LPHT ring	C26	3,2,4,1	1,1,1,1	1-352,1-343,1-271,1-227
+7OAG	Plectasin fibril, single strand	H	1	1	1-40
+8U2B	Caulobacter Flp pilus	H	1	1	1-45
+7UXU	AbTir TIR filament	H	1	1	4-137
+9FQM	TIRAP filament	H	1	1	113-255
+9D59	Multi-ubiquitin protein filament	H	1	1	30-175
+8EHR	CFA/I pilus	H	1	1	1-146
+8DFT	Pyrobaculum conjugative pilus	H	1	1	1-112
+9P0A	Natrinema Tafi pilus	H	1	1	28-215
+8DFU	Aeropyrum conjugative pilus	H	1	1	1-84
+9MOQ	F pilus	H	1	1	57-121
+9IUF	CFA/III type IVb pilus	H	1	1	1-208
+8D9M	OmcZ nanowire	H	1	1	27-284
+8QHS	Monocin tail tube	H	1	1	2-162
+8E5F	Pyrobaculum cytochrome filament	H	1	1	24-316
+9AY2	Phage P1 tail tube	H	1	1	2-169
+9HGE	p62 PB1 filament	H	1	1	1-104
+8Z7H	PRMT1 filament	H	1	1	1-330
+9IKJ	TLP-1a filament	H	1	1	1-236
+8FK7	Pyrobaculum type IV pilus	H	1	1	9-144
+8HRG	Phage DT57C tail tube	H	1	1	3-376
+9N4Y	Soluble transhydrogenase filament	H	1	1	3-464
+8CZO	BCL10-MALT1 filament	H	2,1	1,1	1-106,1-94
+9S99	CdvB2 filament	H	1	3	2-205
+9PXM	Ndh-Ncp filament	H	1,2	1,1	1-392,57-175
+8W27	Tankyrase 2 SAM-PARP filament	H	1	1	438-721
+13HE	AdhE spirosome	H	1	1	1-861
+9NRN	Lipoprotein lipase filament	H	1	1	1-434
+8BFK	Phage phiKp24 tail tube	H	1	1	1-290
+7TXJ	Acidianus filamentous virus 6	H	3,2	1,1	3-201,7-165
+9PMK	Phage Goslar PhuZ tubule	H	1	1	3-328
+9XTB	Haloarcula ArlA2 archaellum	H	1	1	13-463
+9PHB	SpbK filament	H	1	1	135-290
+9GB6	Phage phiCD508 contracted tail	H	1	1	13-472
+9MT5	Phage Bas63 tail	H	2,1	1,1	1-450,2-144
+8QBV	Vipp1 filament	H	1	1	1-217
+8ZPJ	Glutamate 5-kinase bundle	H	1	4	3-367
+7R1C	Gas vesicle	H	1	1	2-66
+9FN1	Lokiarchaeal CHMP4-7 rod	H	1	1	15-172
+7YX5	Mimivirus genomic fibre	H	1	1	56-700
+8TAF	Baculovirus VP39 nucleocapsid	H	1	1	1-310

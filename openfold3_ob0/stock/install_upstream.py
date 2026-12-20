@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
-"""Install stock `openfold3` at its pin — the step of `run.sh install` that makes upstream present, whichever way this tree arrived.
-usage: python -I stock/install_upstream.py [--wheel FILE] [--src TARBALL] [--wheel-only]
-  1. the pinned wheel `stock/openfold3-0.5.0-py3-none-any.whl` (stock/PINS.json "wheel"): present, or fetched from PyPI (`pip download
-     openfold3==0.5.0`), or taken from `--wheel FILE` (a copy fetched beforehand, for a machine without network access) — each judged against
-     the wheel's sha256 and size in stock/PINS.json before it is placed; any other digest is refused by name and nothing is written;
-  2. the distribution: when `openfold3` is not installed in this interpreter's environment, `pip install --no-deps` of that wheel (the rest
-     of the stack comes from environment/requirements.lock; check_pins.py then proves the install file for file);
-  3. upstream's source tree `stock/src/` (stock/PINS.json "source", "upstream": the tagged tree, `examples/` included): present, or fetched as
-     the repository's archive of the pinned commit (`<repo>/archive/<commit>.tar.gz`), or taken from `--src TARBALL` — extracted beside, checked
-     (every packaged `openfold3/` file byte-identical to the pinned wheel: check_pins.py --wheel-vs-source), then moved into place.
-     `--wheel-only` stops after step 2 (an image's stack layer).
-Exit 0 with one `WHEEL OK` / `INSTALLED` / `SOURCE OK` line per step on stderr; exit 1 on a failed fetch or a refused file (the line names
-the remedy). Standard library plus `pip`; no torch, no openfold3 import. check_pins.py (this directory) is the one reader of the pin table
-and the one hasher; this file only fetches, judges and places.
+"""Install pinned upstream openfold3 and place its wheel and source tree in stock/.
+
+Usage:
+    python -I stock/install_upstream.py [--wheel FILE] [--src TARBALL] [--wheel-only]
+
+The wheel is checked against stock/PINS.json and the source tree against the wheel. Pass --wheel and
+--src on machines without network access.
 """
+
 import argparse
 import importlib.metadata as md
 import importlib.util
@@ -26,10 +20,11 @@ import tempfile
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_spec = importlib.util.spec_from_file_location("check_pins", os.path.join(HERE, "check_pins.py"))   # THIS directory's check_pins.py (read_pins, sha256_file, check_wheel_vs_source, PREFIX), bound by path
-CP = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(CP)
+_spec = importlib.util.spec_from_file_location("check_pins", os.path.join(HERE, "check_pins.py"))
+CP = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(CP)
 
-PREFIX = f"{CP.PREFIX[:-1]} install]"                                   # "[openfold3_ob0-opt install]" — the install step's lines (openfold3_ob0_opt.weights prints the same prefix)
+PREFIX = f"{CP.PREFIX[:-1]} install]"
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 
 
@@ -38,66 +33,100 @@ def wheel_path(pins):
 
 
 def judge_wheel(path, pins):
-    """(is_pinned, words): a file against stock/PINS.json wheel sha256 + bytes."""
+    """Return (matches_pin, description) for a wheel file's sha256 and size."""
     want, size = pins["wheel"]["sha256"], pins["wheel"]["bytes"]
     got, n = CP.sha256_file(path), os.path.getsize(path)
     return (got == want and n == size), f"sha256 {got[:12]}…, {n} bytes"
 
 
 def pip_download(requirement, dest):
-    """The PyPI route: `pip download --no-deps --only-binary :all: <requirement>` into `dest`; returns the one wheel it wrote."""
-    r = subprocess.run([sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary", ":all:", "--no-cache-dir", "-q", "-d", dest, requirement],
-                       capture_output=True, text=True)
+    """Download one wheel from PyPI into `dest` and return its path."""
+    r = subprocess.run(
+        [
+            sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary", ":all:", "--no-cache-dir", "-q",
+            "-d", dest, requirement,
+        ],
+        capture_output=True,
+        text=True,
+    )
     if r.returncode != 0:
-        raise RuntimeError(f"pip download {requirement} exited {r.returncode}: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+        raise RuntimeError(
+            f"pip download {requirement} failed with exit code {r.returncode}: "
+            f"{(r.stderr or r.stdout).strip().splitlines()[-1:]}"
+        )
     got = [f for f in os.listdir(dest) if f.endswith(".whl")]
     if len(got) != 1:
-        raise RuntimeError(f"pip download {requirement} wrote {sorted(os.listdir(dest))}, not one wheel")
+        raise RuntimeError(
+            f"pip download {requirement} produced {sorted(os.listdir(dest))}, expected exactly one wheel"
+        )
     return os.path.join(dest, got[0])
 
 
 def wheel(pins, source=None, download=pip_download, out=sys.stderr):
-    """Step 1: the pinned wheel into stock/. Returns an exit code."""
+    """Place the pinned wheel in stock/ and return an exit code."""
     path, rel = wheel_path(pins), pins["wheel"]["file"]
-    pinned = f"sha256 {pins['wheel']['sha256'][:12]}…, {pins['wheel']['bytes']} bytes; stock/PINS.json wheel"
+    pinned = f"sha256 {pins['wheel']['sha256'][:12]}…, {pins['wheel']['bytes']} bytes, as listed in stock/PINS.json"
     if os.path.isfile(path):
         ok, seen = judge_wheel(path, pins)
         if ok:
-            print(f"{PREFIX} WHEEL OK: {rel} is the pinned wheel ({seen}) — present", file=out); return EXIT_OK
-        print(f"{PREFIX} REFUSED: {rel} is present but is not the pinned wheel ({seen}; pinned {pinned}) — the file is left in place; remove it and re-run", file=out)
+            print(f"{PREFIX} WHEEL OK: {rel} is the expected wheel ({seen}), already present", file=out)
+            return EXIT_OK
+        print(
+            f"{PREFIX} ERROR: {rel} does not match the expected wheel (found {seen}, expected "
+            f"{pinned}). Remove it and re-run.",
+            file=out,
+        )
         return EXIT_FAIL
     tmp = tempfile.mkdtemp(prefix=".wheel-", dir=HERE)
     try:
         if source:
             if not os.path.isfile(source):
-                print(f"{PREFIX} REFUSED: --wheel {source} is not a file — nothing placed", file=out); return EXIT_FAIL
-            cand, how = source, f"placed from --wheel {source} (no fetch)"
+                print(f"{PREFIX} ERROR: --wheel file not found: {source}. Nothing was copied.", file=out)
+                return EXIT_FAIL
+            cand, how = source, f"copied from --wheel {source}"
         else:
             req = pins["wheel"]["pypi"]
-            print(f"{PREFIX} fetching {rel} from PyPI ({req}) …", file=out); out.flush()
+            print(f"{PREFIX} fetching {rel} from PyPI ({req}) …", file=out)
+            out.flush()
             try:
                 cand = download(req, tmp)
-            except Exception as e:                                      # noqa: BLE001 — any fetch failure is relayed by name with the offline remedy
-                print(f"{PREFIX} FAILED: the PyPI fetch of {req} raised {type(e).__name__}: {e} — on a machine without network access fetch the wheel "
-                      f"beforehand (PyPI {req}, {pinned}) and pass it: run.sh install --wheel FILE", file=out)
+            except Exception as e:  # noqa: BLE001
+                print(
+                    f"{PREFIX} FAILED: could not fetch {req} from PyPI ({type(e).__name__}: {e}). Without network "
+                    f"access, fetch the wheel elsewhere ({pinned}) and run: run.sh install --wheel FILE",
+                    file=out,
+                )
                 return EXIT_FAIL
             how = f"fetched from PyPI ({req})"
         ok, seen = judge_wheel(cand, pins)
         if not ok:
-            print(f"{PREFIX} REFUSED: {os.path.basename(cand)} ({how.split(' (')[0]}) is {seen}, not the pinned wheel ({pinned}) — nothing placed", file=out)
+            print(
+                f"{PREFIX} ERROR: {os.path.basename(cand)} ({how.split(' (')[0]}) does not match the expected wheel "
+                f"(found {seen}, expected {pinned}). Nothing was copied.",
+                file=out,
+            )
             return EXIT_FAIL
         staged = os.path.join(tmp, os.path.basename(path) + ".staged")
-        shutil.copyfile(cand, staged); os.replace(staged, path)         # placed whole or not at all
-        print(f"{PREFIX} WHEEL OK: {rel} is the pinned wheel ({seen}) — {how}", file=out)
+        # Rename atomically to avoid leaving a partial wheel.
+        shutil.copyfile(cand, staged)
+        os.replace(staged, path)
+        print(f"{PREFIX} WHEEL OK: {rel} is the expected wheel ({seen}), {how}", file=out)
         return EXIT_OK
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def pip_install(path):
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "-q", path], capture_output=True, text=True)
+    r = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-deps", "--no-cache-dir", "-q", path],
+        capture_output=True,
+        text=True,
+    )
     if r.returncode != 0:
-        raise RuntimeError(f"pip install --no-deps {os.path.basename(path)} exited {r.returncode}: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+        raise RuntimeError(
+            f"pip install --no-deps {os.path.basename(path)} failed with exit code {r.returncode}: "
+            f"{(r.stderr or r.stdout).strip().splitlines()[-1:]}"
+        )
 
 
 def installed_version():
@@ -108,26 +137,34 @@ def installed_version():
 
 
 def distribution(pins, install=pip_install, version=installed_version, out=sys.stderr):
-    """Step 2: `openfold3` installed in this environment — from the pinned wheel when absent. An install that is present is left as it is:
-    check_pins.py judges it file for file right after (a different version or an edited file is refused there by name)."""
+    """Install openfold3 from the pinned wheel unless it is already installed.
+
+    An existing install is left for check_pins.py to verify.
+    """
     have = version()
     if have is not None:
-        print(f"{PREFIX} INSTALLED: openfold3 {have} is installed in this environment — left as is (the pin check follows)", file=out); return EXIT_OK
+        print(f"{PREFIX} INSTALLED: openfold3 {have} is already installed, leaving it as is.", file=out)
+        return EXIT_OK
     path = wheel_path(pins)
-    print(f"{PREFIX} installing {pins['wheel']['file']} into this environment (pip install --no-deps) …", file=out); out.flush()
+    print(f"{PREFIX} installing {pins['wheel']['file']} into this environment (pip install --no-deps) …", file=out)
+    out.flush()
     try:
         install(path)
-    except Exception as e:                                              # noqa: BLE001
-        print(f"{PREFIX} FAILED: {e} — the environment must have pip and be writable (README.md 'Install')", file=out); return EXIT_FAIL
+    except Exception as e:  # noqa: BLE001
+        print(f"{PREFIX} FAILED: {e}. The environment must have pip and be writable. See README.md.", file=out)
+        return EXIT_FAIL
     have = version()
     if have != pins["openfold3_version"]:
-        print(f"{PREFIX} FAILED: pip returned but openfold3 {have!r} is what this interpreter now finds (pinned {pins['openfold3_version']})", file=out); return EXIT_FAIL
+        print(
+            f"{PREFIX} FAILED: after pip install, found openfold3 {have!r}, expected {pins['openfold3_version']}",
+            file=out,
+        )
+        return EXIT_FAIL
     print(f"{PREFIX} INSTALLED: openfold3 {have} from {pins['wheel']['file']}", file=out)
     return EXIT_OK
 
 
 def archive_url(pins):
-    """The repository's archive of the pinned commit (stock/PINS.json upstream repo + commit)."""
     return f"{pins['upstream']['repo'].rstrip('/')}/archive/{pins['upstream']['commit']}.tar.gz"
 
 
@@ -139,19 +176,31 @@ def url_download(url, dest):
 
 
 def extract_tree(tarball, dest):
-    """A repository archive (one top directory) extracted so that `dest` IS that top directory. Refuses members that would land outside it."""
+    """Extract a tarball and rename its single top-level directory to `dest`.
+
+    Raise if a member's path is outside that directory.
+    """
     with tarfile.open(tarball, "r:*") as t:
         members = t.getmembers()
         tops = {m.name.split("/", 1)[0] for m in members if m.name not in ("", ".", "pax_global_header")}
         if len(tops) != 1:
-            raise RuntimeError(f"{os.path.basename(tarball)} has {len(tops)} top-level entries ({sorted(tops)[:3]}), not one source tree")
+            raise RuntimeError(
+                f"{os.path.basename(tarball)} has {len(tops)} top-level entries "
+                f"({sorted(tops)[:3]}), expected a single source directory"
+            )
         top = tops.pop()
         root = os.path.realpath(os.path.join(dest, ".."))
         for m in members:
-            if m.name == "pax_global_header": continue
+            if m.name == "pax_global_header":
+                continue
             target = os.path.realpath(os.path.join(root, m.name))
-            if not (target == os.path.realpath(os.path.join(root, top)) or target.startswith(os.path.realpath(os.path.join(root, top)) + os.sep)):
-                raise RuntimeError(f"{os.path.basename(tarball)} member {m.name!r} would extract outside the tree")
+            if not (
+                target == os.path.realpath(os.path.join(root, top))
+                or target.startswith(os.path.realpath(os.path.join(root, top)) + os.sep)
+            ):
+                raise RuntimeError(
+                    f"{os.path.basename(tarball)} member {m.name!r} would extract outside the source directory"
+                )
         kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
         t.extractall(root, members=[m for m in members if m.name != "pax_global_header"], **kw)
     os.replace(os.path.join(root, top), dest)
@@ -162,49 +211,81 @@ def count_files(d):
 
 
 def source(pins, tarball=None, download=url_download, out=sys.stderr):
-    """Step 3: upstream's source tree into stock/src, checked against the pinned wheel. Returns an exit code."""
+    """Place upstream's source tree in stock/src, checked against the pinned wheel."""
     src, rel = os.path.join(HERE, "src"), pins["source"]["dir"]
     tag, commit = pins["upstream"]["tag"], pins["upstream"]["commit"]
+
     def checked():
-        """(is_the_tagged_tree, words) of stock/src as it stands: check_pins.py --wheel-vs-source plus the file count against stock/PINS.json source.files."""
         bad, d = CP.check_wheel_vs_source(pins)
         n = count_files(src)
-        files = f"{n} files" + ("" if n == pins["source"].get("files") else f" (stock/PINS.json source.files says {pins['source'].get('files')})")
-        for b in bad: print(f"{PREFIX} NOT STOCK: {b}", file=out)
-        return (not bad), f"{d['identical']}/{d['files']} packaged files byte-identical to the pinned wheel, {files}"
+        files = f"{n} files" + (
+            ""
+            if n == pins["source"].get("files")
+            else f" (expected {pins['source'].get('files')} from stock/PINS.json)"
+        )
+        for b in bad:
+            print(f"{PREFIX} NOT STOCK: {b}", file=out)
+        return (not bad), f"{d['identical']}/{d['files']} packaged files identical to the expected wheel, {files}"
+
     if os.path.isdir(src):
         ok, seen = checked()
         if ok:
-            print(f"{PREFIX} SOURCE OK: {rel} is upstream's source tree at tag {tag} (commit {commit[:8]}; {seen}) — present", file=out); return EXIT_OK
-        print(f"{PREFIX} REFUSED: {rel} is present but is not the tagged tree ({seen}) — the directory is left in place; remove it and re-run", file=out)
+            print(
+                f"{PREFIX} SOURCE OK: {rel} is the openfold3 source at tag {tag} (commit {commit[:8]}, "
+                f"{seen}), already present",
+                file=out,
+            )
+            return EXIT_OK
+        print(
+            f"{PREFIX} ERROR: {rel} does not match the expected source checkout ({seen}). Remove it and re-run.",
+            file=out,
+        )
         return EXIT_FAIL
     tmp = tempfile.mkdtemp(prefix=".src-", dir=HERE)
     try:
         if tarball:
             if not os.path.isfile(tarball):
-                print(f"{PREFIX} REFUSED: --src {tarball} is not a file — nothing placed", file=out); return EXIT_FAIL
-            cand, how = tarball, f"extracted from --src {tarball} (no fetch)"
+                print(f"{PREFIX} ERROR: --src file not found: {tarball}. Nothing was extracted.", file=out)
+                return EXIT_FAIL
+            cand, how = tarball, f"extracted from --src {tarball}"
         else:
             url = archive_url(pins)
-            print(f"{PREFIX} fetching {rel} from {url} …", file=out); out.flush()
+            print(f"{PREFIX} fetching {rel} from {url} …", file=out)
+            out.flush()
             try:
                 cand = download(url, tmp)
-            except Exception as e:                                      # noqa: BLE001
-                print(f"{PREFIX} FAILED: the fetch of {url} raised {type(e).__name__}: {e} — on a machine without network access fetch that archive "
-                      f"beforehand and pass it: run.sh install --src TARBALL", file=out)
+            except Exception as e:  # noqa: BLE001
+                print(
+                    f"{PREFIX} FAILED: could not fetch {url} ({type(e).__name__}: {e}). Without network access, fetch "
+                    "it elsewhere and run: run.sh install --src TARBALL",
+                    file=out,
+                )
                 return EXIT_FAIL
             how = f"fetched from {url}"
         staged = os.path.join(tmp, "src")
         try:
             extract_tree(cand, staged)
-        except Exception as e:                                          # noqa: BLE001
-            print(f"{PREFIX} FAILED: extracting {os.path.basename(cand)} raised {type(e).__name__}: {e} — nothing placed", file=out); return EXIT_FAIL
-        os.replace(staged, src)                                         # the tree appears whole; judged in place, moved back out when it is not the tagged tree
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"{PREFIX} FAILED: could not extract {os.path.basename(cand)} ({type(e).__name__}: {e}). The "
+                "source was not installed.",
+                file=out,
+            )
+            return EXIT_FAIL
+        os.replace(staged, src)  # The check reads stock/src, so move the extracted source there first.
         ok, seen = checked()
         if not ok:
             os.replace(src, staged)
-            print(f"{PREFIX} REFUSED: the tree {how.split(' ', 1)[0]} is not upstream's tree at tag {tag} ({seen}) — nothing placed", file=out); return EXIT_FAIL
-        print(f"{PREFIX} SOURCE OK: {rel} is upstream's source tree at tag {tag} (commit {commit[:8]}; {seen}) — {how}", file=out)
+            print(
+                f"{PREFIX} ERROR: the {how.split(' ', 1)[0]} source does not match openfold3 at tag {tag} ({seen}). "
+                "The source was not installed.",
+                file=out,
+            )
+            return EXIT_FAIL
+        print(
+            f"{PREFIX} SOURCE OK: {rel} is the openfold3 source at tag {tag} (commit {commit[:8]}, {seen}), {how}",
+            file=out,
+        )
         return EXIT_OK
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -212,19 +293,41 @@ def source(pins, tarball=None, download=url_download, out=sys.stderr):
 
 def main(argv=None, out=sys.stderr):
     ap = argparse.ArgumentParser(prog="install_upstream.py", description=__doc__.splitlines()[0])
-    ap.add_argument("--wheel", default=None, metavar="FILE", help="a copy of the pinned PyPI wheel fetched beforehand (no network fetch)")
-    ap.add_argument("--src", default=None, metavar="TARBALL", help="a copy of the repository archive of the pinned commit fetched beforehand (no network fetch)")
-    ap.add_argument("--wheel-only", action="store_true", help="steps 1-2 only: the wheel and the distribution, not the source tree")
+    ap.add_argument(
+        "--wheel",
+        default=None,
+        metavar="FILE",
+        help="Path to a local copy of the required openfold3 wheel, used instead of fetching it from PyPI.",
+    )
+    ap.add_argument(
+        "--src",
+        default=None,
+        metavar="TARBALL",
+        help=(
+            "Path to a local copy of the openfold3 repository archive (.tar.gz) at the required commit, used instead "
+            "of fetching it from the network."
+        ),
+    )
+    ap.add_argument(
+        "--wheel-only",
+        action="store_true",
+        help="Install the openfold3 wheel but not the source checkout in stock/src.",
+    )
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code else EXIT_OK
     pins = CP.read_pins()
-    for step in (lambda: wheel(pins, source=a.wheel, out=out), lambda: distribution(pins, out=out),
-                 None if a.wheel_only else (lambda: source(pins, tarball=a.src, out=out))):
-        if step is None: continue
+    for step in (
+        lambda: wheel(pins, source=a.wheel, out=out),
+        lambda: distribution(pins, out=out),
+        None if a.wheel_only else (lambda: source(pins, tarball=a.src, out=out)),
+    ):
+        if step is None:
+            continue
         rc = step()
-        if rc != EXIT_OK: return rc
+        if rc != EXIT_OK:
+            return rc
     return EXIT_OK
 
 

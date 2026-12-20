@@ -1,6 +1,5 @@
-"""The ranks' file store (c10d rendezvous data, read by every rank) lives under a per-user directory this user alone can have written when
-ROWPAIR_STORE is not set: <tmp>/protenix_opt_rowpair-uid<uid>, made 0700; a planted one (symbolic link, another owner, group/other write
-bit) is refused by name with the fix — never a fixed parent every account shares (tp_route.store_parent / bridge_env)."""
+"""Tests for the private per-user directory holding the c10d store."""
+
 import os
 import re
 import stat
@@ -9,7 +8,14 @@ import pytest
 
 from protenix_opt import tp_route
 
-RANK_ENV = {"RANK": "0", "WORLD_SIZE": "2", "LOCAL_RANK": "0", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": "29642", "TORCHELASTIC_RUN_ID": "run9"}
+RANK_ENV = {
+    "RANK": "0",
+    "WORLD_SIZE": "2",
+    "LOCAL_RANK": "0",
+    "MASTER_ADDR": "127.0.0.1",
+    "MASTER_PORT": "29642",
+    "TORCHELASTIC_RUN_ID": "run9",
+}
 
 
 def _want(tmp):
@@ -18,7 +24,7 @@ def _want(tmp):
 
 def test_no_fixed_shared_parent_in_the_source():
     src = open(tp_route.__file__, encoding="utf-8").read()
-    assert not re.search(r"""gettempdir\(\), ["']protenix_opt_rowpair["']""", src)      # the old parent: one name for every account
+    assert not re.search(r"""gettempdir\(\), ["']protenix_opt_rowpair["']""", src)
 
 
 def test_the_parent_is_made_private_and_the_store_keyed_by_run(tmp_path):
@@ -36,14 +42,18 @@ def test_the_parent_is_made_private_and_the_store_keyed_by_run(tmp_path):
 
 
 def test_every_rank_of_a_run_derives_the_same_store(tmp_path):
-    a = dict(RANK_ENV, TMPDIR=str(tmp_path)); b = dict(RANK_ENV, RANK="1", LOCAL_RANK="1", TMPDIR=str(tmp_path))
-    tp_route.bridge_env(a); tp_route.bridge_env(b)
-    assert a["ROWPAIR_STORE"] == b["ROWPAIR_STORE"]                     # the rendezvous needs one path; an earlier private parent of this user is reused silently
+    a = dict(RANK_ENV, TMPDIR=str(tmp_path))
+    b = dict(RANK_ENV, RANK="1", LOCAL_RANK="1", TMPDIR=str(tmp_path))
+    tp_route.bridge_env(a)
+    tp_route.bridge_env(b)
+    assert a["ROWPAIR_STORE"] == b["ROWPAIR_STORE"]  # Ranks must agree on one store path to rendezvous.
 
 
 @pytest.mark.parametrize("mode", [0o777, 0o775, 0o702])
 def test_a_parent_open_to_group_or_others_is_refused_by_name(tmp_path, mode):
-    planted = _want(tmp_path); os.mkdir(planted); os.chmod(planted, mode)
+    planted = _want(tmp_path)
+    os.mkdir(planted)
+    os.chmod(planted, mode)
     env = dict(RANK_ENV, TMPDIR=str(tmp_path))
     with pytest.raises(tp_route.StoreDirRefused) as e:
         tp_route.bridge_env(env)
@@ -53,8 +63,10 @@ def test_a_parent_open_to_group_or_others_is_refused_by_name(tmp_path, mode):
 
 
 def test_a_symbolic_link_is_refused_by_name(tmp_path):
-    elsewhere = tmp_path / "elsewhere"; elsewhere.mkdir(mode=0o700)
-    planted = _want(tmp_path); os.symlink(elsewhere, planted)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    planted = _want(tmp_path)
+    os.symlink(elsewhere, planted)
     with pytest.raises(tp_route.StoreDirRefused) as e:
         tp_route.store_parent({"TMPDIR": str(tmp_path)})
     assert "symbolic link" in str(e.value) and list(elsewhere.iterdir()) == []

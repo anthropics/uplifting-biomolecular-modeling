@@ -1,34 +1,27 @@
-# rosettafold3_opt — the RoseTTAFold3 (foundry `rf3`) optimization kit's package.
-# Install editable from this directory INTO THE PATCHED INTERPRETER, the pinned core first: `opt/venv/bin/pip install -e common/opt_core
-# -e rosettafold3/opt` (`run.sh install` does both). The kit code it wraps lives beside the package (forward/) and is resolved
-# from the package location, so the install must stay editable. No
-# install-time dependency on the upstream package (rc-foundry: stock/PINS.json): its pin is checked at activation by stock/check_pins.py.
-# The build backend is the core's template (setuptools plus one step that ships rosettafold3_opt_autoload.pth at the wheel root, which
-# is what makes `ROSETTAFOLD3_OPT=<mode>` activate without code changes; see rosettafold3_opt/_autoload.py). Never install this package
-# into the pristine interpreter (stock/venv): stock carries nothing from this tree.
+# Package for the RoseTTAFold3 optimization kit. Install in editable mode, since the kit's code is
+# located relative to this package.
 [build-system]
 requires = ["setuptools>=64", "wheel"]
 build-backend = "_build_backend"
 backend-path = ["."]
 
-# the shared core this package stands on (rosettafold3_opt/_core.py; gated at activation)
 [tool.opt_core]
 path = "../../common/opt_core"
-version = "0.5.217.0"                               # the minimum opt_core version this kit requires (a floor: _core_gate accepts any newer core)
+version = "0.5.228.2"  # Minimum opt_core version.
 
 [project]
-name = "rosettafold3-opt"                           # the distribution name = the tag of every line this tree prints ([rosettafold3-opt] …; _core_gate reads it here)
+name = "rosettafold3-opt"
 dynamic = ["version"]
-description = "RoseTTAFold3 inference optimizations: modes off | exact | fast | big (--n_gpu P), tree-state activation, lazy autoload, activation report"
-requires-python = ">=3.11"                          # rosettafold3_opt/_core.py reads the pin with tomllib
-classifiers = ["Private :: Do Not Upload"]        # not for PyPI: uploads carrying this classifier are rejected
+description = "Inference optimizations for RoseTTAFold3"
+requires-python = ">=3.11"  # The opt_core version is read with tomllib, which needs Python 3.11.
+classifiers = ["Private :: Do Not Upload"]
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest"]                                    # the package's CPU tests
+test = ["pytest"]
 
 [project.scripts]
-rosettafold3-opt = "rosettafold3_opt.__main__:main"   # `rosettafold3-opt pred|check|warm|install ...` == `python -m rosettafold3_opt ...`
+rosettafold3-opt = "rosettafold3_opt.__main__:main"
 
 [tool.setuptools]
 packages = ["rosettafold3_opt", "rosettafold3_opt.tests"]

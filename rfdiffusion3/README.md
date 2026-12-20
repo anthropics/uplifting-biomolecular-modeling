@@ -1,160 +1,97 @@
-# RFdiffusion3 — optimization kit
+# RFdiffusion3
 
-Drop-in modes that make stock RFdiffusion3 (`rfd3 design`, RosettaCommons foundry at the commit pinned in `STOCK.md`)
-faster. You call RFdiffusion3 exactly as before; the kit adds a `--mode`:
-
-- `off` — stock RFdiffusion3, exactly as released ('stock' below always means this unmodified upstream release).
-- `exact` — identical outputs, faster.
-- `fast` — small, documented numeric differences, faster still. **The default.**
-
-What each optimization changes: `CHANGES.md`. Exact versions, the pinned software stack and all variables: `STOCK.md`.
-How the three setup routes (A — Docker, B — Apptainer, C — Python venv) work in general: the top-level `README.md`.
-
-**At a glance** (H100 80 GB vs stock): `exact` identical outputs, faster than stock · `fast` faster still, within stock's seed-to-seed variation.
+This kit speeds up [RFdiffusion3](https://github.com/RosettaCommons/foundry), the Institute for Protein Design's all-atom model for designing binders and other proteins. It uses the original weights and file formats. In [our September 2026 benchmarks](https://doi.org/10.64898/2026.11.29.770035) on an H100, the structure generation step (without a target) ran about 2.1× faster than the original, not counting startup and most data handling.
 
 ## Setup
 
-This kit is a file overlay on the installed `rfd3` package, so the pinned stack is stock RFdiffusion3 at the pin in
-**two** Python environments:
+You need Linux, [Docker](../INSTALL.md#docker), and an NVIDIA GPU with driver 580 or newer. You can also [install without Docker](STOCK.md#install-without-docker).
 
-- a pristine one, which runs `--mode off`;
-- one overlaid with the kit's ten patched `rfd3/model` files, which runs `exact` and `fast`.
-
-Pick ONE way to get it: **A — Docker**, **B — Apptainer**, or **C — two Python venvs on your own host** (the 'Stack'
-section of `STOCK.md` is the complete route-C recipe and lists every pin).
-
-Every route needs:
-
-- an NVIDIA driver for CUDA 13.0 on the host.
-
-Route C additionally needs:
-
-- a released CPython 3.12.1, git, curl, a C compiler, and nvcc 13.0 for the one apex source build (ninja comes from
-  pip); the whole recipe takes about half an hour;
-- its two exports afterwards: `RFDIFFUSION3_STOCK_PYTHON` and `RFD3_CKPT`.
-
-Type the first block from the directory that holds `rfdiffusion3/` and `common/`:
+From the top of this repository, build the image and open a shell in it. The build can take half an hour. If your machine has 32 GB of memory or less, add `--build-arg BUILD_JOBS=4`.
 
 ```bash
-# A — Docker (preferred): the pinned stack, both environments (/opt/stock, /opt/kit) and this kit (/kit/rfdiffusion3) in one image
 docker build -f rfdiffusion3/environment/Dockerfile -t rfdiffusion3-kit:dev .
-docker run --rm -it --gpus all -w /kit -v /path/to/weights:/weights -v $PWD/out:/kit/rfdiffusion3/out rfdiffusion3-kit:dev bash   # a shell in /kit
-# B — Apptainer / Singularity (the whole Setup for B): converts A's image (needs it in the local Docker daemon at build time only)
-apptainer build rfdiffusion3-kit.sif rfdiffusion3/environment/apptainer.def
-mkdir -p out jit; export MODEL_OPT_JIT_ROOT="$PWD/jit"; kit() { apptainer run --nv --bind /path/to/weights:/weights --bind "$PWD/out":/kit/rfdiffusion3/out rfdiffusion3-kit.sif "$@"; }   # kit = B's ./run.sh · other cards: --config a100|h200
-export RFD3_CKPT=/weights/rfd3/rfd3_latest.ckpt && kit install --weights /weights/rfd3   # rfd3/rfd3_latest.ckpt: fetched or checked; read-only ok
-kit check --config h100 --mode fast                       # Run lines alike: kit <verb> … with their $PWD/out paths
-apptainer exec rfdiffusion3-kit.sif tar -xzf /kit/rfdiffusion3/stock/foundry-4010e3e.tar.gz -C out foundry-4010e3e2/models/rfd3/docs   # Run's example specs, out of the image
-# C — instead of A or B, on your own host (two environments on CPython 3.12.1): STOCK.md §Stack is the complete recipe
+mkdir -p inputs out
+docker run --rm -it --gpus all \
+  -v /weights/rfd3:/weights/rfd3 -e RFD3_CKPT=/weights/rfd3/rfd3_latest.ckpt \
+  -v "$PWD/cache":/cache -e MODEL_OPT_JIT_ROOT=/cache/jit \
+  -v "$PWD/inputs":/inputs -v "$PWD/out":/kit/rfdiffusion3/out \
+  rfdiffusion3-kit:dev bash
 ```
 
-Route B (Apptainer) is complete at this point; its Run lines are the same commands typed as `kit <command> …`, with
-their `$PWD/out` paths. Under **A** you are now in the container shell, which opens in `/kit`; there you need only the
-`--weights` fetch, the `RFD3_CKPT` export and `check`. Under **C** you are in the kit environment — the one STOCK.md's
-Stack section leaves active after its second pass (the pristine environment needs nothing more). Run:
+In that shell, download the weights (2.7 GB). They stay in `/weights/rfd3` on your machine.
 
 ```bash
-[ -f run.sh ] || cd rfdiffusion3                          # from the parent dir; a no-op once inside the kit dir
-bash run.sh install --weights /weights/rfd3                  # fetches 2.7 GB if absent, else digest-checks; read-only ok
-python -m rfdiffusion3_opt.install apply                  # C only, kit environment; a no-op once §Stack applied it
-export RFD3_CKPT=/weights/rfd3/rfd3_latest.ckpt           # the checkpoint file itself; or --ckpt <file> per run
-export RFDIFFUSION3_STOCK_PYTHON="${RFDIFFUSION3_STOCK_PYTHON:-$HOME/rfd3-stock/bin/python}"   # pristine python: image preset wins; C: §Stack's path
-bash run.sh check --config h100 --mode fast                  # dry run: tree, overlay, pins, GPU; exit 0 = ready, 3 = not
+bash run.sh install --weights /weights/rfd3
 ```
-
-What the blocks assume:
-
-- **Weights file.** `RFD3_CKPT` names the checkpoint file itself, `/weights/rfd3/rfd3_latest.ckpt` inside the
-  container under A and B (the host directory you mount at `/weights` holds `rfd3/`); or pass `--ckpt <file>` per run.
-  `install --weights /weights/rfd3` fetches it when absent and otherwise digest-checks it, so a read-only copy works.
-- **Pristine interpreter.** `RFDIFFUSION3_STOCK_PYTHON` names the pristine environment's `python`, which `--mode off`
-  uses. The image presets it (the export line keeps a preset value); under C it is the path from STOCK.md's Stack section.
-- **Overlay.** `python -m rfdiffusion3_opt.install apply` is for route C only, in the kit environment, and changes
-  nothing once the Stack section has applied it. `install` and `check` end with the pin report: `rfd3 tree not pristine`
-  in the kit environment (the overlay is in: expected), `pristine` in the stock one.
-- **Outputs under A and B.** The Run examples write to `$PWD/out/…`; under A and B `$PWD/out` on the host is mounted at
-  `/kit/rfdiffusion3/out`, so results land in `./out` on the host. Route B's last Setup line extracts the Run examples'
-  spec files out of the image into `out/`.
-- **GPU cards.** `--config h100|a100|h200` loads `configs/<card>.env` (`MODEL_OPT_TARGET_GPU`, `PYTORCH_CUDA_ALLOC_CONF`,
-  and compile-cache directories under `MODEL_OPT_JIT_ROOT` when it is set); every command below takes it.
-- **Compile cache.** The first run of a kit mode compiles kernels and captures the CUDA graph once per process.
-  `bash run.sh warm --config h100 --mode fast` loads the checkpoint under the mode ahead of time, and a writable
-  `MODEL_OPT_JIT_ROOT` keeps the caches (route B's block puts it in `./jit` on the host).
 
 ## Run
 
+Unpack RFdiffusion3's examples, and run the one for protein binders. Set `--config` to `h100`, `h200` or `a100` to match [your GPU](../INSTALL.md#gpus).
+
 ```bash
-mkdir -p out && tar -xzf stock/foundry-4010e3e.tar.gz -C out foundry-4010e3e2/models/rfd3/docs      # upstream's example specs and inputs (B: done in Setup)
-S=$PWD/out/foundry-4010e3e2/models/rfd3/docs/examples/protein_binder_design.json
-bash run.sh design --config h100 --mode off   inputs=$S out_dir=$PWD/out/off   n_batches=1 seed=101    # stock, in the pristine environment
-bash run.sh design --config h100 --mode exact inputs=$S out_dir=$PWD/out/exact n_batches=1 seed=101
-bash run.sh design --config h100 --mode fast  inputs=$S out_dir=$PWD/out/fast  n_batches=1 seed=101    # the default when no mode is named
-bash run.sh design --config h100 --mode exact --det 1 inputs=$S out_dir=$PWD/out/det n_batches=1 seed=101   # deterministic recipe
+tar -xzf stock/foundry-*.tar.gz -C out foundry-4010e3e2/models/rfd3/docs
+bash run.sh design --config h100 n_batches=1 out_dir=out/binders \
+  inputs=out/foundry-4010e3e2/models/rfd3/docs/examples/protein_binder_design.json
 ```
 
-**Options.** `design` passes `rfd3 design` its own `key=value` settings unchanged (`inputs=`, `out_dir=`, `seed=`,
-`diffusion_batch_size=`, `n_batches=`, `inference_sampler.*=` …). The kit's own flags are `--mode`, `--ckpt`, `--det` and
-`--allow-partial`. In the kit environment, `RFDIFFUSION3_OPT=<mode> rfd3 design …` (after `source configs/h100.env`)
-engages a mode from the stock command line itself.
+This designs eight binders for each of two targets, and writes their structures (`.cif.gz`) and metrics (`.json`) to `out/binders/`. The designs aren't ranked.
 
-**Outputs.**
+The first two batches spend about a minute each compiling, so this example can be slower than the original. Later batches are much faster. For more designs, raise `n_batches`. Give each run a new `out_dir`. Otherwise, finished batches are usually skipped, but can be overwritten.
 
-- Each line above writes 16 designs where stock writes them (`<out_dir>/<spec>_<key>_<batch>_model_<k>.cif.gz` +
-  `.json`), plus `opt_manifest.json`.
-- Each takes about 1–2 min a mode on an H100 — 3 min for `fast` on a cold cache: it compiles in every process and at
-  every new length (see Notes).
-- The hydra search-path and atomworks mirror-path warnings are upstream's own.
-- Give each run a fresh `out_dir`. A re-run that finds every design already in `out_dir` does no work — upstream skips
-  them, no step runs — and the kit mode exits 5 (`KERNELS refused … engine-never-initialized`).
+### Your own inputs
 
-**What a run prints** (on stderr).
+Outside the container, put your target in `inputs/`. Use a PDB file. With mmCIF, the model may read different residue numbers from the ones that your viewer shows. If a residue number has a letter, such as 12A, renumber the chain first.
 
-- `check` prints `[rfdiffusion3-opt] DRY-RUN mode=<mode> … gpu=…`; exit 0 means ready, 3 means not.
-- A kit mode prints `[rfdiffusion3-opt] ACTIVE mode=<mode> … interpreter=patched(10/10) …`, one `APPLIED …` line per
-  optimization, `KERNELS route=<mode> …` and, at exit, `[rfdiffusion3-opt] EXIT pid=… <counters>`.
-- `--mode off` prints `[rfdiffusion3-opt] design mode=off …` and `[rfdiffusion3-opt stock] STOCK rc-foundry=… tree=pristine …`
-  before upstream's own output.
-- If a mode cannot engage, the command prints `[rfdiffusion3-opt] NOT ACTIVE: <reason>` and exits 3 — or 5 when a
-  kernel it needs cannot run here, or when the batch × length leaves the dense atom-attention path under `exact` (lower
-  `diffusion_batch_size` or use `--mode off`). It never falls back to stock silently.
+In the same folder, save a [JSON file](https://github.com/RosettaCommons/foundry/tree/4010e3e2e7350edada3e25a45c908c6bf407df4d/models/rfd3/docs) like this as `binder.json`:
 
-**Exit codes.**
+```json
+{"binder": {
+  "input": "target.pdb",
+  "contig": "80,/0,A18-132",
+  "select_hotspots": "A56,A115,A123",
+  "infer_ori_strategy": "hotspots"
+}}
+```
 
-| code | meaning |
-|---|---|
-| 0 | finished |
-| 1 | the run failed |
-| 2 | usage error |
-| 3 | not active, not stock, or partial |
-| 4 | overlay state (`install apply`) |
-| 5 | kernels refused |
+This asks for an 80-residue binder to residues 18-132 of chain A. The hotspots are the residues that it should touch. With `--mode off`, avoid dotted names like `binder_v1.2` (including the file's name), or a rerun can overwrite your designs. In the container, run:
+
+```bash
+bash run.sh design --config h100 inputs=/inputs/binder.json out_dir=out/my_binders
+```
+
+In the output, the binder is chain A. The target is chain B, renumbered from 1.
+
+### If you already use RFdiffusion3
+
+Add your usual options to `run.sh design`. Symmetry, classifier-free guidance, `low_memory_mode` and `compile_model` disable our optimizations. In Python scripts or Hydra configs, `compile_model` needs `off`. Don't combine guidance with `low_memory_mode`.
+
+To speed up `rfd3 design` or a Python script, run it in the container like this:
+
+```bash
+source configs/h100.env
+RFDIFFUSION3_OPT=fast rfd3 design ckpt_path=$RFD3_CKPT \
+  inputs=/inputs/binder.json out_dir=out/from_rfd3
+```
 
 ## Modes
 
-- `off` — stock `rfd3 design` as released, in the pristine environment under `python -I`, nothing of the overlay
-  installed. Also the way to run what `exact` / `fast` decline: classifier-free guidance, `low_memory_mode=true`, the
-  symmetry sampler, `compile_model=true`.
-- `exact` — step-invariant tensors cached per roll-out, a fused transition kernel with stock's rounding points, the
-  initialiser's pair embedding in row blocks, the denoiser step as a CUDA graph. Designs identical to `off` under
-  `--det 1`. Use it when outputs must not move.
-- `fast` (default) — `exact` plus `torch.compile` of the denoiser, token attention on SDPA and atom attention through a
-  fused gather kernel; inductor / SDPA re-association, within stock's seed-to-seed variation. Use it for throughput.
+Choose one with `--mode`. For short jobs, `exact` is quicker, since `fast` compiles in every run.
+
+| Mode | What it does |
+|---|---|
+| `fast` (default) | Runs fastest, with small numerical differences |
+| `exact` | Has a smaller speedup, but [can reproduce the original's designs](STOCK.md#reproducing-the-original), except on large inputs |
+| `off` | Runs the original code |
+
+The kit adds NVIDIA's apex library. This can change the designs, even in `exact` and `off`.
 
 ## Notes
 
-- **A100 / H200** (`--config a100|h200`). Every optimization of every mode engages on both — the H200 (compute
-  capability 9.0) exactly as the H100; on the A100 (8.0) the fused transition kernel covers its own range of row counts
-  and runs stock's code outside it (reported as `rows_cc=8.0 rows_served=…`). No other card is configured.
-- **Determinism.** `--det 1` selects the deterministic recipe (cuBLAS workspace, torch's deterministic algorithms, a
-  fixed-order scatter-mean) on every mode, `off` included; `exact --det 1` equals `off --det 1` bit for bit. The
-  default `--det 0` gives production numerics, not bitwise run to run even in stock.
-- **Stack drift and partial runs.** A GPU, torch or Triton other than the pinned stack is reported on the stderr lines
-  and the mode still engages in full. A run whose CUDA-graph step did not serve every roll-out is PARTIAL (exit 3);
-  `--allow-partial` (`RFDIFFUSION3_OPT_ALLOW_PARTIAL=1`) records it instead.
-- **`RFD3_*` variables.** Leave `RFD3_*` (the kit's switches and upstream's two attention switches) unset under `exact` /
-  `fast`: a preset value is rejected, named, with exit 3.
-- **Where the gain is.** The kit's gain is in sampling time per roll-out. Each process also pays ≈25 s of start-up,
-  and `fast` spends roughly a minute per process in `torch.compile` tracing before sampling starts, even with the
-  compile cache filled (the compiled kernels themselves are cached, so nothing is rebuilt; a length it has not met
-  compiles its kernels once, cached after): a single roll-out or a short job gains more under `exact` than under
-  `fast` end to end, and `fast` overtakes `exact` only with several roll-outs per process.
+- If you set `seed=`, use a different one for each run and GPU, or designs can repeat.
+- If you edit RFdiffusion3's code, run `rfd3` or `python` without `RFDIFFUSION3_OPT`. The kit can miss such changes.
+- As in the original, `select_exposed` cancels `select_buried` on the same ligand or residue.
+- Results on very large inputs or batches may be unreliable.
+
+## License
+
+Our code is under the Apache 2.0 license, and RFdiffusion3's code is under the BSD 3-Clause license (see the [third-party notices](THIRD_PARTY_NOTICES.md)). [Its authors](https://github.com/RosettaCommons/foundry) set the weights' terms.

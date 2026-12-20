@@ -1,10 +1,11 @@
-"""Tests of the kit-local weights digest memo (kit-local copy: the import line is the package's own)."""
+"""Tests for the cache of weight file SHA-256 digests."""
+
 import json
 import os
 
 import pytest
 
-from openfold3_ob0_opt import digest_memo as dm  # KIT: replace `pkg` with the kit package
+from openfold3_ob0_opt import digest_memo as dm
 
 
 def _write(p, data):
@@ -31,7 +32,7 @@ def test_a_hit_skips_hashing_and_names_the_cached_time(tmp_path):
     calls = []
     h2, c2 = dm.digest(f, memo, hasher=lambda p: calls.append(p) or "0" * 64)
     assert calls == [] and h2 == h1 and c2 is not None
-    assert dm.word("pinned", c2) == "pinned (cached digest %s)" % c2
+    assert dm.word("pinned", c2) == "pinned (checksum cached at %s)" % c2
     assert dm.word("unknown", None) == "unknown"
 
 
@@ -47,7 +48,7 @@ def test_a_changed_stat_key_is_hashed_again(tmp_path):
 def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
     f = _write(tmp_path / "w.bin", b"x" * 100)
     memo = str(tmp_path / "memo")
-    dm.digest(f, memo, hasher=lambda p: "1" * 64)  # a stale entry
+    dm.digest(f, memo, hasher=lambda p: "1" * 64)
     calls = []
     h, c = dm.digest(f, memo, refresh=True, hasher=lambda p: calls.append(p) or dm.sha256_file(p))
     assert calls == [os.path.realpath(f)] and c is None and h == dm.sha256_file(f)
@@ -57,12 +58,11 @@ def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
 
 def test_identity_is_by_digest_not_by_stat(tmp_path):
     a = _write(tmp_path / "a.bin", b"x" * 100)
-    b = _write(tmp_path / "b.bin", b"z" * 100)  # same size, other bytes
+    b = _write(tmp_path / "b.bin", b"z" * 100)  # Same size, different bytes.
     memo = str(tmp_path / "memo")
     ha, _ = dm.digest(a, memo)
     hb, cb = dm.digest(b, memo)
     assert ha != hb and cb is None
-
 
 
 def test_a_corrupt_memo_file_is_ignored_not_trusted(tmp_path):

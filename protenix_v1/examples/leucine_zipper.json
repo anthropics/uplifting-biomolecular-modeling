@@ -1,0 +1,13 @@
+[
+ {
+  "name": "leucine_zipper",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "RMKQLEDKVEELLSKNYHLENEVARLKKLVGER",
+     "count": 2
+    }
+   }
+  ]
+ }
+]

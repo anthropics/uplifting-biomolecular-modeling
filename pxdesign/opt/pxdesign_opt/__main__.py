@@ -1,13 +1,16 @@
-"""``python -m pxdesign_opt ...`` and the console script ``pxdesign-opt`` (``pxdesign_opt.__main__:main``) -> :func:`pxdesign_opt.cli.main`.
-The core pin gate is statement one (``cli`` imports the core at module level): an absent or mismatched ``opt_core`` is one
-``[pxdesign-opt] NOT ACTIVE: reason=…`` line and exit status 3, never a traceback."""
+"""Entry point for pxdesign-opt."""
+
 from . import core_gate
 
-core_gate()                                              # [pxdesign-opt] NOT ACTIVE: reason=core_missing:opt_core | core_mismatch: … | core_pin_unreadable: …  -> exit 3
+core_gate()  # Before `cli` imports opt_core, exit with an error if opt_core is missing or fails its version check.
 
+import os  # noqa: E402
 import sys  # noqa: E402
 
 from .cli import main  # noqa: E402
 
+# For the installed command, keep the working directory off sys.path in child processes.
+if os.path.realpath(sys.argv[0]).endswith("-opt"):
+    os.environ["PYTHONSAFEPATH"] = "1"
 if __name__ == "__main__":
     sys.exit(main())

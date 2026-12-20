@@ -1,6 +1,6 @@
 Third-party licence notice for the derivative files in this directory.
 
-Copyright (c) 2023 University of Washington (RFdiffusion; the transcribed control flow in drivers/rfd_fastpath.py,
+Copyright (c) 2023 University of Washington (RFdiffusion; the transcribed control flow in drivers/rfd_bench.py, drivers/rfd_fastpath.py,
 drivers/rfd_fullgraph.py and drivers/rfd_prep.py is a derivative work of RFdiffusion and remains under its licence, reproduced below).
 
 -------------------------------------------------------------------------------

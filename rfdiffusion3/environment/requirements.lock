@@ -1,14 +1,9 @@
-# RFdiffusion3 optimization kit — the tested stack: `python -m pip freeze --all` of either of its two identical Python 3.12.1 environments
-# (/opt/stock and /opt/kit, `python -m venv` off python-build-standalone 20240107 at /usr/local) on Ubuntu 22.04 with the CUDA 12.8.1 runtime base
-# and gcc 11.4. Two lines are not index packages and come from rfdiffusion3/stock/, installed with --no-deps by environment/Dockerfile after the
-# rest of this file: rc-foundry 0.2.1.dev13+g4010e3e2e = stock RFdiffusion3 (RosettaCommons foundry at commit 4010e3e2) built from
-# stock/foundry-4010e3e.tar.gz, and apex 0.1 = NVIDIA apex at commit a1d527a8 with its C++/CUDA extensions, a wheel built once from that commit
-# into stock/wheels/ (STOCK.md §Stack; no public wheel exists for this torch and none is shipped; upstream binds its FusedRMSNorm whenever apex imports,
-# STOCK.md). torch 2.13.0 is PyPI's CUDA 13.0 build (torch.__version__ 2.13.0+cu130): it loads the CUDA 13.0 runtime, cuBLAS, cuDNN 9.20 and
-# NCCL 2.29 from the nvidia-* wheels below, not from the base image; triton 3.7.1 builds kernels at first use with its own ptxas and the system
-# C compiler. The GPU driver is the host's and must run CUDA 13.0 (driver 580 or newer). This kit (rfdiffusion3/opt) and its shared core
-# (common/opt_core) are not in this list: they install editable on top, into both environments (README.md 'Setup'). pip and setuptools here are the
-# environments' own, newer than the interpreter's bundled ones: environment/Dockerfile installs this file's pip line first, then the rest with it.
+# Pinned Python 3.12 packages for the RFdiffusion3 kit.
+# rc-foundry and apex (commit a1d527a8) are built from source.
+# Keep apex, since upstream uses its FusedRMSNorm whenever apex can be imported.
+# torch 2.13.0+cu130 needs GPU driver 580 or newer.
+# Install with --no-deps, since the kit needs a newer nvidia-cublas than torch requests.
+# opt_core and the kit are installed separately.
 absl-py==2.5.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3
@@ -24,7 +19,7 @@ attrs==26.1.0
 beartype==0.22.9
 biotite==1.4.0
 biotraj==1.2.2
-certifi==2026.7.22
+certifi==2026.10.18
 charset-normalizer==3.5.1
 click==8.5.0
 comm==0.2.3
@@ -54,7 +49,7 @@ jedi==0.20.0
 Jinja2==3.1.6
 jupyter_client==8.9.1
 jupyter_core==5.9.1
-lightning==2.6.5
+lightning==2.6.6
 lightning-utilities==0.15.3
 loralib==0.1.2
 markdown-it-py==4.2.0
@@ -68,7 +63,7 @@ multidict==6.7.1
 nest-asyncio2==1.7.2
 networkx==3.6.1
 numpy==2.4.4
-nvidia-cublas==13.1.1.3
+nvidia-cublas==13.1.2.11
 nvidia-cuda-cupti==13.0.85
 nvidia-cuda-nvrtc==13.0.88
 nvidia-cuda-runtime==13.0.96
@@ -104,10 +99,9 @@ pyarrow==25.0.1
 pydantic==2.13.4
 pydantic_core==2.46.4
 Pygments==2.21.0
-pymol_remote==1.1.0
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.3
-pytorch-lightning==2.6.5
+pytorch-lightning==2.6.6
 PyYAML==6.0.3
 pyzmq==27.2.0
 rc-foundry==0.2.1.dev13+g4010e3e2e

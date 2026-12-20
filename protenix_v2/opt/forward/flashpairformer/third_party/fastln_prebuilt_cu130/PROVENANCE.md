@@ -5,3 +5,4 @@ torch / cuda / python / gpu it was built for, so_sha256, source_sha256 and patch
 (bitwise_at_build over n_cases against the stock extension, side_stream_at_build). Infrastructure, not a lever: the loader
 (fastln_prebuilt.install_prebuilt_fastln, require_bitwise=True) re-checks the torch version, the so digest and the bitwise / side-stream /
 graph-replay properties in every process and refuses by name otherwise (the source-built extension then serves; outputs identical).
+The digests predate the change note in layer_norm_cuda_kernel.cu.

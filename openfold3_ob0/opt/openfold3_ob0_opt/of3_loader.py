@@ -1,17 +1,9 @@
-"""The `loader_workers` lever (exact class; kit-namespaced): the engine's predict DataLoader forks
-`data_module_args.num_workers` featurisation workers (10 by default) however many items the query set holds — one query x one seed still
-forks ten interpreters (each with its own start-up time and host RSS) of which nine never receive a task. This lever caps the PREDICT
-loader's worker count at the item count: `used = max(1, min(items, configured))`.
+"""Cap the predict DataLoader's worker count at the number of items in the query set.
 
-Why it is exact in bytes: the engine's loader is in-order with a per-mode torch.Generator (one base-seed draw, whatever the worker count),
-`worker_init_fn` seeds worker w from (base_seed, w, rank) and task i goes to worker i mod W — with items <= W every item is the first task
-of the worker of its own index under either count; with items > W the count is unchanged. Never 0 workers (that would move featurisation
-and its RNG draws into the main process). Training / validation loaders are untouched.
-
-Census (exit): `<PREFIX> LEVER name=loader_workers state=<on|off|refused> loaders=<n> configured=<w,…> used=<w,…> items=<n,…>`.
-Switches (the kit adapter's `configure(ENV=…, ENV_CAP=…)`): <KIT>_LOADER_WORKERS=1 arms; <KIT>_LOADER_WORKERS_CAP=items (default) | none
-(the engine's count as configured on every loader, by name: the ablation switch).
+Outputs are unchanged because item i is still the first item on worker i, and worker i is seeded the
+same way.
 """
+
 from __future__ import annotations
 
 import atexit
@@ -19,16 +11,25 @@ import os
 import sys
 from typing import Any, Dict, Optional
 
-PREFIX = "[opt_core/of3_post.loader_workers]"
-ENV: Optional[str] = None                                # <KIT>_LOADER_WORKERS=1
-ENV_CAP: Optional[str] = None                            # <KIT>_LOADER_WORKERS_CAP=items|none
+PREFIX = "[loader_workers]"
+ENV: Optional[str] = None
+ENV_CAP: Optional[str] = None
 VALUES = ("1",)
 CAPS = ("items", "none")
-M_DATA: Optional[str] = None                             # ….core.data.framework.data_module (class DataModule, enum DatasetMode)
-PREDICT_MODES = ("predict", "prediction", "inference")   # DatasetMode member names the cap applies to
+M_DATA: Optional[str] = None
+PREDICT_MODES = ("predict", "prediction", "inference")
 CONFIGURABLE = ("PREFIX", "ENV", "ENV_CAP", "M_DATA", "PREDICT_MODES")
 
-STATE: Dict[str, Any] = {"installed": False, "state": "off", "reason": "", "cap": None, "loaders": 0, "configured": [], "used": [], "items": []}
+STATE: Dict[str, Any] = {
+    "installed": False,
+    "state": "off",
+    "reason": "",
+    "cap": None,
+    "loaders": 0,
+    "configured": [],
+    "used": [],
+    "items": [],
+}
 
 
 def configure(**kw) -> None:
@@ -69,17 +70,21 @@ def serving() -> bool:
 
 
 def plan(items: int, configured: int) -> int:
-    """The worker count the predict loader gets: max(1, min(items, configured)) — never 0, never above the configured count."""
+    """Return the worker count for a predict loader with `items` items."""
     configured = int(configured)
     if configured <= 0:
-        return configured                                                                  # 0 workers configured: the engine featurises in-process; as configured
+        return configured  # Keep 0 workers as configured so featurization and its RNG draws stay in the main process.
     return max(1, min(int(items), configured))
 
 
 def census_line() -> str:
-    j = lambda xs: ",".join(str(int(x)) for x in xs) or "-"                                # noqa: E731
-    return (f"{PREFIX} LEVER name=loader_workers state={STATE['state']}" + (f" reason={STATE['reason']}" if STATE["reason"] else "") +
-            f" cap={STATE['cap']} loaders={STATE['loaders']} configured={j(STATE['configured'])} used={j(STATE['used'])} items={j(STATE['items'])}")
+    j = lambda xs: ",".join(str(int(x)) for x in xs) or "-"  # noqa: E731
+    return (
+        f"{PREFIX} LEVER name=loader_workers state={STATE['state']}"
+        + (f" reason={STATE['reason']}" if STATE["reason"] else "")
+        + f" cap={STATE['cap']} loaders={STATE['loaders']} configured={j(STATE['configured'])} "
+        f"used={j(STATE['used'])} items={j(STATE['items'])}"
+    )
 
 
 def _is_predict(mode) -> bool:
@@ -95,35 +100,45 @@ def _make_generate(orig):
             items = len(self.datasets_by_mode[mode])
             configured = int(self.num_workers)
         except Exception as e:  # noqa: BLE001
-            _log(f"predict loader: item count unreadable ({type(e).__name__}: {str(e)[:80]}) — the engine's worker count as configured")
+            _log(
+                f"predict loader: cannot read the number of inputs ({type(e).__name__}: {str(e)[:80]}). Using the "
+                "configured worker count."
+            )
             STATE["reason"] = "items_unreadable"
             return orig(self, mode, *a, **k)
         used = plan(items, configured) if STATE["cap"] == "items" else configured
-        STATE["loaders"] += 1; STATE["configured"].append(configured); STATE["used"].append(used); STATE["items"].append(items)
+        STATE["loaders"] += 1
+        STATE["configured"].append(configured)
+        STATE["used"].append(used)
+        STATE["items"].append(items)
         if used == configured:
             return orig(self, mode, *a, **k)
-        self.num_workers = used                                                            # the engine reads self.num_workers for this loader; restored right after
+        self.num_workers = used
         try:
-            _log(f"predict loader: {items} item(s), workers {configured} -> {used}")
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                _log(f"predict loader: {items} input(s), reducing workers from {configured} to {used}")
             return orig(self, mode, *a, **k)
         finally:
             self.num_workers = configured
+
     generate_dataloader.__wrapped__ = orig
     generate_dataloader._of3opt_loader_workers = True
     return generate_dataloader
 
 
 def install(environ=None) -> dict:
-    """Wrap `DataModule.generate_dataloader` on the engine's data module. Idempotent; an engine without the class / method is refused by
-    name; <KIT>_LOADER_WORKERS_CAP=none leaves the engine as it is (state=off reason=cap_none)."""
+    """Wrap `DataModule.generate_dataloader` to cap predict-loader workers. Idempotent."""
     environ = os.environ if environ is None else environ
     if STATE["installed"] or not requested(environ):
         return STATE
     if not M_DATA:
-        raise RuntimeError(f"{PREFIX} not bound to an engine: the kit adapter must configure(M_DATA=) before install")
+        raise RuntimeError(
+            f"{PREFIX} is not configured for a model: the kit adapter must call configure(M_DATA=) before install"
+        )
     cap = cap_word(environ)
-    STATE["cap"] = cap                                                                     # none: installed, and every predict loader keeps the engine's count (reason=cap_none — the ablation switch)
+    STATE["cap"] = cap
     import importlib
+
     try:
         D = importlib.import_module(M_DATA)
         cls = D.DataModule
@@ -131,20 +146,30 @@ def install(environ=None) -> dict:
         _ = cls.predict_dataloader
     except Exception as e:  # noqa: BLE001
         STATE.update(installed=True, state="refused", reason=f"no_datamodule:{type(e).__name__}")
-        _log(f"REFUSED: {M_DATA}.DataModule.generate_dataloader not found ({type(e).__name__}: {str(e)[:120]}) — the engine's loaders as they are")
+        _log(
+            f"{M_DATA}.DataModule.generate_dataloader not found ({type(e).__name__}: {str(e)[:120]}). Falling back to "
+            "the original DataLoader settings."
+        )
         atexit.register(lambda: sys.stderr.write(census_line() + "\n"))
         return STATE
     if not getattr(orig, "_of3opt_loader_workers", False):
         cls.generate_dataloader = _make_generate(orig)
     STATE.update(installed=True, state="on", reason="cap_none" if cap == "none" else "")
-    _log("installed: the predict DataLoader's worker count is capped at the query set's item count (max(1, min(items, configured)))" if cap == "items" else
-         f"installed, {ENV_CAP}=none: every predict loader keeps the engine's configured worker count")
-    atexit.register(lambda: sys.stderr.write(census_line() + "\n"))
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        _log(
+            "installed: the predict DataLoader worker count is capped at the number of inputs"
+            if cap == "items"
+            else f"installed, {ENV_CAP}=none: every predict DataLoader keeps the configured worker count"
+        )
+    from opt_core.report import print_status
+
+    atexit.register(lambda: print_status(census_line()))
     return STATE
 
 
 def uninstall() -> None:
     import importlib
+
     D = importlib.import_module(M_DATA)
     g = D.DataModule.generate_dataloader
     if getattr(g, "_of3opt_loader_workers", False):

@@ -1,0 +1,5 @@
+# Pinned scoring dependencies for Python 3.11.
+biopython==1.88
+gemmi==0.7.5
+numpy==1.26.4
+scipy==1.17.1

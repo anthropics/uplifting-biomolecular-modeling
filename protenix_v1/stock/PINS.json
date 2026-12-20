@@ -97,33 +97,16 @@
   "output_layout": "<out_dir>/<sample_name>/seed_<seed>/predictions/<sample_name>_sample_<rank>.cif + <sample_name>_summary_confidence_sample_<rank>.json (ranked by ranking_score)",
   "checkpoint_bytes": 1475950125,
   "model_files": {
-   "rule": "sha256 of the installed module file (the members of stock/protenix-1.1.0-py3-none-any.whl): the stock files the big memory levers carry patched statements of (opt/protenix_v1_opt/big.py _module_pinned refuses a lever by name when the installed file differs)",
    "protenix.model.modules.embedders": "05e9e8d7bc8e9f917a6cadb3534b4b95764ea9968c19bc38d4743a29daf982f8",
    "protenix.model.modules.diffusion": "c92001aeb046ea9a5dbbc8120a5487c76d0497c52ff7fe178143f443dd4cc988",
    "protenix.model.modules.confidence": "064375730d100f1536cf1a2061fa08ad0a039f21c4bf2965275a74646d33cebd",
    "protenix.model.protenix": "c4250bd93d592a11d9019285cfd84b71b26fa6a8aca6944a239fb31e0337e179"
   }
  },
- "pinned_stack": {
-  "python": "3.11.5",
-  "cuda": "12.6",
-  "torch": "2.7.1+cu126",
-  "triton": "3.3.1",
-  "cuequivariance-torch": "0.8.0",
-  "cuequivariance-ops-torch-cu12": "0.8.0",
-  "deepspeed": "0.17.5",
-  "layernorm": "LAYERNORM_TYPE=fast_layernorm (the stock fast LayerNorm extension; the kit installs its prebuilt stream-correct build of it)",
-  "base": "a CUDA 12.6 development userland with Python 3.11 (e.g. the nvidia/cuda:12.6.3-devel-ubuntu22.04 container image + python 3.11); nvcc runs once per box, only when the kit's prebuilt fast-LN .so does not match the stack (it rebuilds under TORCH_EXTENSIONS_DIR)",
-  "install": "pip install torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126; pip install protenix==1.1.0 (== stock/protenix-1.1.0-py3-none-any.whl); then run.sh install (the shared core + this package, editable); environment LAYERNORM_TYPE=fast_layernorm PYTHONDONTWRITEBYTECODE=1 (configs/h100.env exports both)",
-  "tested_on": "the pinned stack: this base + install exactly (Python 3.11.5, torch 2.7.1+cu126, CUDA 12.6, triton 3.3.1, cuequivariance-torch 0.8.0) on H100 80GB — a documentation line: nothing reads or compares it",
-  "nvcc": "12.6.85",
-  "numpy": "2.4.1"
- },
  "supported_gpus": {
   "H100": {
    "compute_capability": "9.0",
-   "pinned": true,
-   "note": "the kit's reference class; the prebuilt stream-correct fast-LN .so (torch 2.13.0+cu130; sm_90 among its device code) loads as shipped on the tested stack, and is rebuilt from source with nvcc on another torch / CUDA"
+   "pinned": true
   },
   "H200": {
    "compute_capability": "9.0",
@@ -131,8 +114,7 @@
   },
   "B200": {
    "compute_capability": "10.0",
-   "pinned": false,
-   "note": "the kit's Tier-1 rows exist on B200/B300; the stream-correct fast-LN is rebuilt from source there (nvcc)"
+   "pinned": false
   },
   "B300": {
    "compute_capability": "10.3",
@@ -140,8 +122,7 @@
   },
   "A100": {
    "compute_capability": "8.0",
-   "pinned": false,
-   "note": "admitted by compute capability (any sm_80 card runs as this class, the 80 GB and the 40 GB card alike; a differing name is a NOTE; memory-dependent limits are read from the running device); 8.0 kernel rows are the shared core's cc-keyed tables and this kit's lib/fpf_trimul_v4/cells.json `8.0|3.3` / `8.0|*`; the prebuilt stream-correct fast-LN .so carries sm_80 device code and loads as shipped on the tested stack (rebuilt from source with nvcc on another torch / CUDA, as on every card)"
+   "pinned": false
   }
  },
  "stock_environment": {
@@ -162,12 +143,11 @@
   ]
  },
  "kit": {
-  "name": "PROTENIX_V1_V05_ADDON v1",
-  "dir": "opt/forward/v05_addon",
-  "entry": "ptxfpf/levers_ptx1.py (bind_model, apply(arm), describe)",
+  "dir": "opt/forward/protenix_addon",
+  "entry": "ptxfpf/levers_ptx1.py",
   "pythonpath": [
    "lib",
-   "lib/kit112_src",
+   "lib/graphs_src",
    "ptxfpf"
   ]
  }

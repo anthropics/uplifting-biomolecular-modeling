@@ -114,7 +114,6 @@
    "OF3T_TRIMUL",
    "OF3_CUDA_GRAPHS",
    "OF3_GRAPHS_STRICT",
-   "OF3_TRUNK_GRAPHS",
    "OPENFOLD3_OB0_OPT_PAIR_LN"
   ],
   "precision": "bf16-mixed",
@@ -276,7 +275,6 @@
    "OF3T_APB",
    "OF3T_TRIATT",
    "OF3T_TRIMUL",
-   "OF3_TRUNK_GRAPHS",
    "OPENFOLD3_OB0_OPT_PAIR_LN"
   ],
   "precision": "bf16-mixed",
@@ -396,8 +394,7 @@
    "OF3T_TRIATT",
    "OF3T_TRIMUL",
    "OF3_CUDA_GRAPHS",
-   "OF3_GRAPHS_STRICT",
-   "OF3_TRUNK_GRAPHS"
+   "OF3_GRAPHS_STRICT"
   ],
   "precision": "bf16-mixed",
   "size_gate": null,
@@ -528,8 +525,7 @@
   "unsets": [
    "OF3T_APB",
    "OF3T_TRIATT",
-   "OF3T_TRIMUL",
-   "OF3_TRUNK_GRAPHS"
+   "OF3T_TRIMUL"
   ],
   "precision": null,
   "size_gate": "graph=capture",
@@ -690,7 +686,6 @@
    "OF3T_APB",
    "OF3T_TRIATT",
    "OF3T_TRIMUL",
-   "OF3_TRUNK_GRAPHS",
    "OPENFOLD3_OB0_OPT_PAIR_LN"
   ],
   "precision": "bf16",

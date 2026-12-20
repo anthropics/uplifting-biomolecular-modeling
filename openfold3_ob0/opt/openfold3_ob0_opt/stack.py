@@ -1,18 +1,8 @@
-"""Activation: pins, GPU equality, the late-activation rule, and the hook route.
+"""Activate a mode: check pins and the GPU, export settings, and run the hooks.
 
-`activate(mode)` resolves the mode's line (modes.resolve), gates it — openfold3 at its pin (stock/PINS.json), no conflicting switch
-preset by the caller, no hook target imported yet, no model instance, no kit hook already installed through the kit's own PYTHONPATH route — then exports the line's switches BEFORE
-anything initialises CUDA, puts the hook directories on sys.path in the add-ons' documented order and executes the first hook file (hooks.run), which chains the
-others exactly as on the PYTHONPATH route. The add-ons' finders then apply the levers when OpenFold3's model modules are first imported;
-nothing here re-implements a lever. `activate(mode, dry_run=True)` resolves, gates and reports without applying anything (`check`).
-The instance counter (a constructor wrap on `OpenFold3` installed from activation on) is what refuses a later `enable()` by name.
-
-The activation report names the line's levers as `levers_requested` and nothing as applied: on the hook route the add-ons apply them
-when the target modules are imported, later. `levers_record()` reads what they installed from the add-ons' own records (flags, state
-dicts, installed lists) — `status()` and the exit tally carry `levers_applied` / `levers_unavailable` /
-`levers_pending`, `partial` and `arm_complete` from it. `weights_gate()` compares the checkpoint with the pinned weights
-(stock/PINS.json) once; the CLI refuses or labels the run on its verdict.
+The hooks apply optimizations when OpenFold3's model modules are imported.
 """
+
 from __future__ import annotations
 
 import os
@@ -25,28 +15,30 @@ from . import hooks as _hooks
 from . import manifest as _manifest
 from . import modes
 from . import report as _report
+from . import restart
 from .registry import LEVERS
 
 ENV_MODE, ENV_HOME, ENV_TARGET_GPU = "OPENFOLD3_OB0_OPT", "OPENFOLD3_OB0_OPT_HOME", "MODEL_OPT_TARGET_GPU"
-MODEL_MODULE, MODEL_CLASS = _report.MODEL_MODULE, _report.MODEL_CLASS   # stock's OpenFold3 model class (openfold3/projects/of3_all_atom/model.py:56): one definition, report.py's
-MIN_CC = 8.0                                                    # the add-ons' stated requirement (sm80+: trunk_kernels/README.md:52); reported, not a gate
+MODEL_MODULE, MODEL_CLASS = _report.MODEL_MODULE, _report.MODEL_CLASS  # Upstream's OpenFold3 model class.
+MIN_CC = 8.0  # Minimum compute capability for the kit's kernels.
 
 _REPORT: Optional[dict] = None
-_INSTANCES = {"wrapped": False}                     # the ready-line wrap state; the instance COUNT is opt_core.instances' (instances())
+_INSTANCES = {"wrapped": False}
 _COUNTER_FINDER = None
-DS4SCI_OP = "evoformer_attn"                                    # deepspeed's DS4Sci evoformer-attention op (openfold3/core/model/primitives/attention.py:36-60)
-DS4SCI_OPS_RECORD = "git_version_info_installed.py"             # deepspeed's build record beside its __init__: `installed_ops={...}` (written by its setup.py)
+DS4SCI_OP = "evoformer_attn"
+DS4SCI_OPS_RECORD = "git_version_info_installed.py"  # DeepSpeed's build record, which lists `installed_ops`.
 
 
 def evoformer_attn_op(spec=None) -> Tuple[Optional[bool], str]:
-    """Whether deepspeed's DS4Sci evoformer_attn op is INSTALLED (pre-built into the package: the tree's route for upstream's shipped
-    configuration) — read from deepspeed's own build record `git_version_info_installed.py`
-    (`installed_ops["evoformer_attn"]`) WITHOUT importing deepspeed (no torch import, no CUDA context; the stock caller's proof needs
-    both absent). Returns (True | False | None, detail): None when deepspeed is absent or its record is unreadable — the caller treats
-    anything but True as `not installed`. A JIT build at first use is not a route of this tree (upstream's hacks.py sets a placeholder
-    CUTLASS_PATH and deepspeed then refuses the build; the stock caller strips CUTLASS_PATH)."""
+    """Report whether DeepSpeed's prebuilt evoformer_attn op is installed.
+
+    Reads DeepSpeed's build record without importing DeepSpeed, so torch and CUDA stay
+    uninitialized. Returns (installed, detail), where installed is None if DeepSpeed or its record
+    is missing or unreadable.
+    """
     import ast
     import importlib.util
+
     try:
         spec = spec or importlib.util.find_spec("deepspeed")
     except (ImportError, ValueError):
@@ -55,7 +47,7 @@ def evoformer_attn_op(spec=None) -> Tuple[Optional[bool], str]:
         return None, "deepspeed is not installed"
     rec = os.path.join(os.path.dirname(spec.origin), DS4SCI_OPS_RECORD)
     if not os.path.isfile(rec):
-        return None, f"deepspeed at {os.path.dirname(spec.origin)} carries no {DS4SCI_OPS_RECORD}"
+        return None, f"{DS4SCI_OPS_RECORD} not found in deepspeed at {os.path.dirname(spec.origin)}"
     ops = version = None
     try:
         with open(rec, encoding="utf-8") as fh:
@@ -66,7 +58,7 @@ def evoformer_attn_op(spec=None) -> Tuple[Optional[bool], str]:
                     ops = ast.literal_eval(node.value)
                 elif node.targets[0].id == "version":
                     version = ast.literal_eval(node.value)
-    except Exception as e:                                                   # noqa: BLE001 — the detail names the failure; the verdict is `unknown`
+    except Exception as e:  # noqa: BLE001
         return None, f"{rec} unreadable: {type(e).__name__}: {e}"
     if not isinstance(ops, dict):
         return None, f"{rec} has no installed_ops table"
@@ -74,26 +66,27 @@ def evoformer_attn_op(spec=None) -> Tuple[Optional[bool], str]:
     return got, f"deepspeed {version or '?'}: installed_ops[{DS4SCI_OP!r}] = {ops.get(DS4SCI_OP)!r} ({rec})"
 
 
-
-DS4SCI_NOT_LOADED = "DS4Sci evoformer attention did not load"     # the words of the load assertion (ds4sci_load; cli / stock_pred exit NOT STOCK / NOT ACTIVE by name on it)
+DS4SCI_NOT_LOADED = "DS4Sci evoformer attention did not load"
 
 
 def ds4sci_load(builder=None) -> Tuple[bool, str]:
-    """LOAD deepspeed's DS4Sci evoformer_attn op the way upstream's first triangle-attention call does (deepspeed/ops/deepspeed4science/evoformer_attn.py:
-    `kernel_ = EvoformerAttnBuilder().load()`), once, before the run: (True, the loaded module's file) or (False, the reason). A configuration that turns
-    the kernel on runs only where this returns True — upstream itself would catch the per-item load error, log it and write no structure (or, in other
-    versions, fall back to its eager attention); neither is ever timed as stock here. Imports deepspeed and torch (the callers run it after the stock
-    proof / after activation, in the process that runs the model)."""
+    """Load DeepSpeed's evoformer_attn op the way upstream's first call does.
+
+    Returns (True, module file) or (False, reason). Imports deepspeed and torch, so call it in the
+    process that runs the model, after any activation.
+    """
     try:
         if builder is None:
-            from deepspeed.ops.op_builder import EvoformerAttnBuilder as builder   # noqa: N813
+            from deepspeed.ops.op_builder import EvoformerAttnBuilder as builder  # noqa: N813
         mod = builder().load(verbose=False)
-    except BaseException as e:  # noqa: BLE001  (a failed JIT build raises RuntimeError / CalledProcessError / SystemExit by deepspeed version)
+    except BaseException as e:  # noqa: BLE001
+        # A failed JIT build raises different exceptions across DeepSpeed versions.
         return False, f"{type(e).__name__}: {str(e).strip()[:300]}"
     return True, str(getattr(mod, "__file__", None) or getattr(mod, "__name__", "loaded"))
 
+
 def status() -> dict:
-    """The last activation report; when a line is active, its lever fields are the add-ons' own records at the time of the call (`levers_record`)."""
+    """Return the last activation report, updated with current optimization status."""
     if not _REPORT:
         return {"active": False, "reason": "openfold3_ob0_opt.enable() has not run in this process"}
     rep = dict(_REPORT)
@@ -103,15 +96,16 @@ def status() -> dict:
 
 
 def instances() -> int:
-    """OpenFold3 instances built in this process since the counter was armed (opt_core.instances' count; 0 before the class exists)."""
+    """Return how many OpenFold3 instances were built since the counter was registered."""
     from opt_core import instances as _inst
+
     return int(_inst.instance_check(MODEL_MODULE, MODEL_CLASS).get("built", 0))
 
 
-# ------------------------------------------------------------------------------------------------------------------ probes ----
 def gpu_probe(environ: Optional[dict] = None) -> dict:
-    """opt_core.gates.nvidia_smi_probe (name, cc, sm, memory_mib, probe) plus `supported`: the add-ons' stated requirement, cc >= MIN_CC."""
-    from opt_core import gates as _gates                                   # lazily: the stock child imports this module after its proof
+    """Probe the GPU and mark whether it meets MIN_CC."""
+    from opt_core import gates as _gates
+
     g = dict(_gates.nvidia_smi_probe())
     try:
         g["supported"] = float(g.get("cc")) >= MIN_CC
@@ -120,68 +114,80 @@ def gpu_probe(environ: Optional[dict] = None) -> dict:
     return g
 
 
-# ------------------------------------------------------------------------------------------------------------------- gates ----
 def version_gate(home: str) -> Optional[str]:
     pinned = _env.pins(home)["openfold3_version"]
     have = modes.openfold3_version()
     if have is None:
-        return f"openfold3 is not installed (pinned {pinned})"
+        return f"openfold3 is not installed (required version {pinned})"
     if have != pinned:
-        return f"openfold3 {have} is installed, the pin is {pinned} (stock/PINS.json)"
+        return f"openfold3 {have} is installed, but version {pinned} is required"
     return None
 
 
 def pinned_weights(home: Optional[str] = None) -> Tuple[str, str]:
-    """(file name, sha256) of the pinned weights: stock/PINS.json "weights" names the file and carries its digest — the one digest
-    this tree keeps (the checkpoint is downloaded at install time, OPENFOLD3_OB0_CKPT, never tracked here)."""
+    """Return (file name, sha256) of the pinned weights."""
     home = home or _env.tree_home()
     w = _env.pins(home)["weights"]
     return w["file"], w["sha256"]
 
 
 def cache_root(environ=None) -> str:
-    """The package's cache root: `$XDG_CACHE_HOME/openfold3_ob0_opt` (default `~/.cache/openfold3_ob0_opt`). The weights digest memo lives there
-    (`weights_digests.json`, digest_memo.MEMO_NAME): a checkpoint's sha256 keyed by (realpath, size, mtime_ns, inode) — those fields select the
-    memo entry, they never decide identity."""
+    """Return the package cache directory, which holds cached weight checksums."""
     environ = os.environ if environ is None else environ
-    return os.path.join(environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "openfold3_ob0_opt")
+    return os.path.join(
+        environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "openfold3_ob0_opt"
+    )
 
 
 def weights_gate(ckpt: Optional[str], home: Optional[str] = None, hash_it: bool = True, refresh: bool = False) -> dict:
-    """The checkpoint against the pin: the file's sha256 (through the on-disk digest memo at
-    cache_root(), digest_memo.digest — `refresh=True` hashes afresh and rewrites the entry, which is what `check` does) compared with the weights of
-    record. `is_pinned` is True/False when hashed, None when the file is missing (or `hash_it=False`: `hashed: false`). The CLI prints one WEIGHTS line from this record — `pinned`, or `WARNING: WEIGHTS unknown …; proceeding` on False — and every route runs (cli.weights_check)."""
+    """Compare the checkpoint's sha256 with the pinned weights."""
     home = home or _env.tree_home()
     name, pinned = pinned_weights(home)
-    out = {"path": ckpt, "exists": bool(ckpt) and os.path.isfile(ckpt), "bytes": None, "sha256": None, "hashed": False,
-           "pinned_file": name, "pinned_sha256": pinned, "is_pinned": None, "digest_cached_utc": None, "digest_memo": None}
+    out = {
+        "path": ckpt,
+        "exists": bool(ckpt) and os.path.isfile(ckpt),
+        "bytes": None,
+        "sha256": None,
+        "hashed": False,
+        "pinned_file": name,
+        "pinned_sha256": pinned,
+        "is_pinned": None,
+        "digest_cached_utc": None,
+        "digest_memo": None,
+    }
     if out["exists"]:
-        out["bytes"] = os.path.getsize(ckpt)                                   # recorded, never compared: identity is by digest only
+        out["bytes"] = os.path.getsize(ckpt)
         if hash_it:
             from . import digest_memo
+
             memo_dir = cache_root()
             out["digest_memo"] = os.path.join(memo_dir, digest_memo.MEMO_NAME)
-            hasher = lambda p: _manifest.sha256_file(p, strict=True)   # noqa: E731
+            hasher = lambda p: _manifest.sha256_file(p, strict=True)  # noqa: E731
             unwritable = memo_dir_unwritable(memo_dir)
             if unwritable is None:
                 try:
-                    out["sha256"], out["digest_cached_utc"] = digest_memo.digest(ckpt, memo_dir, refresh=refresh, hasher=hasher)
-                except OSError as e:                                       # the memo file could not be written (a read-only or vanished cache root): named, and the digest is taken afresh below — never a refusal
+                    out["sha256"], out["digest_cached_utc"] = digest_memo.digest(
+                        ckpt, memo_dir, refresh=refresh, hasher=hasher
+                    )
+                except OSError as e:  # If the checksum cache can't be written, hash the file directly.
                     if not str(getattr(e, "filename", "") or "").startswith(memo_dir):
-                        raise                                              # an error reading the checkpoint itself is the caller's
+                        raise
                     unwritable = f"{type(e).__name__}: {e}"
             if unwritable is not None:
                 out["digest_memo_unwritable"] = unwritable
-                sys.stderr.write(f"{_report.PREFIX} WEIGHTS digest memo not written: {out['digest_memo']} ({unwritable}); hashing afresh\n"); sys.stderr.flush()
-                out["sha256"], out["digest_cached_utc"] = hasher(os.path.realpath(ckpt)), None
+                sys.stderr.write(
+                    f"{_report.PREFIX} WEIGHTS checksum cache not written: {out['digest_memo']} ({unwritable}). "
+                    "Computing the checksum again.\n"
+                )
+                sys.stderr.flush()
+                out["sha256"], out["digest_cached_utc"] = hasher(digest_memo.real_path(ckpt)), None
             out["hashed"] = True
             out["is_pinned"] = out["sha256"] == pinned
     return out
 
 
 def memo_dir_unwritable(memo_dir: str) -> Optional[str]:
-    """None when the digest memo's directory exists (created here) and is writable; else the reason, named (the WEIGHTS line says the memo
-    was not written and the checkpoint is hashed afresh — an unwritable cache root is never a refusal)."""
+    """Return None if the memo directory can be created and written, else the reason."""
     try:
         os.makedirs(memo_dir, exist_ok=True)
     except OSError as e:
@@ -194,38 +200,39 @@ def memo_dir_unwritable(memo_dir: str) -> Optional[str]:
 def late_activation_gate() -> Optional[str]:
     t = _hooks.targets_imported()
     if t:
-        return f"late activation: {', '.join(t)} already imported — the kit hooks apply at that import (activate before it)"
+        return f"late activation: {', '.join(t)} already imported. Enable the kit before importing the listed module(s)"
     if instances() > 0:
         return f"late activation: {instances()} {MODEL_CLASS} instance(s) already built in this process"
-    pre = _env.kit_hooks_installed()                                   # the tree's own hook directories (env.kit_dirs), judged by file
+    pre = _env.kit_hooks_installed()
     if pre:
-        return f"a kit hook is already installed in this process ({', '.join(pre)} on sys.meta_path: the kit's own PYTHONPATH route); one route per process"
+        return (
+            f"a kit hook is already installed through PYTHONPATH ({', '.join(pre)}). Use only one "
+            "activation method per process"
+        )
     return None
 
 
-# ---------------------------------------------------------------------------------------------------------- lever evidence ----
-# What the add-ons installed, read from their own records (never from the mode table): the fast-inference add-on's flags and state dict, the
-# trunk-kernels add-on's patched methods and flash-dispatch flag, the cells' and the ports' own records. A lever is `pending` until its target module (registry.Lever.target) has been imported, `applied` when the
-# kit's record says so afterwards, `unavailable` otherwise (the kit fell back to the stock path and said so on its own stderr).
+# The `_p_*` probes below return whether an optimization is applied, or None if unknown.
 def _mod(name: str):
     return sys.modules.get(name)
 
 
 def _code_file(fn) -> Optional[str]:
+    while getattr(fn, "__globals__", {}).get("__name__") == "opt_core.of3_scripts":
+        fn = fn.__wrapped__
     code = getattr(fn, "__code__", None)
     return getattr(code, "co_filename", None) if code is not None else None
 
 
 def _under(path: Optional[str], d: Optional[str]) -> bool:
-    """`path` is `d` or inside it — the core's ONE path-containment predicate (opt_core.stock_proof._under: realpath both sides); None-safe."""
     if not path or not d:
         return False
     from opt_core.stock_proof import _under as _core_under
+
     return _core_under(path, [os.path.realpath(d)])
 
 
 def _patched_from(hook_dir: str, module_name: str, attr_path: str) -> Optional[bool]:
-    """True when `module.attr` is now a function whose code lives under `hook_dir` (the kit's patch in place on the stock class)."""
     m = _mod(module_name)
     if m is None:
         return None
@@ -239,22 +246,21 @@ def _patched_from(hook_dir: str, module_name: str, attr_path: str) -> Optional[b
 
 def _p_fast_init(home: str) -> Optional[bool]:
     m = _mod("of3_fastinit")
-    return None if m is None else bool(getattr(m, "_ENABLED", False))                       # of3_fastinit.py:11,33
+    return None if m is None else bool(getattr(m, "_ENABLED", False))
 
 
 def _p_cuda_graphs(home: str) -> Optional[bool]:
     m = _mod("of3_graphs")
     st = getattr(m, "_STATE", None) if m is not None else None
-    return None if not isinstance(st, dict) else bool(st.get("enabled"))                      # of3_graphs.py:26
+    return None if not isinstance(st, dict) else bool(st.get("enabled"))
 
 
 def _p_graphs_strict(home: str) -> Optional[bool]:
     g = _p_cuda_graphs(home)
-    return None if g is None else bool(g and os.environ.get("OF3_GRAPHS_STRICT") == "1")     # of3_graphs.py:276 reads it live
+    return None if g is None else bool(g and os.environ.get("OF3_GRAPHS_STRICT") == "1")
 
 
 def _line_hook_dir(home: str, kit: str) -> str:
-    """The hook directory `kit` runs from on the ACTIVE line (the report's hook_dirs: an errata copy where the line names one), else the kit's own."""
     rep = _REPORT or {}
     for k, d in zip(rep.get("hooks") or [], rep.get("hook_dirs") or []):
         if k == kit:
@@ -272,27 +278,26 @@ def _p_templ_distinct(home: str) -> Optional[bool]:
     wrapped = _p_trunk(home, "openfold3.core.model.latent.template_module", "TemplatePairStack.forward")
     if wrapped is None:
         return None
-    return bool(wrapped and os.environ.get("OF3T_TEMPL_DISTINCT") == "1")                     # of3t_levers.py:150,169: the wrap is unconditional, the switch is read at install
+    return bool(wrapped and os.environ.get("OF3T_TEMPL_DISTINCT") == "1")
 
 
 def _p_paircache(home: str) -> Optional[bool]:
     if _mod("of3t_paircache") is None:
         return None
-    return _patched_from(_line_hook_dir(home, "trunk_kernels"), "openfold3.core.model.layers.diffusion_conditioning", "DiffusionConditioning.forward")
+    return _patched_from(
+        _line_hook_dir(home, "trunk_kernels"),
+        "openfold3.core.model.layers.diffusion_conditioning",
+        "DiffusionConditioning.forward",
+    )
 
 
 def tp_state() -> Optional[dict]:
-    """The multi-GPU line's in-process record: the rank's process group (world, rank, backend, ready) — the core adapter's
-    (openfold3_ob0_opt.tp_rowpair.model.GROUP, line `tp`); None in a process that is not a rank (the launcher's printed census is the
-    run's record)."""
     m = sys.modules.get("openfold3_ob0_opt.tp_rowpair.model")
     rec = getattr(m, "GROUP", None) if m is not None else None
     return dict(rec) if rec else None
 
 
 def _p_tp_shard(home: str) -> Optional[bool]:
-    """The tensor-parallel line's own record: the adapter installed its seams and this rank joined a P > 1 group (the sharded pair stack ran);
-    None before the adapter's model module is imported (before the runner imports)."""
     m = sys.modules.get("openfold3_ob0_opt.tp_rowpair.model")
     if m is None:
         return None
@@ -301,7 +306,6 @@ def _p_tp_shard(home: str) -> Optional[bool]:
 
 
 def _p_sample_loop(home: str) -> Optional[bool]:
-    """The sample_loop lever's record (``openfold3_ob0_opt.sample_loop.LAST``: the census fields of the last roll-out it drove); None before a roll-out ran."""
     m = _mod("openfold3_ob0_opt.sample_loop")
     if m is None or not getattr(m, "LAST", None):
         return None
@@ -309,19 +313,16 @@ def _p_sample_loop(home: str) -> Optional[bool]:
 
 
 def _p_tp_triatt(home: str) -> Optional[bool]:
-    """The tp_triatt lever's record (``openfold3_ob0_opt.tp_rowpair.pairstack.TRIATT``): a kernel word other than torch bound to the row-sharded pair stack's
-    TriangleAttention modules (the core dispatch constructed: flash_triattn / cueq by name, or the tier door's word on its capabilities); None before a pair block was bound (before the trunk ran)."""
     m = sys.modules.get("openfold3_ob0_opt.tp_rowpair.pairstack")
     rec = getattr(m, "TRIATT", None) if m is not None else None
     if not rec or not rec.get("bound"):
         return None
-    from .tp_rowpair.env import TRIATT_DOOR_WORD               # on 9.0 / 8.0 the lever's word is the core's tier door (env.triatt_word); this proof runs for the tp line only
+    from .tp_rowpair.env import TRIATT_DOOR_WORD
+
     return rec.get("kernel") in ("cueq", "flash_triattn", TRIATT_DOOR_WORD)
 
 
 def _p_tp_trimul(home: str) -> Optional[bool]:
-    """The tp_trimul lever's record (``openfold3_ob0_opt.tp_rowpair.pairstack.TRIMUL``): the core's fused provider bound to the row-sharded pair stack's
-    TriangleMultiplication modules; None before a pair block was bound."""
     m = sys.modules.get("openfold3_ob0_opt.tp_rowpair.pairstack")
     rec = getattr(m, "TRIMUL", None) if m is not None else None
     if not rec or not rec.get("bound"):
@@ -330,7 +331,6 @@ def _p_tp_trimul(home: str) -> Optional[bool]:
 
 
 def _p_off(check):
-    """A probe on the offload port's record (of3_offload: the module the `big` lines' entry hook applies after the model module executes)."""
     def probe(home: str) -> Optional[bool]:
         m = _mod("of3_offload")
         if m is None or not getattr(m, "_APPLIED", False):
@@ -339,16 +339,15 @@ def _p_off(check):
             return bool(check(m))
         except Exception:
             return False
+
     return probe
 
 
 def _reachable(current, target, _seen=None) -> bool:
-    """`target` is `current` itself, or something `current` calls through: `current`'s `__wrapped__` chain (functools.wraps) or, absent
-    that, whatever plain-closure cells `current` captured (the tree's own timer/census wrappers close over the function they time —
-    `orig = getattr(cls, meth); setattr(cls, meth, _timed(name, orig, ...))` — without functools.wraps; a closure cell is the only
-    trace). An external caller's phase-timing wrapper on `run_trunk`/`.forward` etc. (installed after a kit's own hook, calling through to what
-    it wraps) must not read as \"my patch is gone\" here — it is still live, just one call frame further in. Walks any depth of nested
-    wrapping; a function unrelated to `target` (wraps something else entirely) correctly returns False, not a false positive."""
+    """Return True if `target` is `current` or reachable through its wrappers or closures.
+
+    This keeps a wrapper around a patched method from hiding the patch.
+    """
     seen = _seen if _seen is not None else set()
     if current is None or id(current) in seen:
         return False
@@ -362,14 +361,13 @@ def _reachable(current, target, _seen=None) -> bool:
         try:
             val = cell.cell_contents
         except ValueError:
-            continue                                                                            # an empty cell (the closure var was never assigned): nothing to follow
+            continue
         if callable(val) and _reachable(val, target, seen):
             return True
     return False
 
 
 def _is_fn(cls_path: str, attr: str, fn) -> bool:
-    """True when `cls_path.attr` IS `fn`, or wraps it transparently (`_reachable`) -- the kit's own patch is live either way."""
     modname, cls = cls_path.rsplit(".", 1)
     c = getattr(_mod(modname), cls, None)
     if c is None:
@@ -379,10 +377,6 @@ def _is_fn(cls_path: str, attr: str, fn) -> bool:
 
 
 def _fn_bound_desc(cls_path: str, attr: str) -> str:
-    """A one-token, log-line-safe `<module>.<qualname>` of whatever `cls_path.attr` currently is, for the `unavailable:<cause>` reason
-    when `_is_fn` says no -- names whatever DOES hold the slot (upstream's own, unpatched -- its own module.qualname reveals that
-    plainly; a different kit; or the caller, if it replaced rather than transparently wrapped, no `__wrapped__` / no closure cell
-    reaching this kit's function) -- or `absent` when the class/attribute itself could not be resolved."""
     modname, cls = cls_path.rsplit(".", 1)
     c = getattr(_mod(modname), cls, None)
     if c is None:
@@ -398,27 +392,24 @@ def _fn_bound_desc(cls_path: str, attr: str) -> str:
 def _p_conf_chunked(m) -> Optional[bool]:
     conf = (m.STATE or {}).get("conf")
     if not conf:
-        return None                                                                              # the confidence head has not run yet
-    return conf.get("path") == "chunked" and not (getattr(_mod("of3o_confidence"), "CENSUS", {}) or {}).get("native_fallback_elements")
+        return None
+    return conf.get("path") == "chunked" and not (getattr(_mod("of3o_confidence"), "CENSUS", {}) or {}).get(
+        "native_fallback_elements"
+    )
 
 
 def _p_alloc(m) -> Optional[bool]:
-    """The expandable-segments allocator as EFFECTIVE — the tree's shared probe (opt_core.mem.torch_alloc.effective: the caching allocator's
-    own record torch.cuda.memory._snapshot()["allocator_settings"]["expandable_segments"]). True only when that record says so; False when the
-    setting is absent from the environment or the record is unreadable (an unreadable record is a refusal, never a pass); None before torch
-    is imported / CUDA is initialised (pending)."""
     want = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
     if "expandable_segments:True" not in want:
         return False
     if "torch" not in sys.modules:
         return None
     from opt_core.mem.torch_alloc import effective
+
     return effective().get("expandable")
 
 
 def _p_activation_lever(module: str):
-    """A probe on an activation-installed package lever's record (openfold3_ob0_opt.<module>.STATE, TARGET): True once the record says on
-    (installed and serving), False when the lever's target module was imported and it is not, None before."""
     def probe(home: str) -> Optional[bool]:
         m = _mod("openfold3_ob0_opt." + module)
         if m is None:
@@ -427,12 +418,11 @@ def _p_activation_lever(module: str):
         if st.get("installed") and st.get("state") == "on":
             return True
         return False if m.TARGET in sys.modules else None
+
     return probe
 
 
 def _p_fastjson(home: str) -> Optional[bool]:
-    """A probe on the fastjson lever's record (openfold3_ob0_opt.fastjson.STATE): True once the writer's encoder class is the lever's (state on),
-    False when the writer module was imported and the record says refused / armed, None before."""
     m = _mod("openfold3_ob0_opt.fastjson")
     if m is None:
         return None
@@ -443,38 +433,37 @@ def _p_fastjson(home: str) -> Optional[bool]:
 
 
 def _p_conf_dtype(home: str) -> Optional[bool]:
-    """A probe on the confidence-dtype lever's record (openfold3_ob0_opt.conf_dtype.STATE / its AttrPatch): True once the auxiliary heads'
-    forward is the lever's wrapper (or, in a tp rank, once the word is bf16 — the rank's own statement reads it), False when the heads module is
-    imported unwrapped, None before."""
     m = _mod("openfold3_ob0_opt.conf_dtype")
     if m is None:
         return None
     hm = sys.modules.get(m.TARGET)
-    if hm is not None:                                                           # the record of truth: the heads' forward IS the lever's wrapper (or is not)
+    if hm is not None:
         return bool(getattr(getattr(getattr(hm, "AuxiliaryHeadsAllAtom", None), "forward", None), "_of3ob0_conf_dtype", False))
     st = getattr(m, "STATE", None) or {}
     if st.get("installed") and (os.environ.get("OF3TP_RANK") or "").strip():
-        return True                                                              # a tp rank never imports the stock heads' forward path for the phase: the word is the record
+        return True
     return None
 
 
 def _p_z_dtype(home: str) -> Optional[bool]:
-    """A probe on the hand-off-dtype lever's record (openfold3_ob0_opt.z_dtype.STATE / its AttrPatch): True once OpenFold3.run_trunk is the
-    lever's wrapper (or, in a tp rank / under the resident port, once the word is bf16 — those routes' own trunk statements read it), False
-    when the model module is imported unwrapped under bf16, None before."""
     m = _mod("openfold3_ob0_opt.z_dtype")
     st = getattr(m, "STATE", None) if m is not None else None
     if not st or not st.get("installed"):
         return False if (m is not None and m.TARGET in sys.modules and (st or {}).get("word") == "bf16") else None
     mm = sys.modules.get(m.TARGET)
     if mm is None or (os.environ.get("OF3TP_RANK") or "").strip() or (os.environ.get("OF3O_LAYER") or "").strip():
-        return True                                                              # the row-sharded / resident trunks hand off through z_dtype.handoff: the word is the record
+        return True
     fn = getattr(getattr(mm, "OpenFold3", None), "run_trunk", None)
-    return None if fn is None else bool(getattr(fn, "_of3ob0_z_dtype", False) or getattr(getattr(fn, "__wrapped__", None), "_of3ob0_z_dtype", False))
+    return (
+        None
+        if fn is None
+        else bool(
+            getattr(fn, "_of3ob0_z_dtype", False) or getattr(getattr(fn, "__wrapped__", None), "_of3ob0_z_dtype", False)
+        )
+    )
 
 
 def _p_rollout(home: str) -> Optional[bool]:
-    """A probe on the bf16-rollout lever's record (openfold3_ob0_opt.cells.rollout.STATE)."""
     m = _mod("openfold3_ob0_opt.cells.rollout")
     st = getattr(m, "STATE", None) if m is not None else None
     if st and st.get("installed"):
@@ -483,7 +472,6 @@ def _p_rollout(home: str) -> Optional[bool]:
 
 
 def _p_dit_attn(home: str) -> Optional[bool]:
-    """A probe on the DiT attention lever's record (openfold3_ob0_opt.cells.dit_attn.STATE)."""
     m = _mod("openfold3_ob0_opt.cells.dit_attn")
     st = getattr(m, "STATE", None) if m is not None else None
     if st and st.get("installed"):
@@ -492,32 +480,28 @@ def _p_dit_attn(home: str) -> Optional[bool]:
 
 
 def _p_cell(module: str, want_on: bool = False):
-    """A probe on a cell lever's own record (openfold3_ob0_opt.cells.<module>.STATE): True once installed (and, want_on, still serving — a lever that
-    refused itself by name after install is unavailable), False when the model module is imported and it is not, None before."""
     def probe(home: str) -> Optional[bool]:
         m = _mod("openfold3_ob0_opt.cells." + module)
         st = getattr(m, "STATE", None) if m is not None else None
         if st and st.get("installed") and (not want_on or st.get("state") == "on"):
             return True
         return False if MODEL_MODULE in sys.modules else None
+
     return probe
 
 
 def _p_pairfused(lever: str):
-    """A probe on the pair-track cells' record (openfold3_ob0_opt.cells.pairfused.STATE): True once the lever is installed on PairBlock (the hook applied it
-    after the model module executed), False when the model module is imported and the lever is not among the installed ones, None before."""
     def probe(home: str) -> Optional[bool]:
         m = _mod("openfold3_ob0_opt.cells.pairfused")
         st = getattr(m, "STATE", None) if m is not None else None
         if st and st.get("installed"):
             return lever in (st.get("levers") or [])
         return False if MODEL_MODULE in sys.modules else None
+
     return probe
 
 
 def _p_trimulprovider(home: str) -> Optional[bool]:
-    """The TriMul cell's row per class is the core's provider's (openfold3_ob0_opt.cells.pairfused.STATE["trimul_provider"] set at install): True once
-    trimul_v4 is installed with the router, False when the model module is imported and it is not, None before."""
     m = _mod("openfold3_ob0_opt.cells.pairfused")
     st = getattr(m, "STATE", None) if m is not None else None
     if st and st.get("installed"):
@@ -526,8 +510,7 @@ def _p_trimulprovider(home: str) -> Optional[bool]:
 
 
 def _p_pairprovider(home: str) -> Optional[bool]:
-    """The fused triangle-attention block's core is the core's provider (openfold3_ob0_opt.cells.pairfused.STATE["provider"] set at install): True once
-    triatt_block is installed with the provider core, False when the model module is imported and it is not, None before."""
+    """Return whether the fused triangle-attention block uses an opt_core dispatcher."""
     m = _mod("openfold3_ob0_opt.cells.pairfused")
     st = getattr(m, "STATE", None) if m is not None else None
     if st and st.get("installed"):
@@ -536,10 +519,9 @@ def _p_pairprovider(home: str) -> Optional[bool]:
 
 
 def _p_confhead(home: str) -> Optional[bool]:
-    """The row-block confidence head: the heads' forward in this process is confhead's (openfold3_ob0_opt.confhead.installed(): None before
-    `openfold3.core.model.heads.prediction_heads` is imported, False when it is and the forward is stock's) AND, once the confidence phase has
-    run (the port's STATE["conf"]), at least one row block went through it (confhead.census()["blocks"]) — pending until then."""
-    from . import confhead as _confhead                                                          # torch at import: inside the probe, never at module level (the CPU tests import stack without torch)
+    """Return whether the patched confidence heads are installed and have been used."""
+    from . import confhead as _confhead  # Import here because confhead imports torch.
+
     inst = _confhead.installed()
     if not inst:
         return inst
@@ -549,27 +531,39 @@ def _p_confhead(home: str) -> Optional[bool]:
     return int(_confhead.census().get("blocks", 0)) > 0
 
 
-# One row per lever whose "applied" check is "does of3_offload's own function occupy this class attribute" (_is_fn) -- (cls_path, attr,
-# the offload-module attribute name the port's function lives under). The single source for both OFFLOAD_PROBES' boolean checks below
-# and _offload_fn_detail's `unavailable:<cause>` diagnostic -- one row edited once, both stay in sync.
+# Offload optimization -> (class path, method, replacement function in of3_offload).
 _OFFLOAD_FN_TARGETS = {
-    "trimul_hostsnap": ("openfold3.core.model.layers.triangular_multiplicative_update.TriangleMultiplicativeUpdate", "_inference_forward", "trimul_inference_forward"),
-    "triatt_lean": ("openfold3.core.model.latent.base_blocks.PairBlock", "tri_att_start_end", "pairblock_tri_att_start_end"),
+    "trimul_hostsnap": (
+        "openfold3.core.model.layers.triangular_multiplicative_update.TriangleMultiplicativeUpdate",
+        "_inference_forward",
+        "trimul_inference_forward",
+    ),
+    "triatt_lean": (
+        "openfold3.core.model.latent.base_blocks.PairBlock",
+        "tri_att_start_end",
+        "pairblock_tri_att_start_end",
+    ),
     "trans_inplace": ("openfold3.core.model.latent.base_blocks.PairBlock", "forward", "pairblock_forward"),
-    "cond_once": ("openfold3.core.model.layers.diffusion_conditioning.DiffusionConditioning", "forward", "diffusion_conditioning_forward"),
-    "input_rows": ("openfold3.core.model.feature_embedders.input_embedders.InputEmbedderAllAtom", "forward", "input_embedder_forward"),
+    "cond_once": (
+        "openfold3.core.model.layers.diffusion_conditioning.DiffusionConditioning",
+        "forward",
+        "diffusion_conditioning_forward",
+    ),
+    "input_rows": (
+        "openfold3.core.model.feature_embedders.input_embedders.InputEmbedderAllAtom",
+        "forward",
+        "input_embedder_forward",
+    ),
     "recycle_rows": ("openfold3.projects.of3_all_atom.model.OpenFold3", "run_trunk", "run_trunk"),
-    "templ_host": ("openfold3.core.model.latent.template_module.TemplateEmbedderAllAtom", "forward", "template_embedder_forward"),
+    "templ_host": (
+        "openfold3.core.model.latent.template_module.TemplateEmbedderAllAtom",
+        "forward",
+        "template_embedder_forward",
+    ),
 }
 
 
 def _offload_fn_detail(name: str) -> Optional[str]:
-    """`<cause>` for `reason=unavailable:<cause>` on an offload lever in `_OFFLOAD_FN_TARGETS`: what actually occupies the class
-    attribute right now, so a false-vs-true "unavailable" is legible from the log line alone -- `openfold3....run_trunk` (upstream's
-    own, never patched: a genuine miss, worth investigating why this install didn't run) reads very differently from
-    `some_caller.timed_run_trunk` (a non-transparent external wrapper won the slot: still worth fixing, but not this kit's bug) or
-    `tp.model_s._run_trunk_patched` (a different kit's line, e.g. a mode/line mismatch). None for a lever _is_fn doesn't cover
-    -- callers fall back to the plain reason in that case."""
     t = _OFFLOAD_FN_TARGETS.get(name)
     if t is None:
         return None
@@ -578,17 +572,24 @@ def _offload_fn_detail(name: str) -> Optional[str]:
 
 
 OFFLOAD_PROBES = {
-    **{name: _p_off((lambda cls_path, attr, fn_attr: lambda m: _is_fn(cls_path, attr, getattr(m, fn_attr)))(*t))
-       for name, t in _OFFLOAD_FN_TARGETS.items()},
+    **{
+        name: _p_off((lambda cls_path, attr, fn_attr: lambda m: _is_fn(cls_path, attr, getattr(m, fn_attr)))(*t))
+        for name, t in _OFFLOAD_FN_TARGETS.items()
+    },
     "conf_chunked": _p_off(_p_conf_chunked),
-    "bigln_guard": _p_off(lambda m: bool(getattr(getattr(_mod("openfold3.core.model.primitives.normalization"), "LayerNorm", None), "_of3o_lnsafe", False))),
-    "host_pool": _p_off(lambda m: m._PIN_BYTES.get("allocs", 0) > 0),   # the record: the pool's high-water mark (the buffers are freed before the exit tally)
-    "alloc_expandable": lambda home: _p_alloc(None),                  # the allocator's own record, on any line that exports the setting (fast, big/resident)
+    "bigln_guard": _p_off(
+        lambda m: bool(
+            getattr(
+                getattr(_mod("openfold3.core.model.primitives.normalization"), "LayerNorm", None), "_of3o_lnsafe", False
+            )
+        )
+    ),
+    "host_pool": _p_off(lambda m: m._PIN_BYTES.get("allocs", 0) > 0 or bool(m.STATE.get("pageable"))),
+    "alloc_expandable": lambda home: _p_alloc(None),
 }
 
 
 def offload_census() -> Optional[dict]:
-    """The offload port's record (of3_offload.census()) when its module is loaded: applied flags, every fallback and pageable event, the confidence path."""
     m = _mod("of3_offload")
     if m is None:
         return None
@@ -599,51 +600,67 @@ def offload_census() -> Optional[dict]:
 
 
 def offload_partial(c: Optional[dict]) -> List[str]:
-    """The named reasons a big process is PARTIAL: any stock-body fallback, any native TM element in the chunked head. (A pageable host buffer — over
-    OF3O_PIN_BUDGET_GB, decided up front — is a NOTE line and a count, `offload_pageable=<n>` in the exit tally, never PARTIAL: same numbers, slower copies.)"""
+    """Return reasons the offload optimizations were only partly applied."""
     if not c or "error" in c:
-        return [] if not c else [f"offload census unreadable: {c['error']}"]
+        return [] if not c else [f"failed to read offload statistics: {c['error']}"]
     out = [f"offload fallback {k} x{v}" for k, v in sorted(c.get("fallbacks", {}).items())]
     n = (c.get("conf_census") or {}).get("native_fallback_elements", 0)
     if n:
-        out.append(f"offload conf native TM backend on {n} element(s)")
+        out.append(f"offload: confidence head used the native TM backend for {n} element(s)")
     return out
 
 
 _PROBES = {
     **OFFLOAD_PROBES,
     "confhead": _p_confhead,
-    "fast_init": _p_fast_init, "cuda_graphs": _p_cuda_graphs, "graphs_strict": _p_graphs_strict,
+    "fast_init": _p_fast_init,
+    "cuda_graphs": _p_cuda_graphs,
+    "graphs_strict": _p_graphs_strict,
     "templ_distinct": _p_templ_distinct,
     "paircache": _p_paircache,
-    "trimul_v4": _p_pairfused("trimul_v4"), "triatt_block": _p_pairfused("triatt_block"), "pair_transition": _p_pairfused("pair_transition"),
+    "trimul_v4": _p_pairfused("trimul_v4"),
+    "triatt_block": _p_pairfused("triatt_block"),
+    "pair_transition": _p_pairfused("pair_transition"),
     "rollout_bf16": _p_rollout,
     "dit_attn": _p_dit_attn,
-    "dit_glue": _p_cell("dit_glue"), "token_agg": _p_cell("token_agg", want_on=True), "atom_window": _p_cell("atom_window", want_on=True), "atom_hoist": _p_cell("atom_hoist", want_on=True),
-    "apb_trunk": _p_cell("apb_trunk"), "templ_embed": _p_cell("templ_embed", want_on=True),
-    "castcache": _p_cell("castcache", want_on=True), "exactln": _p_cell("exactln", want_on=True), "ln_provider": _p_cell("ln_provider", want_on=True), "apb_hoist": _p_cell("apb_hoist", want_on=True), "trunk_graph": _p_cell("trunk_graph", want_on=True),
-    "triatt_exact": _p_cell("triatt_exact", want_on=True), "trimul_exact": _p_cell("trimul_exact", want_on=True), "trimul_form": _p_cell("trimul_form", want_on=True), "transition_exact": _p_cell("transition_exact", want_on=True), "triatt_provider": _p_pairprovider, "trimul_provider": _p_trimulprovider,
-    "post_release": _p_cell("post_release", want_on=True), "tuner_guard": _p_cell("tuner_guard", want_on=True),
+    "dit_glue": _p_cell("dit_glue"),
+    "token_agg": _p_cell("token_agg", want_on=True),
+    "atom_window": _p_cell("atom_window", want_on=True),
+    "atom_hoist": _p_cell("atom_hoist", want_on=True),
+    "apb_trunk": _p_cell("apb_trunk"),
+    "templ_embed": _p_cell("templ_embed", want_on=True),
+    "castcache": _p_cell("castcache", want_on=True),
+    "exactln": _p_cell("exactln", want_on=True),
+    "ln_provider": _p_cell("ln_provider", want_on=True),
+    "apb_hoist": _p_cell("apb_hoist", want_on=True),
+    "trunk_graph": _p_cell("trunk_graph", want_on=True),
+    "triatt_exact": _p_cell("triatt_exact", want_on=True),
+    "trimul_exact": _p_cell("trimul_exact", want_on=True),
+    "trimul_form": _p_cell("trimul_form", want_on=True),
+    "transition_exact": _p_cell("transition_exact", want_on=True),
+    "triatt_provider": _p_pairprovider,
+    "trimul_provider": _p_trimulprovider,
+    "post_release": _p_cell("post_release", want_on=True),
+    "tuner_guard": _p_cell("tuner_guard", want_on=True),
     "fastjson": _p_fastjson,
     "writer_overlap": _p_activation_lever("writer_overlap"),
     "hostfeat": _p_activation_lever("hostfeat"),
     "ckpt_mmap": _p_activation_lever("ckpt_mmap"),
-    "postfwd_mem": _p_cell("postfwd_mem", want_on=True), "loader_workers": _p_cell("loader_workers", want_on=True),
+    "postfwd_mem": _p_cell("postfwd_mem", want_on=True),
+    "loader_workers": _p_cell("loader_workers", want_on=True),
     "conf_dtype": _p_conf_dtype,
     "z_dtype": _p_z_dtype,
-    "tp_shard_s": _p_tp_shard, "sample_loop": _p_sample_loop, "tp_triatt": _p_tp_triatt, "tp_trimul": _p_tp_trimul,
+    "tp_shard_s": _p_tp_shard,
+    "sample_loop": _p_sample_loop,
+    "tp_triatt": _p_tp_triatt,
+    "tp_trimul": _p_tp_trimul,
 }
-CARRIER_MODULES = ("of3_fastinit", "of3_graphs")   # the lever modules a line's carrier (its `of3_levers`) must be the source of
+# Modules that must load from the mode's fast_inference hook directory.
+CARRIER_MODULES = ("of3_fastinit", "of3_graphs")
 
 
 def carrier_dir(res, home: Optional[str] = None) -> Optional[str]:
-    """The directory a line's carrier lever modules (CARRIER_MODULES — the fast-inference add-on's `of3_levers`: of3_fastinit, of3_graphs) must be
-    loaded from: the line's own `fast_inference` hook directory (`res.hook_dirs` at `res.hooks.index("fast_inference")` — every line that requests
-    fast_init / cuda_graphs lists that hook, always last in its chain), None for a line without it. NOT a chain variable: OF3T_KIT_LEVERS /
-    OF3O_KIT_LEVERS / the *_CHAIN exports each name a chaining hook's NEXT directory, which is `of3_levers` only where the trunk-kernels hook is the
-    one chaining into it — on the `big --n_gpu P` (tp) line (hooks cells > tp_rowpair > fast_inference) the only chain variable,
-    OPENFOLD3_OB0_OPT_PAIR_CHAIN, names tp_rowpair/hook, so a carrier read from the chain variables would judge of3_fastinit "off the carrier", the exit tally
-    would say PARTIAL / arm_complete=false and a complete tp run would exit rc 3."""
+    """Return the resolved mode's fast_inference hook directory, or None if it has none."""
     hooks = list(getattr(res, "hooks", None) or [])
     if "fast_inference" not in hooks:
         return None
@@ -651,14 +668,15 @@ def carrier_dir(res, home: Optional[str] = None) -> Optional[str]:
     if len(dirs) == len(hooks):
         return dirs[hooks.index("fast_inference")]
     return modes.hook_dir(home or _env.tree_home(), "fast_inference")
-ACTIVATION_MODULES = ("templ_guard", "conf_dtype", "z_dtype", "fastjson", "writer_overlap", "hostfeat", "ckpt_mmap")  # package modules the activation itself installs in every active process (stack.enable), in this order: the template guard
-                                                     # (templ_guard.install: census wrappers, no switch) and the confidence phase's dtype (conf_dtype.install: reads OPENFOLD3_OB0_OPT_CONF_DTYPE —
-                                                     # a registry lever whose `kit` is PACKAGE: no hook directory carries it)
-PACKAGE = "package"                                  # registry.Lever.kit of a lever ACTIVATION_MODULES installs
+
+
+# Package modules installed during activation, in this order.
+ACTIVATION_MODULES = ("templ_guard", "conf_dtype", "z_dtype", "fastjson", "writer_overlap", "hostfeat", "ckpt_mmap")
+PACKAGE = "package"  # `Lever.kit` value for optimizations in ACTIVATION_MODULES.
 
 
 def lever_applied(name: str, home: Optional[str] = None) -> Optional[bool]:
-    """The kit's own record for one lever: True applied, False not applied although its target module was imported, None no record yet."""
+    """Return whether an optimization is applied, or None if unknown."""
     probe = _PROBES.get(name)
     if probe is None:
         return None
@@ -668,11 +686,119 @@ def lever_applied(name: str, home: Optional[str] = None) -> Optional[bool]:
         return None
 
 
+def _aside_for_users_code(name: str) -> bool:
+    """Return whether this optimization was skipped so that the user's own code runs."""
+    if name in ("host_pool", "conf_chunked", "confhead"):
+        return bool((users := _mod("opt_core.of3_users_code")) and users.BIG_HEADS in users.TOLD)
+    cell = _mod(f"{__package__}.cells.{name}") or _mod(f"{__package__}.{name}")
+    return str(getattr(cell, "STATE", {}).get("reason")).endswith("wrapped")
+
+
+def _end_workers_with_their_rank() -> None:
+    """Make forked workers exit when their parent rank process dies.
+
+    Forkserver workers must call this too.
+    """
+    if "OF3TP_RANK" not in os.environ:
+        return
+    import multiprocessing.util
+    import threading
+
+    def wait():
+        multiprocessing.parent_process().join()
+        os._exit(1)
+
+    multiprocessing.util.register_after_fork(os, lambda _: threading.Thread(target=wait, daemon=True).start())
+
+
+def _set_allocator_late(exports: dict) -> None:
+    """Pass the allocator setting to PyTorch if importing OpenFold3 has already started CUDA."""
+    import warnings
+
+    from opt_core.mem import torch_alloc
+
+    state = torch_alloc.torch_state()
+    late = torch_alloc.ENV in exports and state["cuda_initialized"] and state["runtime_api"]
+    if late and torch_alloc.effective() == {"expandable": False, "source": "snapshot"}:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            torch_alloc.write_conf(exports[torch_alloc.ENV], via="runtime_api")
+
+
+def _aside_for_the_allocator(name: str) -> bool:
+    """Warn if PyTorch's allocator isn't using expandable segments."""
+    from opt_core import of3_users_code
+    from opt_core.mem.torch_alloc import custom_allocator, effective
+
+    # Treat a pluggable allocator as unavailable, not pending.
+    if name != "alloc_expandable" or custom_allocator():
+        return False
+    if (found := effective())["expandable"] is not False or found["source"] == "no-cuda":
+        return False
+    of3_users_code.tell(
+        name,
+        "PyTorch's allocator isn't using expandable segments, so large inputs can need more GPU memory. "
+        "To avoid that, set PYTORCH_CUDA_ALLOC_CONF to just expandable_segments:True before starting Python",
+    )
+    return True
+
+
+# Reasons an optimization can stay off harmlessly. Any other may mean edited or half-patched code.
+_SAFE = "no_cueq|no_cuda_device|no CUDA device|NVRTC|no-provider|bad_word"
+
+
+def _keep_fixes(off: list) -> None:
+    """Install the accuracy fix that usually comes with an optimization in `off`."""
+    import torch
+    from opt_core.of3_sampler import rotation
+
+    if "rollout_bf16" in off:
+        rotation.install(torch, sys.modules["openfold3.core.model.structure.diffusion_module"])
+
+
+def failed_graphs() -> List[str]:
+    sampler = getattr(_mod("of3_graphs"), "_STATE", {}).get("stats", {}).get("fallbacks")
+    trunk = getattr(_mod("opt_core.of3_trunk.trunk_graph"), "STATE", {}).get("fallback", ())
+    return ["cuda_graphs"] * bool(sampler) + ["trunk_graph"] * any("capture_failed" in word for word in trunk)
+
+
+def only_lost_speed(rep: dict) -> bool:
+    """Warn of safe fallbacks, returning whether only speed was lost."""
+    import re
+
+    from opt_core import lost
+
+    record = levers_record(rep)
+    # Only the trunk keeps running when its CUDA graph can't be captured.
+    causes = dict.fromkeys(
+        {"trunk_graph"} & {*failed_graphs()}, "a CUDA graph couldn't be captured (see the error above)"
+    )
+    state_of = lambda name: getattr(_mod(f"{__package__}.cells.{name}"), "STATE", {})
+    for name in record["levers_applied"]:
+        state = state_of(name)
+        counts = [state.get(key) for key in ("errors", "fallback", "reasons", "bits_differ")]
+        counts.append(state_of("pairfused").get("reasons", {}).get(name))
+        if name in ("apb_trunk", "dit_attn", "dit_glue"):
+            module = _mod(f"{__package__}.cells.{name}" if name == "dit_attn" else f"opt_core.of3_sampler.{name}")
+            counts.append(getattr(getattr(module, "_CORE", {}).get("mod"), "CENSUS", {}).get("fallback"))
+        if name == "trimul_exact":
+            counts.append([*state.get("bits_differ", {}).values()])
+        for word in (str(word) for count in counts if isinstance(count, (dict, list)) for word in count):
+            if re.search(r"error:|exactln:\w*Error:|build_failed|import:", word):
+                causes.setdefault(name, f"a GPU kernel failed ({word})")
+        if name in ("exactln", "ln_provider") and state.get("nvrtc", "") is None:
+            causes.setdefault(name, f"NVRTC couldn't be loaded ({state['health']})")
+    for name in record["levers_unavailable"]:
+        state = state_of(name)
+        reason = state.get("reason") if state.get("state") in ("refused", "off") else None
+        if reason and re.search(_SAFE, reason):
+            causes[name] = "cuEquivariance isn't available" if "no_cueq" in reason else reason
+    lost.go_on(_report.PREFIX, rep["mode"], causes)
+    return not ({*record["levers_unavailable"]} - {*causes} or record["off_carrier"] or record.get("offload_events"))
+
+
 def levers_record(rep: Optional[dict] = None, home: Optional[str] = None) -> dict:
-    """The lever fields of the activation report from the add-ons' current records: `levers_requested` (the line's list), `levers_applied`, `levers_unavailable`,
-    `levers_pending` (target not imported yet), `partial` (a requested lever is unavailable, or a carrier module was not loaded from the
-    line's carrier), `arm_complete` (True: every requested lever applied from the carrier; False: partial; None: still pending) and
-    `lever_evidence` (the module and record each verdict was read from)."""
+    """Return the report's optimization status fields, recomputed from the probes."""
     rep = rep if rep is not None else (_REPORT or {})
     home = home or rep.get("home") or _env.tree_home()
     requested = list(rep.get("levers_requested") or rep.get("levers") or [])
@@ -691,14 +817,24 @@ def levers_record(rep: Optional[dict] = None, home: Optional[str] = None) -> dic
         got = lever_applied(name, home)
         if got:
             applied.append(name)
-            evidence[name] = "applied: the kit's record"
+            evidence[name] = "applied: confirmed by the kit"
+        elif _aside_for_the_allocator(name):
+            pending.append(name)
+            evidence[name] = "pending: PyTorch did not take the allocator setting"
+        elif _aside_for_users_code(name):
+            applied.append(name)
+            evidence[name] = "applied, but skipped in favor of user code"
         else:
             unavailable.append(name)
             if got is False:
                 detail = _offload_fn_detail(name)
-                evidence[name] = f"unavailable: the kit's record ({detail} occupies the slot)" if detail else "unavailable: the kit's record"
+                evidence[name] = (
+                    f"unavailable: not applied ({detail} is installed in its place)"
+                    if detail
+                    else "unavailable: not applied"
+                )
             else:
-                evidence[name] = f"unavailable: {target} imported, no kit record"
+                evidence[name] = f"unavailable: {target} imported, but the kit has no record"
     carrier = rep.get("carrier")
     off_carrier = []
     if carrier:
@@ -706,49 +842,71 @@ def levers_record(rep: Optional[dict] = None, home: Optional[str] = None) -> dic
             m = sys.modules.get(mn)
             f = getattr(m, "__file__", None) if m is not None else None
             if f and not _under(f, carrier):
-                off_carrier.append(f"{mn} loaded from {f}, not the line's carrier {carrier}")
+                off_carrier.append(f"{mn} loaded from {f}, expected {carrier}")
     census = offload_census()
     off_events = offload_partial(census)
     partial = bool(unavailable) or bool(off_carrier) or bool(off_events)
-    out = {"levers_requested": requested, "levers_applied": applied, "levers_unavailable": unavailable, "levers_pending": pending,
-           "partial": partial, "arm_complete": False if partial else (True if not pending else None), "lever_evidence": evidence,
-           "carrier": carrier, "off_carrier": off_carrier}
+    out = {
+        "levers_requested": requested,
+        "levers_applied": applied,
+        "levers_unavailable": unavailable,
+        "levers_pending": pending,
+        "partial": partial,
+        "arm_complete": False if partial else (True if not pending else None),
+        "lever_evidence": evidence,
+        "carrier": carrier,
+        "off_carrier": off_carrier,
+    }
     if census is not None:
-        out["offload"] = census                                                                  # the port's census (the exit tally)
+        out["offload"] = census
         out["offload_events"] = off_events
     return out
 
 
-# ------------------------------------------------------------------------------------------------------- instance counter ----
 def _wrap_model_class(module) -> bool:
-    """Counting is the core's (opt_core.instances.register_instance_counter on the class, now that its module exists); the kit adds the
-    READY line at the first forward (weights on the device) and the per-item forward-time line (report.wrap_forward_timer, every add-on
-    route). Idempotent."""
+    """Instrument the model class once and install guards if it has `_rollout`."""
     cls = getattr(module, MODEL_CLASS, None)
     if cls is None or _INSTANCES["wrapped"]:
         return False
     from opt_core import instances as _inst
+    from opt_core import lost
+
     _inst.register_instance_counter(MODEL_MODULE, MODEL_CLASS)
-    _report.wrap_forward_timer(cls, route="kit")                       # the per-item `Model forward time: …` line (inside the ready wrap below)
+    _report.wrap_forward_timer(cls, route="kit")
     fwd = getattr(cls, "forward", None)
-    if fwd is not None:                                                 # the ready line: once, at the first forward (weights on the device)
+    if fwd is not None:
+
         def forward(self, *a, _orig=fwd, **k):
             if not _INSTANCES.get("ready"):
                 _INSTANCES["ready"] = True
                 _report.log_ready()
-            return _orig(self, *a, **k)
+            try:
+                return lost.interruptible(_orig)(self, *a, **k)
+            except Exception as error:
+                restart.check_early(error)
+                raise
+
         cls.forward = forward
+    if hasattr(cls, "_rollout"):
+        # Older GPUs always run without the kernels, and lack the rounding that this fix avoids.
+        if _REPORT and _REPORT["gpu"].get("supported") is not False:
+            if not {*restart.KERNELS} & {*_REPORT.get("levers", ())}:
+                _keep_fixes(_REPORT.get("levers_off") or [])
+        from opt_core import of3_guard
+        from opt_core.mem.torch_hostpair import LayerNormGuard
+
+        LayerNormGuard().install()
+        of3_guard.install(cls, exact=(_REPORT or {}).get("mode") == "exact")
     _INSTANCES["wrapped"] = True
     return True
 
 
 class _CounterFinder:
-    """Arms the instance counter (the core's) and the ready line on `OpenFold3` right after its module is executed (after the add-ons' own exec_module wrappers, which run inside ours).
+    """Wrap the OpenFold3 model class once its module executes.
 
-    Consulted once: the add-ons' finders iterate `sys.meta_path` themselves (skipping only their own instance: of3t_hook/sitecustomize.py:66-68),
-    so while this finder walks the path a kit finder calls back into it; `self.busy` makes that
-    re-entrant call return None, and the module's exec_module is wrapped exactly once, outermost — the add-ons' installs run inside it, the
-    class wrap after them."""
+    `busy` blocks re-entry from finders that search `sys.meta_path` themselves.
+    """
+
     def __init__(self):
         self.done = False
         self.busy = False
@@ -771,13 +929,17 @@ class _CounterFinder:
                     break
             if spec is None or spec.loader is None:
                 return None
-            self.done = True
             self.wraps += 1
             orig = spec.loader.exec_module
 
             def exec_module(module, _orig=orig):
+                from opt_core import of3_scripts
+
+                of3_scripts.before_levers()
                 _orig(module)
+                self.done = True
                 _wrap_model_class(module)
+
             spec.loader.exec_module = exec_module
             return spec
         finally:
@@ -791,61 +953,60 @@ def register_instance_counter() -> str:
         return "wrapped" if _wrap_model_class(m) else "already"
     if _COUNTER_FINDER is None:
         _COUNTER_FINDER = _CounterFinder()
-        sys.meta_path.insert(0, _COUNTER_FINDER)                 # ahead of the path finder (a finder appended after it is never consulted); the add-ons'
-                                                                 # finders inserted later at 0 return None for this module, so ours still wraps it
+        sys.meta_path.insert(0, _COUNTER_FINDER)  # Insert before the path finder, or this finder is never consulted.
     return "armed"
 
 
-# --------------------------------------------------------------------------------------------------------------- activate ----
-# Levers whose kernel module is the tree's shared copy imported under an add-on's own name (common/opt_core/opt_core/kernels/<name>, routed
-# BY NAME — opt_core.kernels): lever -> (core kernel name, the add-on's import name). Empty: the triangle attention is the core's
-# provider's through the pair cells (of3_triattn), imported under the core's own names (CORE_CELL_LEVERS).
 CORE_KERNEL_ROUTES: Dict[str, Tuple[str, str]] = {}
-# Levers whose cells are the core's carried kernels imported under the core's own names (openfold3_ob0_opt/pairfused.py -> opt_core.kernels /
-# opt_core.attn.pair_fused): lever -> the carried kernel names gated at activation (opt_core.kernels.route + route_check: bytes checked
-# against the core's SUMS; a failed gate refuses the activation by name). No alias finder: nothing in the add-ons imports them.
-CORE_CELL_LEVERS: Dict[str, Tuple[str, ...]] = {"trimul_v4": ("fpf_trimul_v4",), "triatt_block": ("flash_triattn", "fpf_triatt_pro", "fpf_triatt_epi", "lnl_fused"),
-                                                "pair_transition": ("fpf_transition", "lnl_fused"), "dit_attn": ("dtk_kernels", "apb_attn"),
-                                                "dit_glue": ("dtk_kernels", "apb_attn"), "apb_trunk": ("apb_attn",), "token_agg": ("dtk_kernels",), "atom_window": ("atom_window",), "templ_embed": ("templ_embed",),
-                                                "tp_triatt": ("flash_triattn",), "tp_trimul": ("fpf_trimul_v4",),
-                                                "triatt_provider": ("fpf_triatt_k2b", "flash_triattn"), "trimul_provider": ("fpf_trimul_v4", "fpf_trimul"), "exactln": ("ln",), "ln_provider": ("ln",), "transition_exact": ("fpf_transition",)}   # the providers (opt_core.kernels.triattn / .trimul) are package modules, never routed top-level names: a routed `triattn` would shadow the sealed package's own `triattn` tree
+# Optimization -> opt_core kernels whose files are checked at activation.
+# Don't list `triattn` here, since redirecting `import triattn` would shadow another package of that name.
+CORE_CELL_LEVERS: Dict[str, Tuple[str, ...]] = {
+    "trimul_v4": ("fpf_trimul_v4",),
+    "triatt_block": ("flash_triattn", "fpf_triatt_pro", "fpf_triatt_epi", "lnl_fused"),
+    "pair_transition": ("fpf_transition", "lnl_fused"),
+    "dit_attn": ("dtk_kernels", "apb_attn"),
+    "dit_glue": ("dtk_kernels", "apb_attn"),
+    "apb_trunk": ("apb_attn",),
+    "token_agg": ("dtk_kernels",),
+    "atom_window": ("atom_window",),
+    "templ_embed": ("templ_embed",),
+    "tp_triatt": ("flash_triattn",),
+    "tp_trimul": ("fpf_trimul_v4",),
+    "triatt_provider": ("fpf_triatt_k2b", "flash_triattn"),
+    "trimul_provider": ("fpf_trimul_v4",),
+    "exactln": ("ln",),
+    "ln_provider": ("ln",),
+    "transition_exact": ("fpf_transition",),
+}
 
 
 def core_kernel_exports() -> Dict[str, Dict[str, str]]:
-    """`{core kernel: {VAR: path relative to the tree}}`: exports a carried cell reads at import — none: the v4 TriMul kernel's launch cells are the
-    core's own table (opt_core/kernels/fpf_trimul_v4/table.json), read by the core."""
     return {}
 
 
 def core_routes(levers) -> Dict[str, Tuple[str, str]]:
-    """The core kernel routes of a lever set (CORE_KERNEL_ROUTES restricted to the levers requested)."""
     return {l: CORE_KERNEL_ROUTES[l] for l in levers if l in CORE_KERNEL_ROUTES}
 
 
 def core_cell_levers(levers) -> Dict[str, Tuple[str, ...]]:
-    """The core-cell levers of a lever set (CORE_CELL_LEVERS restricted to the levers requested)."""
     return {l: CORE_CELL_LEVERS[l] for l in levers if l in CORE_CELL_LEVERS}
 
 
 def core_carried_exports() -> Dict[str, str]:
-    """`{VAR: path}`: the exports opt_core.attn.pair_fused sets itself, before the first import, for the carried cells that read a data file at import
-    (`pair_fused.carried_exports()`: the lnl tile table, the K2B cell table) — the values the activation gate checks those cells' export spec against."""
     from opt_core.attn import pair_fused as PF
+
     return dict(PF.carried_exports())
 
 
 def core_route_gate(name: str, environ: Optional[dict] = None):
-    """Gate (opt_core.gates.Gate): `import <name>` resolves to the core copy with the carried bytes and the exports the kernel reads are set
-    (opt_core.kernels.route + route_check over `environ` — a neighbouring version or a missing export is a named refusal, never served)."""
+    """Redirect `import <name>` to opt_core's copy and check its files and environment variables."""
     from opt_core import kernels
+
     kernels.route(name)
     return kernels.route_check(name, environ=environ)
 
 
 class CoreAliasFinder:
-    """Serves the add-on's import name `alias` from the core's carried copy of kernel `name` (opt_core.kernels.carried_path), lazily: nothing is
-    imported until the hook chain imports the alias, and the module keeps the add-on's name (`__name__ == alias`) with the core's file."""
-
     def __init__(self, name: str, alias: str, path: str):
         self.name, self.alias, self.path = name, alias, path
 
@@ -853,14 +1014,14 @@ class CoreAliasFinder:
         if fullname != self.alias:
             return None
         import importlib.util
+
         return importlib.util.spec_from_file_location(self.alias, self.path)
 
 
 def apply_core_route(name: str, alias: str) -> str:
-    """Route kernel `name` from the core (opt_core.kernels.route) and serve the add-on's import name `alias` from the same file (CoreAliasFinder,
-    first on sys.meta_path; an alias already imported through another path is dropped from sys.modules so the next import takes the route). Returns
-    the core file path."""
+    """Make `import <alias>` load opt_core's copy of kernel `name`."""
     from opt_core import kernels
+
     kernels.route(name)
     path = kernels.carried_path(name)
     sys.meta_path[:] = [f for f in sys.meta_path if not (isinstance(f, CoreAliasFinder) and f.alias == alias)]
@@ -871,8 +1032,18 @@ def apply_core_route(name: str, alias: str) -> str:
     return path
 
 
-def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, dry_run: bool = False, home: Optional[str] = None,
-             environ: Optional[dict] = None, log: bool = True, n_tokens: Optional[int] = None, n_gpu=None) -> dict:
+def activate(
+    mode: str,
+    *,
+    strict: bool = False,
+    trigger: Optional[str] = None,
+    dry_run: bool = False,
+    home: Optional[str] = None,
+    environ: Optional[dict] = None,
+    log: bool = True,
+    n_tokens: Optional[int] = None,
+    n_gpu=None,
+) -> dict:
     global _REPORT
     _log = _report.log_activation if log else (lambda rep, stream=None: _report.activation_line(rep))
     environ = os.environ if environ is None else environ
@@ -886,22 +1057,28 @@ def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, 
             raise ActivationError(str(e))
         return rep
     if _REPORT is not None and not dry_run:
-        if _REPORT.get("mode") == mode and (mode not in modes.MODE_LINES or _REPORT.get("line") == modes.line_for(mode, n_gpu=n_gpu, environ=environ)):
-            return dict(_REPORT)                                  # idempotent
-        reason = f"mode {mode} requested after {_REPORT.get('mode')}/{_REPORT.get('line') or '-'} was activated in this process; one mode per process"
+        if _REPORT.get("mode") == mode and (
+            mode not in modes.MODE_LINES or _REPORT.get("line") == modes.line_for(mode, n_gpu=n_gpu, environ=environ)
+        ):
+            return dict(_REPORT)
+        reason = (
+            f"cannot enable mode {mode}: {_REPORT.get('mode')}/{_REPORT.get('line') or '-'} is "
+            "already enabled in this process"
+        )
         if strict:
             raise ActivationError(reason)
         return {"active": False, "mode": mode, "reason": reason, "package_version": __version__}
     refusal, pin = None, None
-    try:                                                           # the core pin gate (kit_template/_core_gate.py: pinned vs installed, read from disk) then the producer probe —
-        from ._core_gate import gate                              # an absent / mismatched / older core is refused by name on every route before anything is resolved
+    try:  # Reject a missing or mismatched opt_core before resolving the mode.
+        from ._core_gate import gate
         from ._core_gate import CoreGateRefused
+
         try:
             pin = gate(__file__, tag=_report.TAG)
         except CoreGateRefused as e:
             refusal = e.line.split("NOT ACTIVE: reason=", 1)[1].strip() if "NOT ACTIVE: reason=" in e.line else e.reason
         refusal = refusal or modes.core_refusal()
-    except ImportError as e:                                       # pragma: no cover — the gate file ships inside the package
+    except ImportError as e:  # pragma: no cover
         refusal = f"core_pin_unreadable: {e}"
     if refusal:
         rep = {"active": False, "mode": mode, "reason": refusal, "package_version": __version__}
@@ -909,47 +1086,112 @@ def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, 
         if strict:
             raise ActivationError(rep["reason"])
         return rep
-    base = {"mode": mode, "package_version": __version__, "openfold3_version": modes.openfold3_version(), "torch": modes.torch_version(),
-            "triton": modes.triton_version(), "gpu": gpu_probe(environ), "trigger": trigger, "dry_run": dry_run, "home": home, "compile": modes.COMPILE_STATE,
-            "target_gpu": environ.get(ENV_TARGET_GPU), "det": environ.get("OF3_DETERMINISTIC")}
+    base = {
+        "mode": mode,
+        "package_version": __version__,
+        "openfold3_version": modes.openfold3_version(),
+        "torch": modes.torch_version(),
+        "triton": modes.triton_version(),
+        "gpu": gpu_probe(environ),
+        "trigger": trigger,
+        "dry_run": dry_run,
+        "home": home,
+        "compile": modes.COMPILE_STATE,
+        "target_gpu": environ.get(ENV_TARGET_GPU),
+        "det": environ.get("OF3_DETERMINISTIC"),
+    }
     notes: List[str] = []
     if mode == "off":
-        if modes.levers_off_ignored(environ):                     # MODEL_OPT_LEVERS_OFF under mode off: stock has no lever to leave off — named, never refused
+        if modes.levers_off_ignored(environ):
             notes.append(modes.levers_off_ignored(environ))
-        rep = dict(base, active=False, line=None, line_spelling="off", levers=[], levers_requested=[], levers_applied=[], levers_unavailable=[],
-                   levers_pending=[], partial=False, arm_complete=None, carrier=None, hooks=[], env={}, reason="mode off: stock (no switch, no hook)", notes=notes)
+        rep = dict(
+            base,
+            active=False,
+            line=None,
+            line_spelling="off",
+            levers=[],
+            levers_requested=[],
+            levers_applied=[],
+            levers_unavailable=[],
+            levers_pending=[],
+            partial=False,
+            arm_complete=None,
+            carrier=None,
+            hooks=[],
+            env={},
+            reason="mode off: running the original OpenFold3 code",
+            notes=notes,
+        )
         if not dry_run:
             _REPORT = rep
         _log(rep)
         return dict(rep)
     try:
         res = modes.resolve(mode, home, environ=environ, n_tokens=n_tokens, n_gpu=n_gpu)
+        on_turing = base["gpu"].get("supported") is False
+        if on_turing:
+            from . import turing
+
+            if not res.inherited:  # A child process keeps its parent's optimizations.
+                supported = turing.without_unsupported(res, environ, base["gpu"]["cc"])
+                res = modes.resolve(mode, home, environ=supported, n_tokens=n_tokens, n_gpu=n_gpu)
     except ValueError as e:
         rep = dict(base, active=False, reason=str(e))
         _log(rep)
         if strict:
             raise ActivationError(str(e))
         return rep
-    base["inherited"] = res.inherited                              # a process the run started (modes.ENV_RESOLVED): the primary process's resolution verbatim; its gates are not re-evaluated and nothing is printed here
-    base["n_gpu"] = modes.rank_world(environ) if (mode == "big" and res.line in modes.TP_LINES) else 1     # P of this process: a big/tp rank holds 1/P of the pair rows (OF3TP_WORLD); every other route is one GPU
-    base.update(line=res.line, line_spelling=modes.describe_line(res), tier=res.tier, hooks=list(res.hooks),
-                hooks_spelling=">".join(modes.hook_spellings(res)), hook_dirs=list(res.hook_dirs), entry_hook=res.entry_hook,
-                env=dict(res.exports), unset=list(res.unsets), levers=list(res.levers), levers_requested=list(res.levers), levers_applied=[],
-                levers_unavailable=[], levers_pending=list(res.levers), levers_off=list(res.levers_off), partial=False, arm_complete=None, applied="at import",
-                carrier=carrier_dir(res, home),
-                lever_tiers={n: LEVERS[n].tier for n in res.levers if n in LEVERS}, source=res.source, size_gate=res.size_gate, gate_reason=res.gate_reason, of3o_gate=res.of3o_gate, of3o_reason=res.of3o_reason, of3o_min_tokens=res.of3o_min_tokens, reach_gate=res.reach_gate, reach_reason=res.reach_reason, reach_min_tokens=res.reach_min_tokens, reach_off=list(res.reach_off), conf_gate=res.conf_gate, conf_reason=res.conf_reason, conf_dtype=res.conf_dtype, z_dtype=res.z_dtype, graphs_cap=modes.graphs_cap(environ) if not res.conflicts else None, n_tokens=res.n_tokens, precision=res.precision)
+    base["inherited"] = res.inherited
+    base["n_gpu"] = modes.rank_world(environ) if (mode == "big" and res.line in modes.TP_LINES) else 1
+    base.update(
+        line=res.line,
+        line_spelling=modes.describe_line(res),
+        tier=res.tier,
+        hooks=list(res.hooks),
+        hooks_spelling=">".join(modes.hook_spellings(res)),
+        hook_dirs=list(res.hook_dirs),
+        entry_hook=res.entry_hook,
+        env=dict(res.exports),
+        unset=list(res.unsets),
+        levers=list(res.levers),
+        levers_requested=list(res.levers),
+        levers_applied=[],
+        levers_unavailable=[],
+        levers_pending=list(res.levers),
+        levers_off=list(res.levers_off),
+        partial=False,
+        arm_complete=None,
+        applied="at import",
+        carrier=carrier_dir(res, home),
+        lever_tiers={n: LEVERS[n].tier for n in res.levers if n in LEVERS},
+        source=res.source,
+        size_gate=res.size_gate,
+        gate_reason=res.gate_reason,
+        of3o_gate=res.of3o_gate,
+        of3o_reason=res.of3o_reason,
+        of3o_min_tokens=res.of3o_min_tokens,
+        reach_gate=res.reach_gate,
+        reach_reason=res.reach_reason,
+        reach_min_tokens=res.reach_min_tokens,
+        reach_off=list(res.reach_off),
+        conf_gate=res.conf_gate,
+        conf_reason=res.conf_reason,
+        conf_dtype=res.conf_dtype,
+        z_dtype=res.z_dtype,
+        graphs_cap=modes.graphs_cap(environ) if not res.conflicts else None,
+        n_tokens=res.n_tokens,
+        precision=res.precision,
+    )
     notes += res.notes
     tg = environ.get(ENV_TARGET_GPU)
     g = base["gpu"]
     if tg and g.get("name"):
         from opt_core import gates as _gates
-        if not _gates.gpu_name_check(g, tg, fold_case=True).ok:                # the kit's check: a case-folded substring of the card name
-            notes.append(f"{ENV_TARGET_GPU}={tg} but this box is {g['name']}")
+
+        if not _gates.gpu_name_check(g, tg, fold_case=True).ok:
+            notes.append(f"{ENV_TARGET_GPU}={tg} but this GPU is {g['name']}")
     problems: List[str] = []
-    if g.get("supported") is False:                                           # below the levers' floor (registry.MIN_SM: the bf16 / TF32 tensor-core kernels every line carries cannot run):
-        problems.append(f"GPU compute capability {g.get('cc')} is below sm80: the {mode} line's levers cannot run on this card "   #  the mode refuses by name — a mode is all of its levers, never a subset under its name (`--mode off` runs anywhere upstream does)
-                        f"({', '.join(res.levers)}); --mode off runs upstream as it is")
-    base["core"] = pin                                            # the core pin gate's facts ({"pinned": {...}, "installed": {...}}: kit_template/_core_gate.py, the ONE pin producer; no second pin call here)
+    base["core"] = pin
     v = version_gate(home)
     if v:
         problems.append(v)
@@ -959,33 +1201,47 @@ def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, 
         problems.append(late)
     elif late:
         notes.append(late)
-    routes = core_routes(res.levers)                              # the levers whose kernel module is served from the shared core (opt_core.kernels), by name
-    cells = core_cell_levers(res.levers)                          # the levers whose cells ARE core kernels under the core's own names (pairfused.py)
+    routes = core_routes(res.levers)
+    cells = core_cell_levers(res.levers)
     exports_by_kernel = core_kernel_exports()
-    cell_exports = {k: os.path.join(home, rel) for names in cells.values() for name in names for k, rel in exports_by_kernel.get(name, {}).items()}
-    if cells:                                                     # what those kernels read at import: the kit's fpf_trimul_v4 cell table and the data files the core carries for
-        cell_exports.update(core_carried_exports())               #  its cells (lnl tile table, K2B cells: opt_core.attn.pair_fused.carried_exports); a caller's own value stands
-    cell_exports = {k: v for k, v in cell_exports.items() if k not in environ}   #  and is gated as given
+    cell_exports = {
+        k: os.path.join(home, rel)
+        for names in cells.values()
+        for name in names
+        for k, rel in exports_by_kernel.get(name, {}).items()
+    }
+    if cells:
+        cell_exports.update(core_carried_exports())
+    # Values the caller already set take precedence.
+    cell_exports = {k: v for k, v in cell_exports.items() if k not in environ}
     res.exports.update(cell_exports)
-    gate_env = dict(environ); gate_env.update(cell_exports)
+    gate_env = dict(environ)
+    gate_env.update(cell_exports)
     gated = {}
     for lever, names in list((l, (n,)) for l, (n, a) in routes.items()) + list(cells.items()):
         for name in names:
             g = gated.get(name) or core_route_gate(name, gate_env)
             gated[name] = g
-            base.setdefault("gates", {})[g.name] = {"ok": g.ok, "reason": g.reason, **{k: g.details.get(k) for k in ("resolved", "core_copy", "routed")}}
+            base.setdefault("gates", {})[g.name] = {
+                "ok": g.ok,
+                "reason": g.reason,
+                **{k: g.details.get(k) for k in ("resolved", "core_copy", "routed")},
+            }
             if not g.ok:
-                problems.append(f"lever {lever}: {g.reason}")
+                problems.append(f"optimization {lever}: {g.reason}")
     if cells:
         try:
             import importlib
-            importlib.import_module("opt_core.attn.pair_fused")     # the serve layer the cell levers call (opt_core >= 0.5; the pin gate above names an older core first)
+
+            importlib.import_module("opt_core.attn.pair_fused")
         except Exception as e:  # noqa: BLE001
-            problems.append(f"levers {', '.join(sorted(cells))}: opt_core.attn.pair_fused not importable ({e!r})")
+            problems.append(
+                f"optimizations {', '.join(sorted(cells))}: failed to import opt_core.attn.pair_fused ({e!r})"
+            )
     base["core_routes"] = sorted(set(routes) | set(cells))
-    if res.inherited:                                             # the primary process passed these gates before this process existed (it would not have started otherwise)
+    if res.inherited:
         if problems:
-            notes.append("inherited; not re-evaluated here: " + "; ".join(problems))
+            notes.append("inherited from the parent process, checks not enforced here: " + "; ".join(problems))
         problems = []
     if problems:
         rep = dict(base, active=False, reason="; ".join(problems), notes=notes)
@@ -997,19 +1253,23 @@ def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, 
         rep = dict(base, active=False, reason=_report.DRY_RUN_OK, notes=notes)
         _log(rep)
         return rep
-    # ---- apply: exports first (before CUDA initialises), then sys.path, the exit tally, the core kernel routes, the hook route, the instance counter ----
+    # Export settings before anything initializes CUDA.
     for k in res.unsets:
         os.environ.pop(k, None)
     os.environ.update(res.exports)
+    _set_allocator_late(res.exports)
+    _end_workers_with_their_rank()
     os.environ[ENV_MODE] = mode
     if not res.inherited:
-        os.environ[modes.ENV_RESOLVED] = modes.freeze(res)                  # the processes this run starts inherit the resolution verbatim (modes.resolve thaws it: no re-resolution, no ACTIVE line, no gate)
+        # Let child processes reuse the resolved mode instead of resolving it again.
+        os.environ[modes.ENV_RESOLVED] = modes.freeze(res)
     _hooks.put_on_sys_path(res.hook_dirs)
-    _report.register_exit_tally(status, instances, inherited=res.inherited)   # before the add-ons register their own exit lines (atexit is LIFO); a process the run started registers none
-    for lever, (name, alias) in routes.items():                  # the add-on's `import <alias>` resolves to the core copy of <name> (same bytes, held above; lazily — nothing imported here; the carried file stays on disk, shadowed)
+    # Register before the hooks' exit handlers, since atexit runs them in LIFO order.
+    _report.register_exit_tally(status, instances, inherited=res.inherited)
+    for lever, (name, alias) in routes.items():
         apply_core_route(name, alias)
     try:
-        run = _hooks.run(res.entry_hook, res.hooks[0]) if res.hooks else {"ran": None, "chain": []}   # a line without hooks: nothing to run
+        run = _hooks.run(res.entry_hook, res.hooks[0]) if res.hooks else {"ran": None, "chain": []}
     except Exception as e:
         rep = dict(base, active=False, apply_failed=True, reason=f"hook {res.entry_hook} failed: {e!r}", notes=notes)
         _REPORT = rep
@@ -1018,21 +1278,85 @@ def activate(mode: str, *, strict: bool = False, trigger: Optional[str] = None, 
     inst = _hooks.installed(home)
     miss = _hooks.missing(res, home)
     if miss:
-        rep = dict(base, active=False, apply_failed=True, hooks_installed=inst,
-                   reason=f"hook(s) of {', '.join(miss)} not installed after {os.path.basename(os.path.dirname(res.entry_hook))}/sitecustomize.py ran", notes=notes)
+        rep = dict(
+            base,
+            active=False,
+            apply_failed=True,
+            hooks_installed=inst,
+            reason=(
+                f"hook(s) of {', '.join(miss)} not installed after "
+                f"{os.path.basename(os.path.dirname(res.entry_hook))}/sitecustomize.py ran"
+            ),
+            notes=notes,
+        )
         _REPORT = rep
         _log(rep)
         raise ActivationError(rep["reason"])
+    if mode != "exact":
+        from opt_core import cueq_float32
+
+        cueq_float32.install(_report.TAG, "openfold3.core.model.primitives.attention:_cueq_triangle_attn")
+    from opt_core import of3_alignments, of3_defaults
+
+    of3_alignments.install(_report.TAG, mend=mode != "exact")
+    of3_defaults.install(_report.TAG, mend=mode != "exact")
+    if mode != "exact" or on_turing:  # On older GPUs, OpenFold3's own kernels may fail every query.
+        from opt_core import of3_failed
+
+        of3_failed.install(_report.TAG)
+    if f"{__package__}.cli" not in sys.modules:
+        from opt_core import of3_outputs
+
+        of3_outputs.warn_on_resume(_report.TAG)
+        import atexit
+
+        # Called for its warnings, which the kit's own commands print themselves.
+        atexit.register(lambda: instances() and only_lost_speed(base))
     counter = register_instance_counter()
+    from . import templ_devices
+
+    templ_devices.install(_report.TAG)
+    from . import own_folders
+
+    own_folders.install(_report.TAG)
+    if mode != "exact":
+        from . import template_fixes
+
+        template_fixes.install(_report.TAG)
+        from opt_core import clashes
+
+        clashes.install(_report.TAG, "openfold3.core.metrics.sample_ranking:compute_has_clash")
+    from . import named_cifs
+
+    named_cifs.install(_report.TAG, mend=mode != "exact")
     if mode == "fast":                                            # the fast mode's precision on every route: pl_trainer_args.precision = bf16-mixed where upstream's Trainer reads it
         from . import precision as _precision                    #  (silent under the CLI's composed bf16 yaml; named when a config said otherwise)
         _precision.install()
+    elif mode == "big" and n_tokens is None:
+        # Not called from `pred`, which passes `n_tokens` and sets the runner YAML itself.
+        from . import precision as _precision
+
+        _precision.install_defaults(os.path.join(home, modes.BIG_BF16_C16_YAML))
     import importlib
-    for _name in ACTIVATION_MODULES:                             # the package's own installs in every active process (no hook directory reads their words): the template guard's census, the confidence phase's dtype
+
+    for _name in ACTIVATION_MODULES:
         importlib.import_module(f"{__package__}.{_name}").install()
-    from .registry import declare_arch                            # every lever's GPU-class support row in opt_core.arch (the one registry; CHANGES.md 'Cards' reads card_table)
+    if on_turing:
+        turing.install(_report.TAG, exact=mode == "exact")
+    restart.install()
+    from .registry import declare_arch
+
     declare_arch()
-    rep = dict(base, active=True, hooks_installed=inst, hook_run=run, instance_counter=counter, templ_guard=True, notes=notes, sys_path_head=sys.path[:len(res.hook_dirs)])
+    rep = dict(
+        base,
+        active=True,
+        hooks_installed=inst,
+        hook_run=run,
+        instance_counter=counter,
+        templ_guard=True,
+        notes=notes,
+        sys_path_head=sys.path[: len(res.hook_dirs)],
+    )
     _REPORT = rep
     _log(rep)
     _REPORT["logged"] = True

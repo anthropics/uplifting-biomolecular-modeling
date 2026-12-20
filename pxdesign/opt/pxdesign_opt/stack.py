@@ -1,39 +1,8 @@
-"""Activation: tree paths, pins, the GPU description, the mode's switches, and the lever application through the kit's own install().
+"""Activate an optimization mode and apply it to PXDesign.
 
-`activate(mode)` resolves the mode in the table (modes.resolve), gates (the carried lever kit present on disk — `registry.list_kit_files`;
-a visible GPU — `opt_core.gates.torch_gpu_probe`; the installed upstream is the pinned stock — `stock/check_pins.py`), exports
-the kit's own switches for the mode (dropping any caller-set switch so the table stays the source of truth), and ARMS the application on
-upstream's `pxdesign.runner.inference.InferenceRunner`: the kit's `pxd_xattempt.hoist.install(runner.model)` runs when `load_checkpoint()`
-returns — a wrapper on that method (the model is built and in eval mode there,
-`runner/inference.py:113`) — or eagerly when `apply_to(runner)` is called on a runner built elsewhere (the hoist applies). install() is the only place the hoist is
-installed; its class-level patches and the model tags are the kit's own.
-
-Engagement rule. A lever engages wherever its mechanism applies; uncertainty about the environment — a GPU class outside
-`MEASURED_CC`, a torch build other than the pin, a target-GPU word that does not match the box, TF32 library overrides in the environment —
-is NAMED on the activation line (``notes=…``) and never a reason to disengage or refuse. A mode is ALL of its levers: it engages every lever of
-its set or refuses by name — it never runs under its name with a subset. A lever that cannot run on the loaded model (the hoist's records show a
-family not rebound, a package lever's patch point absent) is named on the APPLIED / PACKAGE lines (``fallbacks=``) and the mode refuses (NOT ACTIVE:
-lever application incomplete, exit 3, on every route); a planned lever whose run-time evidence disagrees with its plan (TF32 not live at exit, sdedup
-served nothing, designs written while no sampling call went through the installed levers) or a hook that never ran is a problem sentence of the
-exit census (`exit_census`, the ONE producer for every route): the design verb prices it (NOT ACTIVE by name, exit 3, outputs kept and listed), and
-on the PXDESIGN_OPT route — upstream's own program, no verb of the kit above it — the exit verdict registered at activation (`exit_verdict`) prints
-the same NOT ACTIVE line at interpreter exit and ends the process with exit 3 through the core's forced exit (the EXIT tally printed first);
-there is no opt-out on that route (PXDESIGN_OPT=off runs stock). The other refusals are the cannot-engage-at-all cases — no visible GPU, the
-carried kit files absent, a model built before activation — and an installed upstream that is not the pinned stock
-(`stock/check_pins.py`: another commit or a modified checkout changes what "stock" means; `_stock_gate`). The `check` verb reports the same pin
-facts as its ``PINS`` line.
-
-The core pin is not gated here: the core pin gate (`pxdesign_opt.core_gate`, `_core_gate.py`) is statement one of every entry and has
-refused by name, exit 3, before this module — which imports the core — is reached when the importable `opt_core` is not the one
-`opt/pyproject.toml` pins; the report's `core_pin` block is that gate's facts (`core_pin_facts`, the same producer called again), and no
-switch overrides it. The report names what the kit's own records show patched (`classify`: the class attributes install() rebinds, the model's
-`_pxd_hoist_ready` flag, the TF32 flags read back), never gated by the package. `activate(mode, dry_run=True)` resolves, gates and reports
-without applying anything (`check`), and works without torch.
-
-Late activation follows one rule: allowed after the upstream package is imported, refused with a named error once a
-`ProtenixDesign` instance exists (`opt_core.instances`: a constructor wrap registered at activation) or once the kit's own module reports
-the lever installed (`kit_levers_applied`).
+Optimizations are installed when `InferenceRunner.load_checkpoint` returns.
 """
+
 import atexit
 import functools
 import logging
@@ -48,29 +17,29 @@ from opt_core import home as _home
 from opt_core import instances as _instances
 from opt_core import report as _core_report
 
-from . import TAG, core_gate
+from . import TAG, core_gate, guard, host
 from . import precision as _precision
 from . import report as _report
 from .modes import kit_switch_defaults, resolve, check_mode
 from .registry import KIT_RELPATH, KIT_VERSION_LINE, LEVERS, LEVER_FILE, LEVER_MODULE, list_kit_files
 
-ENV_HOME = "PXDESIGN_OPT_HOME"                             # the pxdesign/ tree (default: MODEL_OPT, else derived from this package's location)
-ENV_TARGET_GPU = "MODEL_OPT_TARGET_GPU"                    # deployment parameter (configs/<gpu>.env): the GPU class this configuration targets
+ENV_HOME = "PXDESIGN_OPT_HOME"  # Path to the pxdesign/ directory.
+ENV_TARGET_GPU = "MODEL_OPT_TARGET_GPU"  # GPU that the deployment config targets.
 MODEL_MODULE, MODEL_CLASS = "pxdesign.model.pxdesign", "ProtenixDesign"
 RUNNER_MODULE, RUNNER_CLASS, RUNNER_METHOD = "pxdesign.runner.inference", "InferenceRunner", "load_checkpoint"
+NORM_MODULE = "protenix.openfold_local.model.primitives"
 UPSTREAM = ("pxdesign", "protenix", "pxdbench")
-MEASURED_CC = ("8.0", "9.0")                              # the compute capabilities the kit targets (sm_80 A100, sm_90 H100); any other class engages with a note on the activation line
+SPARE = {"featdiet", "padmask", "tf32", "sdedup"}  # A run can go on without these optimizations.
+MEASURED_CC = ("8.0", "9.0")  # Targeted compute capabilities. Others run with a warning.
 _REPORT: Optional[dict] = None
-_HOOK = {"armed": False, "wrapped": False, "finder": None, "applications": []}
-_VERDICT = {"registered": False}                            # the PXDESIGN_OPT route's exit verdict: registered with atexit once per process (register_exit_verdict)
-HOOK_NEVER_RAN = "the hook never ran (no InferenceRunner.load_checkpoint call): the lever was not applied"
+_HOOK = {"armed": False, "wrapped": False, "own": False, "finder": None, "applications": []}
+_VERDICT = {"registered": False}
+HOOK_NEVER_RAN = "InferenceRunner.load_checkpoint failed or was never called: the optimizations were not applied"
 
 
 class ActivationError(RuntimeError):
     pass
 
-
-# ------------------------------------------------------------------------------------------------------------------------ paths
 
 def tree_home() -> str:
     return _home.tree_home(__file__, env_home=ENV_HOME, levels=2)
@@ -85,8 +54,7 @@ def kit_home() -> str:
 
 
 def kit_dirs() -> list:
-    """The directories a stock process must not have on its path or hold modules from: the carried lever kit (opt_core.stock_proof kit_dirs)."""
-    return [os.path.join(opt_dir(), "forward"), os.path.join(opt_dir(), "serving")]
+    return [os.path.join(opt_dir(), "forward")]
 
 
 def pins_path() -> str:
@@ -98,7 +66,6 @@ def read_pins() -> dict:
 
 
 def check_pins_module():
-    """stock/check_pins.py, loaded from the tree (one implementation of the pin check)."""
     p = os.path.join(tree_home(), "stock", "check_pins.py")
     spec = importlib.util.spec_from_file_location("pxdesign_stock_check_pins", p)
     mod = importlib.util.module_from_spec(spec)
@@ -108,26 +75,22 @@ def check_pins_module():
 
 def package_version() -> str:
     from . import __version__
+
     return __version__
 
-
-# ------------------------------------------------------------------------------------------------------------------------ gates
 
 def upstream_versions() -> dict:
     return {name: _gates.dist_version(name) for name in UPSTREAM}
 
 
 def core_pin_facts() -> dict:
-    """The report's `core_pin` block: the core pin gate's facts (`pxdesign_opt.core_gate`, the gate every entry runs first, called again — cheap,
-    idempotent, one producer): the installed core `{package_dir, root, version}` plus `ok` (always True here: a mismatch has exited 3
-    at entry) and `pinned` `{path, version, pyproject}`."""
+    """Return the installed and pinned opt_core versions for the report."""
     facts = core_gate()
     return dict(facts["installed"], ok=True, pinned=facts["pinned"])
 
 
 def kit_status(kh: Optional[str] = None) -> dict:
-    """The lever kit is present on disk (its directory non-empty; registry.list_kit_files): a partial checkout or a packaging drop,
-    not a byte check — git (or the sdist/wheel build) already guarantees the checked-out bytes."""
+    """Report whether the optimization kit is present on disk."""
     kh = kh or kit_home()
     lever = os.path.join(kh, LEVER_FILE)
     st = {"kit_home": kh, "present": os.path.isfile(lever), "carry": None}
@@ -135,13 +98,16 @@ def kit_status(kh: Optional[str] = None) -> dict:
         return st
     counts = {"hoist": len(list_kit_files(kh))}
     empty = sorted(name for name, n in counts.items() if n == 0)
-    st["carry"] = {"ok": not empty, "reason": None if not empty else f"carried directory empty or absent: {', '.join(empty)}", "counts": counts}
+    st["carry"] = {
+        "ok": not empty,
+        "reason": None if not empty else f"empty or missing directory: {', '.join(empty)}",
+        "counts": counts,
+    }
     return st
 
 
 def pins_report(pins: Optional[dict] = None) -> dict:
-    """stock/check_pins.py on the installed upstream packages — {"pinned", "bad", "detail", "stack"}: the `check` verb's PINS line, and the facts
-    `_stock_gate` refuses a kit mode on (``off`` is not gated)."""
+    """Check that the installed upstream packages match the pinned versions."""
     pins = pins or read_pins()
     try:
         cp = check_pins_module()
@@ -153,15 +119,25 @@ def pins_report(pins: Optional[dict] = None) -> dict:
 
 
 def gpu_probe() -> dict:
-    """The GPU description: the core's torch probe (`name`, `cc`, `sm`, `memory_mib`, `probe`) plus `mem_gib`, the torch and CUDA versions and the
-    device count (name None when no GPU or no torch)."""
-    g = {"name": None, "cc": None, "sm": None, "memory_mib": None, "mem_gib": None, "torch": None, "cuda": None, "count": 0, "probe": "torch"}
+    """Describe the GPU and torch/CUDA versions. `name` is None without a GPU or torch."""
+    g = {
+        "name": None,
+        "cc": None,
+        "sm": None,
+        "memory_mib": None,
+        "mem_gib": None,
+        "torch": None,
+        "cuda": None,
+        "count": 0,
+        "probe": "torch",
+    }
     try:
         import torch
     except Exception as e:  # noqa: BLE001
         g["probe"] = f"no torch: {type(e).__name__}"
         return g
-    g["torch"] = torch.__version__; g["cuda"] = getattr(torch.version, "cuda", None)
+    g["torch"] = torch.__version__
+    g["cuda"] = getattr(torch.version, "cuda", None)
     try:
         g.update(_gates.torch_gpu_probe())
         if g["name"] is not None:
@@ -173,59 +149,88 @@ def gpu_probe() -> dict:
 
 
 def _stack_gates(base: dict) -> Optional[str]:
-    """The reason activation would refuse on this box, or None: the lever kit absent on disk, no visible GPU (the core pin is not decided here:
-    its gate refused at entry; the stock pin is `_stock_gate`). A GPU class outside `MEASURED_CC`, the torch build, the target-GPU word and the
-    environment's TF32 words never refuse — those are notes (`_base`)."""
+    """Return why activation must fail on this machine, or None."""
     ks = base["kit"]
     if not ks["present"]:
-        return f"lever kit missing: {os.path.join(ks['kit_home'], LEVER_FILE)} (set {ENV_HOME} or MODEL_OPT to the pxdesign/ tree)"
+        return (
+            f"optimization files not found: {os.path.join(ks['kit_home'], LEVER_FILE)} (set {ENV_HOME} or MODEL_OPT "
+            "to the pxdesign/ directory)"
+        )
     if ks["carry"] is not None and not ks["carry"]["ok"]:
-        return f"carried kit files missing: {ks['carry']['reason']}"
+        return f"kit files not found ({ks['carry']['reason']})"
+    if {"check-input", "parse-target", "prepare-msa"} & {*sys.argv[1:2]}:  # Commands that need no GPU skip this check.
+        return None
     g = base["gpu"]
     if g["name"] is None:
         return "no visible GPU" + ("" if g["probe"] == "torch" else f" ({g['probe']})")
     return None
 
 
+def _only_model_code_differs(package: dict) -> bool:
+    """Return whether a package matches its pins outside model/.
+
+    The kit's input checks depend on everything outside model/ being unmodified.
+    """
+    content = package.get("content") or {}
+    if package.get("pinned") or "differ" not in content:
+        return bool(package.get("pinned"))
+    if any(len(content[kind]) < content["n_" + kind] for kind in ("differ", "extra", "missing")):
+        return False
+    # Missing csrc/ files are ignored because pip installs leave that directory out.
+    files = [*content["differ"], *content["extra"], *(f for f in content["missing"] if "/csrc/" not in f)]
+    # Edits under model/layer_norm/ are rejected because they might never be executed.
+    return all(f.startswith("model/") and not f.startswith("model/layer_norm/") for f in files)
+
+
 def _stock_gate(base: dict) -> Optional[str]:
-    """The one environment refusal: the installed upstream packages are not the pinned stock (`stock/check_pins.py`: content against the tree's
-    copy, pip's recorded commit as provenance) — another commit or a modified checkout changes what "stock" means, so a kit mode does not run on
-    it (mode off is upstream as installed and is not gated). The facts ride the report (`stock_pins`); `check` prints them as its PINS line."""
+    """Return why the installed upstream packages block activation, or None."""
     pr = pins_report()
     base["stock_pins"] = {"pinned": pr["pinned"], "bad": list(pr["bad"])}
     if pr["pinned"]:
         return None
-    return "the installed upstream is not the pinned stock — " + "; ".join(str(b) for b in pr["bad"]) + " (STOCK.md; run.sh install)"
+    if all(
+        _only_model_code_differs(pr["detail"].get(name, {})) for name in ("pxdesign", "protenix")
+    ) and importlib.util.find_spec("pxdbench"):
+        base["without_levers"] = True
+        why = "they need the pinned, unmodified packages (" + "; ".join(map(str, pr["bad"])) + ")"
+        host.went_without("all", "the model as installed, which is slower and can use more GPU memory", why)
+        return None
+    return (
+        "the installed PXDesign or one of its dependencies does not match the required version: "
+        + "; ".join(str(b) for b in pr["bad"])
+        + " (see STOCK.md)"
+    )
 
-
-# ---------------------------------------------------------------------------------------------------------- instance counting
 
 def register_instance_counter() -> dict:
-    """Count ProtenixDesign instances from now on (opt_core.instances: a constructor wrap now, or at the model module's import)."""
     return _instances.register_instance_counter(MODEL_MODULE, MODEL_CLASS)
 
 
 def instance_check() -> Optional[str]:
     ic = _instances.instance_check(MODEL_MODULE, MODEL_CLASS)
     if ic["n"] > 0:
-        return f"a {MODEL_CLASS} instance already exists in this process (live={ic['n']}, built={ic['built']}, {ic['method']}): a model built before activation would sample without the lever"
+        return (
+            f"a {MODEL_CLASS} was built before activation and would run without the optimizations (live={ic['n']}, "
+            f"built={ic['built']}, {ic['method']})"
+        )
     return None
 
 
 def kit_levers_applied() -> Optional[str]:
     mod = sys.modules.get(LEVER_MODULE)
     if mod is not None and getattr(mod, "_STATE", {}).get("installed"):
-        return f"the kit's own {LEVER_MODULE}.install() already ran in this process (_STATE['installed'] is True)"
+        return f"{LEVER_MODULE}.install() has already run in this process"
     return None
 
 
-# ------------------------------------------------------------------------------------------------------------------ the hook
-
 class _ModuleFinder:
-    """Meta-path finder that runs `on_loaded(module)` right after `module_name`'s body has executed. Fires once and removes itself."""
+    """Meta-path finder that calls `before()`, executes `module_name`, and calls `on_loaded(module)`.
 
-    def __init__(self, module_name, on_loaded):
-        self.module_name, self.on_loaded, self.armed = module_name, on_loaded, True
+    Fires once, then removes itself.
+    """
+
+    def __init__(self, module_name, on_loaded, before=lambda: None):
+        self.module_name, self.on_loaded, self.before, self.armed = module_name, on_loaded, before, True
 
     def find_spec(self, fullname, path=None, target=None):
         if not self.armed or fullname != self.module_name:
@@ -242,13 +247,16 @@ class _ModuleFinder:
                 break
         if spec is None or spec.loader is None:
             return None
-        self.armed = False
         orig = spec.loader.exec_module
 
         def exec_module(module, _orig=orig):
+            self.before()
             _orig(module)
+            # Disarm only after executing, since importlib.util.find_spec() requests a spec without importing.
+            self.armed = False
             self.remove()
             self.on_loaded(module)
+
         spec.loader.exec_module = exec_module
         return spec
 
@@ -272,24 +280,32 @@ def _wrap_runner(cls) -> bool:
 
     @functools.wraps(orig_load)
     def load_checkpoint(self, *args, **kwargs):
+        _HOOK["own"] = False
         out = orig_load(self, *args, **kwargs)
         try:
-            apply_to(self)                                # the kit's activation point: after the checkpoint is loaded and eval() set
-        except ActivationError as e:                      # a lever of the mode's set could not run: the mode refuses by name on every route — never a run under the mode's name with a subset
+            apply_to(self)
+        except ActivationError as e:
             _report.log(f"NOT ACTIVE: {e}")
             _REPORT["refusal_logged"] = True
-            if (_REPORT or {}).get("trigger"):            # the PXDESIGN_OPT route (upstream's own console script, trigger = the importing package): end the process with the kit's code
+            if (_REPORT or {}).get("trigger"):  # When autoloaded via PXDESIGN_OPT, exit with `EXIT_NOT_ACTIVE`.
                 raise SystemExit(_report.EXIT_NOT_ACTIVE)
-            raise                                         # the CLI verbs exit NOT ACTIVE (3) on it; a Python caller of enable() sees the error
+            raise
         return out
+
     load_checkpoint._pxdesign_opt_hook = True
     setattr(cls, RUNNER_METHOD, load_checkpoint)
+    from . import input_checks
+
+    input_checks.install(cls)
+    guard.apply(levers=False)  # Apply guards now, since user code may load a model without load_checkpoint.
+    # Until load_checkpoint is called, any model is the user's own and has these guards.
+    _HOOK["own"] = not _model_built()
     _HOOK["wrapped"] = True
     return True
 
 
 def arm_hook() -> str:
-    """Wrap InferenceRunner.load_checkpoint now (module imported) or at its import."""
+    """Wrap `InferenceRunner.load_checkpoint` now, or when its module is imported."""
     _HOOK["armed"] = True
     mod = sys.modules.get(RUNNER_MODULE)
     if mod is not None:
@@ -310,73 +326,124 @@ def _kit_module():
 
 
 def classify(model, hoist, runner=None, package_levers=()) -> dict:
-    """What the records show applied after install(model): the rebinds hoist makes and the model's ready flag (h1..h5 → `levers_applied` /
-    `levers_fallback`); a hoist family not shown applied is a fallback (a partial application). `package` is the package-lever hook's record
-    (`sizeceil.apply` for the mode's registry.PACKAGE_LEVERS; skipped by name when the hoist base is not intact)."""
+    """Check that `hoist.install()` succeeded and, if so, apply the remaining optimizations."""
     from protenix.model.modules.diffusion import DiffusionModule
     from protenix.model.modules.transformer import AttentionPairBias, ConditionedTransitionBlock
     import protenix.model.modules.primitives as PR
     import pxdesign.model.pxdesign as P
+
     dm = model.diffusion_module if hasattr(model, "diffusion_module") else model
-    recs = {"installed": bool(hoist._STATE.get("installed")), "model_ready": bool(getattr(dm, "_pxd_hoist_ready", False)),
-            "f_forward": DiffusionModule.f_forward is hoist._f_forward_hoisted,
-            "apb_forward": AttentionPairBias.forward is hoist._apb_forward_hoisted,
-            "ctb_forward": ConditionedTransitionBlock.forward is hoist._ctb_forward_hoisted,
-            "sample_diffusion_wrapped": bool(getattr(P.sample_diffusion, "_pxd_hoist_wrapper", False)),
-            "local_attention": hoist._local_attention_hoisted in (getattr(PR, "_local_attention", None), getattr(getattr(PR, "_local_attention", None), "__wrapped__", None)),   # h5 itself, or h5 under the padmask seed wrapper (sizeceil.py)
-            "mode": os.environ.get("PXD_HOIST_MODE"), "mask": os.environ.get("PXD_HOIST_MASK")}
-    need = {"h1": ("f_forward", "sample_diffusion_wrapped", "model_ready"), "h2": ("apb_forward", "model_ready"), "h3": ("f_forward", "model_ready"),
-            "h4": ("apb_forward", "ctb_forward", "model_ready"), "h5": ("local_attention",)}
+    recs = {
+        "installed": bool(hoist._STATE.get("installed")),
+        "model_ready": bool(getattr(dm, "_pxd_hoist_ready", False)),
+        "f_forward": DiffusionModule.f_forward is hoist._f_forward_hoisted,
+        "apb_forward": AttentionPairBias.forward is hoist._apb_forward_hoisted,
+        "ctb_forward": ConditionedTransitionBlock.forward is hoist._ctb_forward_hoisted,
+        "sample_diffusion_wrapped": bool(getattr(P.sample_diffusion, "_pxd_hoist_wrapper", False)),
+        # The hoisted `_local_attention` may have been wrapped.
+        "local_attention": hoist._local_attention_hoisted
+        in (getattr(PR, "_local_attention", None), getattr(getattr(PR, "_local_attention", None), "__wrapped__", None)),
+        "mode": os.environ.get("PXD_HOIST_MODE"),
+        "mask": os.environ.get("PXD_HOIST_MASK"),
+    }
+    need = {
+        "h1": ("f_forward", "sample_diffusion_wrapped", "model_ready"),
+        "h2": ("apb_forward", "model_ready"),
+        "h3": ("f_forward", "model_ready"),
+        "h4": ("apb_forward", "ctb_forward", "model_ready"),
+        "h5": ("local_attention",),
+    }
     applied, fallback, why = [], [], {}
     for name in LEVERS:
         ok = recs["installed"] and all(recs[k] for k in need[name])
         if ok:
             applied.append(name)
         else:
-            fallback.append(name); why[name] = "kit record not set after install(): " + ",".join(k for k in need[name] if not recs[k])
-    pk = {"planned": list(package_levers), "applied": [], "fallback": [], "skipped": [], "fields": {}, "reasons": {}}   # the package-lever hook's record
-    if package_levers and fallback:                      # the base is not intact: a package lever is never applied on top of a partial lever set
-        pk["skipped"] = list(package_levers); pk["reasons"] = {name: "hoist install() incomplete: " + ",".join(fallback) for name in package_levers}
-    elif package_levers:                                 # the mode's package levers (registry.PACKAGE_LEVERS, sizeceil.py), applied after install() on the intact base
+            fallback.append(name)
+            why[name] = "install() did not set: " + ",".join(k for k in need[name] if not recs[k])
+    pk = {"planned": list(package_levers), "applied": [], "fallback": [], "skipped": [], "fields": {}, "reasons": {}}
+    if package_levers and fallback:
+        pk["skipped"] = list(package_levers)
+        pk["reasons"] = {name: "hoist install() incomplete: " + ",".join(fallback) for name in package_levers}
+    elif package_levers:
         from . import sizeceil
+
         pk = sizeceil.apply(package_levers, hoist_mod=hoist)
-    return {"levers_applied": applied, "levers_fallback": fallback, "fallback_reasons": why, "package": pk, "kit_records": recs}
+    return {
+        "levers_applied": applied,
+        "levers_fallback": fallback,
+        "fallback_reasons": why,
+        "package": pk,
+        "kit_records": recs,
+    }
 
 
 def apply_to(runner_or_model) -> dict:
-
-    """Apply the active mode's levers to a loaded model: the kit's own install(model), then the mode's package levers. Returns the application record."""
+    """Apply the active mode's optimizations to a loaded runner or model."""
     rep = _REPORT
     model = getattr(runner_or_model, "model", runner_or_model)
     runner = runner_or_model if hasattr(runner_or_model, "model") else None
     if rep is None or not rep.get("active") or rep.get("mode") == "off":
         return {"applied": False, "reason": "no active kit mode"}
+    if host.LAYERNORM in host._LOST:
+        register_exit_verdict()
+    if rep.get("without_levers"):
+        guard.apply(levers=False)
+        rep["applied"] = "guards"
+        _report.log(f"Running with --mode {rep.get('mode')}. Its speed-ups are off.")
+        return {"applied": False, "reason": "the installed packages differ from the pinned ones"}
     package_levers = tuple(rep.get("package_levers") or ())
     hoist = _kit_module()
     stats = hoist.install(model)
     cl = classify(model, hoist, runner=runner, package_levers=package_levers)
-    app = {"index": len(_HOOK["applications"]) + 1, "applied": stats is not None, **cl, "kit_version_line": KIT_VERSION_LINE}
+    app = {
+        "index": len(_HOOK["applications"]) + 1,
+        "applied": stats is not None,
+        **cl,
+        "kit_version_line": KIT_VERSION_LINE,
+    }
     if "tf32" not in package_levers:
-        app["precision"] = _precision.attest()                                               # a mode that holds the stock numerics policy: the live switches READ against it after checkpoint load (nothing set); `tf32` planned: the PACKAGE line carries the applied policy
+        app["precision"] = _precision.attest()  # Record whether the precision settings match upstream's.
         rep["precision"] = dict(app["precision"])
+    else:
+        _precision.keep_positions(model)
     _HOOK["applications"].append(app)
     rep["applications"] = list(_HOOK["applications"])
     rep["applied"] = "installed"
     pk = cl["package"]
-    rep["levers_applied"], rep["levers_fallback"], rep["fallback_reasons"] = cl["levers_applied"], cl["levers_fallback"], cl["fallback_reasons"]
-    rep["package_levers_applied"], rep["package_levers_fallback"], rep["levers_skipped"] = pk["applied"], pk["fallback"], pk["skipped"]
+    rep["levers_applied"], rep["levers_fallback"], rep["fallback_reasons"] = (
+        cl["levers_applied"],
+        cl["levers_fallback"],
+        cl["fallback_reasons"],
+    )
+    rep["package_levers_applied"], rep["package_levers_fallback"], rep["levers_skipped"] = (
+        pk["applied"],
+        pk["fallback"],
+        pk["skipped"],
+    )
     rep["partial"] = bool(cl["levers_fallback"] or pk["fallback"])
-    _report.log_applied(app)
-    if rep["partial"]:                                                                      # a mode is all of its levers: a lever that could not run (named above, fallbacks=) makes the mode refuse by name — ActivationError, NOT ACTIVE on every route (the hook wrapper)
+    if rep["partial"] or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        _report.log_applied(app)
+    else:
+        _report.log(f"Running with --mode {rep.get('mode')}.")
+    # Skip the guard if user code replaced the sampler after the first model load.
+    if cl["levers_fallback"] == ["h1"] and app["index"] > 1 and not rep.get("apply_failed"):
+        host.went_without("sampler", "your script's code", "customised: a script has replaced the kit's sampler")
+        return app
+    if cl["levers_fallback"] or {*pk["fallback"]} - SPARE:  # The sampler's patches only work together.
         rep["apply_failed"] = True
         reasons = {k: v for k, v in cl["fallback_reasons"].items() if k in cl["levers_fallback"]}
         reasons.update({k: v for k, v in pk["reasons"].items() if k in pk["fallback"]})
         rep["partial_reasons"] = dict(reasons)
-        raise ActivationError(f"lever application incomplete: {reasons}")
+        raise ActivationError(f"some optimizations could not be applied: {reasons}")
+    for lever in pk["fallback"]:
+        host.went_without(lever, guard.UPSTREAMS, pk["reasons"][lever])
+    if "tf32" in pk["applied"] and not host._ALONE:
+        rep["tf32_within_the_model"] = True
+        _precision.within_the_model()
+    guard.apply()
     return app
 
-
-# ----------------------------------------------------------------------------------------------------------------- reports
 
 def _cc_string(g: dict) -> Optional[str]:
     cc = g.get("cc")
@@ -386,44 +453,57 @@ def _cc_string(g: dict) -> Optional[str]:
 
 
 def environment_notes(base: dict) -> list:
-    """The environment facts the activation line NAMES (``notes=``) and never refuses on: a GPU class outside `MEASURED_CC`, a torch build other
-    than the tested stack's (`stock/PINS.json` pinned_stack), a target-GPU word that does not match the visible card, TF32 library overrides in the
-    environment."""
+    """Return warnings about the environment that do not block activation."""
     notes = []
     g = base["gpu"]
     cc = _cc_string(g)
     if g.get("name") and cc is not None and cc not in MEASURED_CC:
-        notes.append(f"GPU {g['name']} (sm{cc.replace('.', '')}) is outside the measured classes (sm80, sm90): the levers engage, numerics and speed are unmeasured on it")
-    want = ((base.get("pinned_stack") or {}).get("torch"))
+        notes.append(
+            f"GPU {g['name']} (sm{cc.replace('.', '')}) is not one of the tested GPU types (sm80, sm90): "
+            "accuracy and speed have not been measured on it"
+        )
+    want = (base.get("pinned_stack") or {}).get("torch")
     if want and g.get("torch") and g["torch"] != want:
-        notes.append(f"torch {g['torch']} differs from the pinned {want} (stock/PINS.json)")
+        notes.append(f"torch {g['torch']} differs from the expected version {want} (stock/PINS.json)")
     if base["target_gpu"] and g.get("name") and base["target_gpu"].lower() not in g["name"].lower():
         notes.append(f"{ENV_TARGET_GPU}={base['target_gpu']} but the visible GPU is {g['name']}")
     tf32_env = _precision.override_words()
     if tf32_env:
-        notes.append(f"TF32 library override in the environment ({tf32_env}): torch folds it into its matmul switch; the KERNELS and LEVER tf32 lines print the live value")
+        notes.append(
+            f"TF32 override set in the environment ({tf32_env}), set MODEL_OPT_VERBOSE=1 to see the value in effect"
+        )
     return notes
 
 
 def _base(mode: str, trigger: Optional[str]) -> dict:
-    base = {"active": False, "mode": mode, "trigger": trigger, "package_version": package_version(), "upstream": upstream_versions(),
-            "gpu": gpu_probe(), "core_pin": core_pin_facts(), "kit": kit_status(), "tree_home": tree_home(), "kit_home": kit_home(),
-            "target_gpu": os.environ.get(ENV_TARGET_GPU), "pinned_stack": _pinned_stack(), "notes": [], "applications": []}
+    base = {
+        "active": False,
+        "mode": mode,
+        "trigger": trigger,
+        "package_version": package_version(),
+        "upstream": upstream_versions(),
+        "gpu": gpu_probe(),
+        "core_pin": core_pin_facts(),
+        "kit": kit_status(),
+        "tree_home": tree_home(),
+        "kit_home": kit_home(),
+        "target_gpu": os.environ.get(ENV_TARGET_GPU),
+        "pinned_stack": _pinned_stack(),
+        "notes": [],
+        "applications": [],
+    }
     base["notes"] = environment_notes(base)
     return base
 
 
 def _pinned_stack() -> dict:
-    """The tested stack of stock/PINS.json (`pinned_stack.pinned`: torch 2.3.1+cu121, cuda, triton, …; the block `check`'s PINS line compares the
-    running stack with, stock/check_pins.stack_report) — {} when the file is unreadable."""
     try:
         return dict(((read_pins() or {}).get("pinned_stack") or {}).get("pinned") or {})
-    except (OSError, ValueError, AttributeError, TypeError):                          # no PINS file / unreadable JSON: nothing to compare, no note (the kit-files gate names a broken tree)
+    except (OSError, ValueError, AttributeError, TypeError):
         return {}
 
 
 def pins_line(rep: dict) -> str:
-    """The `check` verb's one PINS line from `pins_report`: ``PINS pinned=1 stack=<status>`` or ``PINS pinned=0 differs=<the check_pins sentences>``."""
     stack = rep.get("stack") or {}
     words = f"pinned={int(bool(rep.get('pinned')))} stack={stack.get('status', 'unknown')}"
     if stack and not stack.get("equal", True):
@@ -434,29 +514,28 @@ def pins_line(rep: dict) -> str:
 
 
 def precision_check() -> dict:
-    """The numerics policy planned by the applied lever set (TF32 iff `tf32` was applied, else STOCK), against the live switches re-read NOW."""
     rep = _REPORT or {}
     planned = _precision.policy_of(rep.get("mode") or "exact", rep.get("package_levers_applied") or [])
     return _precision.exit_check(planned)
 
 
 def precision_gate() -> list:
-    """Problem sentences (empty = pass): the live numerics switches disagree with the plan at exit — the design verb exits NOT ACTIVE by name."""
+    """Return problems if the applied TF32 settings are not in effect at exit."""
     return _precision.exit_problems(precision_check())
 
 
 def runtime_census() -> dict:
-    """The run-time counters of the applied package levers that keep some (sizeceil.RUNTIME_CENSUS): {lever: {...}} — the manifest's `package_census`."""
     from . import sizeceil
+
     rep = _REPORT or {}
     applied = list(rep.get("package_levers_applied") or [])
     return {n: sizeceil.RUNTIME_CENSUS[n]() for n in applied if n in sizeceil.RUNTIME_CENSUS}
 
 
 def runtime_gate() -> list:
-    """The problem sentences of the applied package levers whose activation evidence completes at run time (sizeceil.RUNTIME_GATES; empty =
-    pass): a lever that served nothing, or fell back where no fallback is expected, makes the design verb exit NOT ACTIVE by name."""
+    """Return any problems found by the applied optimizations' runtime checks."""
     from . import sizeceil
+
     rep = _REPORT or {}
     out = []
     for n in rep.get("package_levers_applied") or []:
@@ -466,50 +545,52 @@ def runtime_gate() -> list:
 
 
 def lever_lines() -> list:
-    """The LEVER lines of the package's tolerance-class levers (tf32, sdedup) for the EXIT census: on / skipped / off per the active mode."""
     from . import sdedup as _sdedup
+
     rep = _REPORT or {}
     planned = list(rep.get("package_levers") or [])
     fields = {}
     for app in rep.get("applications") or []:
         for k, v in ((app.get("package") or {}).get("fields") or {}).items():
             if k.startswith("tf32_"):
-                fields[k[len("tf32_"):]] = v
+                fields[k[len("tf32_") :]] = v
     return [_precision.lever_line(TAG, fields, "tf32" in planned), _sdedup.lever_line(TAG, "sdedup" in planned)]
 
 
 def sampler_prepares() -> Optional[int]:
-    """How many `sample_diffusion` calls went through the installed hoist in this process — the carried lever module's own `prepare_cache`
-    count (`pxd_xattempt.hoist.stats()["prepares"]`); None when the module never loaded or its counters are unreadable."""
+    """Return how many times `hoist.prepare_cache` has run, or None if unknown."""
     mod = sys.modules.get(LEVER_MODULE)
     if mod is None:
         return None
     try:
         return int((mod.stats() or {}).get("prepares") or 0)
-    except Exception:  # noqa: BLE001 — unreadable counters: not a number, never a guess
+    except Exception:  # noqa: BLE001
         return None
 
 
 def exit_census(produced: Optional[int] = None) -> dict:
-    """The active mode's end-of-run evidence — the ONE producer for every route (the design verb after its run; `exit_verdict` at interpreter
-    exit on the PXDESIGN_OPT route): ``{"problems": [...], "precision": {...}, "package_census": {...}, "prepares": n}``. A problem sentence
-    (empty list = the mode did its work) names a planned lever that did not do it: an applied package lever whose run-time evidence disagrees
-    with its plan (`runtime_gate`: sdedup served nothing or fell back; `precision`: TF32 not live at exit), the hook that never ran (no
-    `InferenceRunner.load_checkpoint` call: no lever applied), and — when the caller knows designs were written this run (``produced`` > 0,
-    the design verb's file census) — a hoist that was installed and never prepared (prepares=0: no sampling call went through the levers, so
-    those designs are not the mode's). The precision record and the package levers' run-time counters ride along for the manifest. Calling it
-    marks the report ``exit_judged``: the caller owns the process's exit code and the PXDESIGN_OPT exit verdict stands down."""
+    """Check at the end of a run that the mode's optimizations took effect.
+
+    Calling this skips the atexit check, leaving the exit code to the caller.
+    """
     rep = _REPORT or {}
     problems, precision_rec, census, prepares = [], None, {}, sampler_prepares()
-    if rep.get("active") and rep.get("mode") not in (None, "off"):
+    if rep.get("active") and rep.get("mode") not in (None, "off") and rep.get("applied") != "guards":
         problems += runtime_gate()
         precision_rec = precision_check()
-        problems += _precision.exit_problems(precision_rec)
+        changed = [] if rep.get("tf32_within_the_model") else _precision.exit_problems(precision_rec)
+        if changed and precision_rec.get("precision_live", "").startswith("highest/"):
+            host.went_without("tf32", "full precision", "other code turned TF32 off during the run")
+        else:
+            problems += changed
         census = runtime_census()
         if not rep.get("applications"):
             problems.append(HOOK_NEVER_RAN)
-        elif produced and not prepares:
-            problems.append(f"hoist: {produced} design(s) written this run but no sample_diffusion call went through the installed levers (prepares={prepares})")
+        elif produced and not prepares and "sampler" not in host._LOST:
+            problems.append(
+                f"hoist: {produced} design(s) were written, but no sample_diffusion call used the "
+                f"optimizations (prepares={prepares})"
+            )
     if _REPORT is not None:
         _REPORT["exit_judged"] = True
         _REPORT["exit_problems"] = list(problems)
@@ -517,50 +598,54 @@ def exit_census(produced: Optional[int] = None) -> dict:
 
 
 def _model_built() -> bool:
-    """A ProtenixDesign was constructed in this process since activation (opt_core.instances: the constructor wrap's total ``built``, or the
-    live count where the class could only be gc-scanned) — the program built the model, so a hook that never ran left it without the levers."""
     ic = _instances.instance_check(MODEL_MODULE, MODEL_CLASS)
     return int(ic.get("built") or 0) > 0 or int(ic.get("n") or 0) > 0
 
 
-_ENV_ROUTE_EXIT = f"PXDESIGN_OPT route: exit {_report.EXIT_NOT_ACTIVE} (PXDESIGN_OPT=off runs stock)"
+_ENV_ROUTE_EXIT = f"exiting with code {_report.EXIT_NOT_ACTIVE}. Set PXDESIGN_OPT=off to run the original PXDesign."
 
 
 def exit_verdict() -> Optional[int]:
-    """The PXDESIGN_OPT route's end-of-process rule (upstream's own program: no verb of the kit above it to price the exit census). Read at
-    interpreter exit: nothing to judge (None) when no kit mode is active, when a verb already judged the exit (`exit_census` ran), or when nothing
-    of the model ran in this process — no lever application and no ProtenixDesign built (a help text, an input check: the plan line stands
-    unexercised and the EXIT tally names it). Otherwise the exit census is read; a problem sentence prints ``NOT ACTIVE: lever run-time census: …``
-    and the code to force is EXIT_NOT_ACTIVE. No opt-out on this route (PXDESIGN_OPT=off runs stock)."""
+    """Return a nonzero exit code if the end-of-run check fails, else None."""
     rep = _REPORT
     if not rep or not rep.get("active") or rep.get("mode") in (None, "off") or rep.get("exit_judged"):
         return None
-    if not rep.get("applications") and not _model_built():
-        return None
-    problems = exit_census()["problems"]
+    only_slower = _HOOK["own"] and LEVER_MODULE not in sys.modules
+    problems = exit_census()["problems"] if rep.get("applications") or _model_built() and not only_slower else []
     if not problems:
+        lost = host._LOST if host._ALONE else host.LAYERNORM in host._LOST
+        fell_back = not rep.get("applications") or rep.get("package_levers_fallback") or lost
+        if fell_back and host._FAILED:  # Upstream exits 0 even when a task fails.
+            _report.log(
+                f"ERROR: {len(host._FAILED)} task(s) failed in this run, which had lost speed-ups. The first "
+                f"error: {host._FAILED[0]}"
+            )
+            return _report.EXIT_FAIL
         return None
-    _report.log("NOT ACTIVE: lever run-time census: " + "; ".join(problems) + f" — {_ENV_ROUTE_EXIT}")
+    _report.log("NOT ACTIVE: optimization runtime check failed: " + "; ".join(problems) + f" — {_ENV_ROUTE_EXIT}")
     return _report.EXIT_NOT_ACTIVE
 
 
 def _exit_verdict_hook() -> None:
-    """atexit: force the verdict's code through the core's forced exit (upstream's logging handlers shut down, the EXIT tally and LEVER lines not
-    yet printed print first, streams flushed, then ``os._exit`` — the interpreter's own status cannot be changed from an exit hook any other
-    way). Fail-closed: a verdict that cannot be read is named and priced EXIT_NOT_ACTIVE, never a pass."""
+    """Exit with an error code if the end-of-run check fails.
+
+    Uses os._exit, since an atexit hook cannot otherwise change the status.
+    """
     try:
         code = exit_verdict()
-    except Exception as e:  # noqa: BLE001 — fail-closed at interpreter exit: named, exit 3
-        _report.log(f"NOT ACTIVE: exit census unreadable at interpreter exit: {e!r} — {_ENV_ROUTE_EXIT}")
+    except Exception as e:  # noqa: BLE001
+        _report.log(f"NOT ACTIVE: failed to check the optimizations at the end of the run ({e!r}), {_ENV_ROUTE_EXIT}")
         code = _report.EXIT_NOT_ACTIVE
     if code is not None:
-        logging.shutdown()                                   # upstream's log handlers flushed and closed: os._exit skips logging's own exit hook
+        logging.shutdown()  # os._exit skips logging's own cleanup.
         _core_report.forced_exit(code)
 
 
 def register_exit_verdict() -> bool:
-    """Register the PXDESIGN_OPT route's exit verdict with atexit, once per process; True when registered now. Registered AFTER the EXIT tally
-    (`activate`), so it runs BEFORE it: the NOT ACTIVE line, then the tally, then the forced status."""
+    """Register the exit check with atexit once per process.
+
+    Call after `register_exit_tally` so that the check runs before the exit summary.
+    """
     if _VERDICT["registered"]:
         return False
     atexit.register(_exit_verdict_hook)
@@ -577,82 +662,144 @@ def status() -> dict:
 def _disarm_autoload() -> None:
     try:
         from . import _autoload
+
         _autoload.disarm()
     except Exception:  # noqa: BLE001
         return
 
 
+def _resolve(mode: str, base: dict):
+    res = resolve(mode)
+    if base.get("without_levers"):
+        res.levers, res.package_levers, res.env = (), (), {}
+    return res
+
+
 def _dry_run(mode: str, trigger: Optional[str], strict: bool) -> dict:
     base = _base(mode, trigger)
     base["dry_run"] = True
-    res = resolve(mode)
     if mode == "off":
-        rep = dict(base, levers_planned=[], package_levers=[], env={}, tier="stock", reason="dry run: mode off is stock; nothing would be applied")
-        _report.log_activation(rep); rep["logged"] = True
+        rep = dict(
+            base,
+            levers_planned=[],
+            package_levers=[],
+            env={},
+            tier="stock",
+            reason="dry run: mode off runs the original code, no optimizations would be applied",
+        )
+        _report.log_activation(rep)
+        rep["logged"] = True
         return rep
     would_refuse = _stack_gates(base) or _stock_gate(base) or instance_check() or kit_levers_applied()
-    rep = dict(base, levers_planned=res.levers_planned, package_levers=list(res.package_levers), tier=res.tier, env=dict(res.env), unset=res.dropped,
-               notes=base["notes"] + res.notes, precision_policy=_precision.policy_of(mode, res.package_levers).name,
-               would_refuse=would_refuse, reason=("dry run: resolved; activation would refuse: " + would_refuse) if would_refuse else "dry run: resolved and gated, nothing applied")
-    _report.log_activation(rep); rep["logged"] = True
+    res = _resolve(mode, base)
+    rep = dict(
+        base,
+        levers_planned=res.levers_planned,
+        package_levers=list(res.package_levers),
+        tier=res.tier,
+        env=dict(res.env),
+        unset=res.dropped,
+        notes=base["notes"] + res.notes,
+        precision_policy=_precision.policy_of(mode, res.package_levers).name,
+        would_refuse=would_refuse,
+        reason=("dry run: resolved, but activation would fail: " + would_refuse)
+        if would_refuse
+        else "dry run: mode resolved and checked, nothing applied",
+    )
+    _report.log_activation(rep)
+    rep["logged"] = True
     if strict and would_refuse:
         raise ActivationError(would_refuse)
     return rep
 
 
 def activate(mode: str, strict: bool = False, trigger: Optional[str] = None, dry_run: bool = False) -> dict:
-    """Apply a mode once per process (idempotent). Returns the activation report; `strict` raises ActivationError when not active;
-    `dry_run` resolves, gates and reports (report["dry_run"] = True) without exporting or applying anything."""
+    """Activate a mode once per process and return the activation report.
+
+    `dry_run` checks and reports without applying anything.
+    """
     global _REPORT
-    mode = check_mode(mode)                                                                # exactly modes.MODES; any other name raises ValueError with the table's one sentence (modes.unknown_message)
+    mode = check_mode(mode)
     if dry_run:
         return _dry_run(mode, trigger, strict)
-    _disarm_autoload()                                                                      # an explicit call wins over the PXDESIGN_OPT route
+    _disarm_autoload()
     if _REPORT is not None and (_REPORT.get("active") or _REPORT.get("apply_failed") or _REPORT.get("mode") == "off"):
         if _REPORT.get("mode") == mode:
-            return dict(_REPORT)                                                           # idempotent
-        reason = f"already active as mode={_REPORT.get('mode')}; the lever patches process-wide and is applied once per process (restart to change mode)"
+            return dict(_REPORT)
+        reason = f"already active with mode={_REPORT.get('mode')}, restart the process to change the mode"
         if strict:
             raise ActivationError(reason)
         return dict(_REPORT, active=False, refused=True, requested={"mode": mode}, reason=reason)
     base = _base(mode, trigger)
     if mode == "off":
-        rep = dict(base, active=False, levers_planned=[], levers_applied=[], package_levers=[], env={}, tier="stock", reason="mode off: stock, nothing applied")
+        rep = dict(
+            base,
+            active=False,
+            levers_planned=[],
+            levers_applied=[],
+            package_levers=[],
+            env={},
+            tier="stock",
+            reason="mode off: running the original code, no optimizations applied",
+        )
         _REPORT = rep
-        _report.log_activation(rep); rep["logged"] = True
+        _report.log_activation(rep)
+        rep["logged"] = True
         return dict(rep)
     why = _stack_gates(base) or _stock_gate(base) or instance_check() or kit_levers_applied()
     if why:
         rep = dict(base, reason=why)
-        _report.log_activation(rep); rep["logged"] = True
+        _report.log_activation(rep)
+        rep["logged"] = True
         if strict:
             raise ActivationError(why)
         return rep
-    res = resolve(mode)
-    for k in res.dropped:                                                                  # the table decides; caller switches are dropped
+    res = _resolve(mode, base)
+    for k in res.dropped:  # The mode's settings override user-set environment variables.
         os.environ.pop(k, None)
     for k, v in res.env.items():
         os.environ[k] = v
-    _report.register_exit_tally()                                                          # before the kit module is imported
-    if trigger:
-        register_exit_verdict()                                                            # the PXDESIGN_OPT route: upstream's program owns the process, the verdict prices the exit census at its end (after the tally in atexit's LIFO: printed before it)
+    _report.register_exit_tally()
+    if trigger or strict and base.get("without_levers"):
+        register_exit_verdict()  # Run the end-of-run check at interpreter exit.
+    if trigger and host.is_upstreams_infer():
+        host.design_process()
+    if NORM_MODULE not in sys.modules:  # Protenix chooses its LayerNorm when this module is imported.
+        sys.meta_path.insert(0, _ModuleFinder(NORM_MODULE, guard.fix_layer_norm, host.load_fast_layernorm))
     counter = register_instance_counter()
     how = arm_hook()
-    rep = dict(base, active=True, levers_planned=res.levers_planned, package_levers=list(res.package_levers), tier=res.tier,
-               levers_applied=[], levers_fallback=[], levers_skipped=[], partial=False, env=dict(res.env), unset=res.dropped, notes=base["notes"] + res.notes, applied="deferred",
-               hook=how, instance_counter=counter, kit_defaults=kit_switch_defaults(kit_home()), precision_policy=_precision.policy_of(mode, res.package_levers).name)
+    rep = dict(
+        base,
+        active=True,
+        levers_planned=res.levers_planned,
+        package_levers=list(res.package_levers),
+        tier=res.tier,
+        levers_applied=[],
+        levers_fallback=[],
+        levers_skipped=[],
+        partial=False,
+        env=dict(res.env),
+        unset=res.dropped,
+        notes=base["notes"] + res.notes,
+        applied="deferred",
+        hook=how,
+        instance_counter=counter,
+        kit_defaults=kit_switch_defaults(kit_home()),
+        precision_policy=_precision.policy_of(mode, res.package_levers).name,
+    )
     _REPORT = rep
-    _report.log_activation(rep); rep["logged"] = True
+    _report.log_activation(rep)
+    rep["logged"] = True
     return dict(rep)
 
 
 def reset_for_tests() -> None:
-    """Forget the activation state (tests only; a real process activates once)."""
     global _REPORT
     _REPORT = None
-    _HOOK.update(armed=False, wrapped=False, finder=None, applications=[])
-    _instances._COUNTERS.clear()
+    _HOOK.update(armed=False, wrapped=False, own=False, finder=None, applications=[])
+    _instances._COUNTERS.clear(), host._LOST.clear(), host._ALONE.clear(), host._FAILED.clear()
     from . import sdedup as _sdedup
+
     _sdedup.reset_for_tests()
     for f in list(sys.meta_path):
         if isinstance(f, (_ModuleFinder, _instances._ClassFinder)):

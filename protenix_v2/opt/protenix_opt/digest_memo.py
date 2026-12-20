@@ -1,16 +1,10 @@
-"""On-disk memo of weights sha256 digests (kit-local module).
+"""On-disk cache of SHA-256 digests of weight files, keyed by path and stat fields."""
 
-A file is the pinned one or not by digest only. The memo maps a file's
-(realpath, st_size, st_mtime_ns, st_ino) to the sha256 computed from the
-file's full contents; those stat fields select a memo entry, they never
-decide a match. An entry is written only after a full sha256 completes,
-atomically (temporary file + os.replace). `check` passes refresh=True: the
-file is hashed afresh and its entry rewritten. `--mode big --n_gpu P`:
-the launching process digests once, before the ranks start.
-"""
+import functools
 import hashlib
 import json
 import os
+import sys
 import time
 
 MEMO_NAME = "weights_digests.json"
@@ -25,10 +19,17 @@ def sha256_file(path, chunk=CHUNK):
     return h.hexdigest()
 
 
+def real_path(path):
+    from opt_core import weights_folder  # Deferred so the kit can check opt_core's version first.
+
+    return weights_folder.real(path)
+
+
 def stat_key(path):
-    real = os.path.realpath(path)
+    real = real_path(path)
     st = os.stat(real)
-    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino])
+    # Inode and ctime catch replaced files.
+    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns])
 
 
 def _load(memo_path):
@@ -48,18 +49,38 @@ def _store(memo_path, table):
     os.replace(tmp, memo_path)
 
 
-def digest(path, memo_dir, refresh=False, hasher=sha256_file):
-    """Return (sha256_hex, cached_utc).
+@functools.cache
+def _note_earlier(memo_dir):
+    print(
+        f"NOTE: using weight checksums that an earlier release cached in {memo_dir}, which can miss a replaced file. "
+        "To renew them, run the same command once while that directory is writable",
+        file=sys.stderr,
+    )
 
-    cached_utc is None when the digest was computed by this call (refresh=True,
-    or no entry for the file's stat key); otherwise the UTC time at which the
-    memoised digest was computed. A hasher exception propagates and nothing
-    is written.
-    """
+
+def _cached(key, memo_dir):
+    """Return the entry for `key`, or possibly one without ctime cached after the file last changed."""
+    table = _load(os.path.join(memo_dir, MEMO_NAME))
+    *fields, ctime_ns = json.loads(key)
+    earlier = json.dumps(fields)
+    # Only use an old entry keyed without ctime if the cache is read-only and the file has no ctime-keyed entry.
+    if os.access(memo_dir, os.W_OK) or any(k.startswith(earlier[:-1] + ",") for k in table):
+        return table.get(key)
+    entry = table.get(earlier)
+    if isinstance(entry, dict) and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ctime_ns // 10**9)) < str(
+        entry.get("utc") or ""
+    ):
+        _note_earlier(memo_dir)
+        return entry
+    return None
+
+
+def digest(path, memo_dir, refresh=False, hasher=sha256_file):
+    """Return (hexdigest, cached_utc), with cached_utc None if just hashed."""
     key = stat_key(path)
     memo_path = os.path.join(memo_dir, MEMO_NAME)
     if not refresh:
-        entry = _load(memo_path).get(key)
+        entry = _cached(key, memo_dir)
         if isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64:
             return entry["sha256"], entry.get("utc") or "unknown-time"
     hexdigest = hasher(os.path.realpath(path))
@@ -73,5 +94,5 @@ def digest(path, memo_dir, refresh=False, hasher=sha256_file):
 
 
 def word(state, cached_utc):
-    """state ('pinned' | 'unknown' | the kit's own word) + ' (cached digest <utc>)' when served from the memo."""
+    """Append the cache time to `state` if the digest came from the cache."""
     return state if cached_utc is None else "%s (cached digest %s)" % (state, cached_utc)

@@ -1,6 +1,5 @@
-"""The `loader_workers` cell (exact class): the predict DataLoader's worker count is capped at the query set's item count — max(1, min(items,
-configured)), never 0, never above the configured count; training / validation loaders untouched; `_CAP=none` keeps the engine's count on
-every loader, by name. Stub engine: a DataModule class with the engine's method names (no torch, no openfold3)."""
+"""Test capping the predict DataLoader's worker count at the number of query items."""
+
 import enum
 import sys
 import types
@@ -48,16 +47,21 @@ def bound(monkeypatch):
     except Exception:
         pass
     L.configure(**prev)
-    L.STATE.clear(); L.STATE.update(saved)
+    L.STATE.clear()
+    L.STATE.update(saved)
 
 
 def test_plan_is_min_items_configured_floored_at_one():
     assert [L.plan(i, 10) for i in (0, 1, 3, 10, 12)] == [1, 1, 3, 10, 10]
-    assert L.plan(5, 0) == 0 and L.plan(1, 1) == 1                                            # 0 configured: in-process featurisation, as configured
+    assert L.plan(5, 0) == 0 and L.plan(1, 1) == 1  # Zero workers means in-process loading.
 
 
 def test_the_cell_binds_this_kits_switch_names():
-    assert cell.ENV == "OPENFOLD3_OB0_OPT_LOADER_WORKERS" and cell.ENV_CAP == "OPENFOLD3_OB0_OPT_LOADER_WORKERS_CAP" and cell.STATE is L.STATE
+    assert (
+        cell.ENV == "OPENFOLD3_OB0_OPT_LOADER_WORKERS"
+        and cell.ENV_CAP == "OPENFOLD3_OB0_OPT_LOADER_WORKERS_CAP"
+        and cell.STATE is L.STATE
+    )
     assert L.M_DATA == "openfold3.core.data.framework.data_module" and L.PREFIX == "[openfold3_ob0-opt/loader_workers]"
 
 
@@ -65,15 +69,18 @@ def test_predict_loader_capped_train_loader_untouched_count_restored(bound):
     st = L.install({"OPENFOLD3_OB0_OPT_LOADER_WORKERS": "1"})
     assert st["state"] == "on" and st["cap"] == "items"
     dm = bound.DataModule(workers=10, items=1)
-    assert dm.predict_dataloader()["num_workers"] == 1 and dm.num_workers == 10               # capped for the loader, the module's setting restored
-    assert dm.generate_dataloader(_Mode.train)["num_workers"] == 10                          # training: the engine's count
+    assert dm.predict_dataloader()["num_workers"] == 1 and dm.num_workers == 10
+    # Training loaders keep the configured worker count.
+    assert dm.generate_dataloader(_Mode.train)["num_workers"] == 10
     dm3 = bound.DataModule(workers=10, items=3)
     assert dm3.predict_dataloader()["num_workers"] == 3
     dm12 = bound.DataModule(workers=10, items=12)
     assert dm12.predict_dataloader()["num_workers"] == 10
     line = L.census_line()
-    assert " LEVER name=loader_workers state=on cap=items loaders=3 configured=10,10,10 used=1,3,10 items=1,3,12" in line, line
-    assert L.install({"OPENFOLD3_OB0_OPT_LOADER_WORKERS": "1"}) is st                              # idempotent
+    assert (
+        " LEVER name=loader_workers state=on cap=items loaders=3 configured=10,10,10 used=1,3,10 items=1,3,12" in line
+    ), line
+    assert L.install({"OPENFOLD3_OB0_OPT_LOADER_WORKERS": "1"}) is st
     assert getattr(bound.DataModule.generate_dataloader, "_of3opt_loader_workers", False)
 
 

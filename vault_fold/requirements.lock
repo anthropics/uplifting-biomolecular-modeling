@@ -1,0 +1,4 @@
+# Pinned versions for running build.py and score.py outside a kit, on Python 3.11.
+gemmi==0.7.5
+numpy==2.4.6
+scipy==1.17.1

@@ -1,13 +1,6 @@
-# openfold3_ob0/environment/requirements.lock — the pinned Python stack of the tested environment: `python -m pip freeze --all` of that
-# environment less the interpreter's bundled pip 23.2.1, the kit itself and its shared core (installed editable by `run.sh install`).
-# Python 3.11.5 (python-build-standalone 20230826), x86_64 Linux, wheels from PyPI; torch 2.10.0 here is the +cu128 build PyPI serves for Linux.
-# 115 lines: the 113 pins of the stack (stock/PINS.json `pinned_stack` names this file) plus setuptools and wheel, the two build tools the editable
-# installs use.
-# Install: environment/Dockerfile (the tested route) or README.md 'Setup' route C = the block in STOCK.md 'Stack' — `pip install --no-deps -r` on every line except two that the
-# same file installs differently: `openfold3` comes from the wheel in stock/ (the pinned upstream, --no-deps), and `deepspeed` is built from
-# its PyPI source distribution with the DS4Sci evoformer-attention op compiled ahead of time for compute capability 9.0 (DS_BUILD_EVOFORMER_ATTN=1;
-# the Dockerfile's command line is the reference), so that upstream's `use_deepspeed_evo_attention: true` setting is a working kernel in this
-# environment rather than an unbuilt op.
+# Pinned Python 3.11 packages for the OpenFold3 kit.
+# cuBLAS is pinned newer than torch asks for, so install with --no-deps.
+# `openfold3` is installed separately and `deepspeed` is built from source (see the Dockerfile).
 absl-py==2.4.0
 aiohappyeyeballs==2.6.2
 aiohttp==3.14.1
@@ -21,7 +14,7 @@ biotite==1.6.0
 biotraj==1.2.2
 boto3==1.43.37
 botocore==1.43.37
-certifi==2026.6.17
+certifi==2026.10.18
 charset-normalizer==3.4.7
 click==8.4.2
 colorama==0.4.6
@@ -62,7 +55,7 @@ multidict==6.7.1
 networkx==3.6.1
 ninja==1.13.0
 numpy==2.4.6
-nvidia-cublas-cu12==12.8.4.1
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cupti-cu12==12.8.90
 nvidia-cuda-nvrtc-cu12==12.8.93
 nvidia-cuda-runtime-cu12==12.8.90
@@ -97,7 +90,7 @@ pydantic_core==2.46.4
 pydot==4.0.1
 pyparsing==3.3.2
 python-dateutil==2.9.0.post0
-pytorch-lightning==2.6.5
+pytorch-lightning==2.6.6
 PyYAML==6.0.3
 rdkit==2025.9.3
 requests==2.34.2

@@ -1,11 +1,12 @@
-"""protenix_fpf_ditfast._plumbing — shared bits: refusal type, stderr prefix, DiffusionModule lookup, per-process EXIT census."""
+"""Shared helpers for protenix_fpf_ditfast."""
+
 import os, sys, json, atexit
 
 PREFIX = "[protenix_fpf_ditfast]"
 
 
 class LeverRefused(RuntimeError):
-    """Raised BY NAME when a lever cannot engage on this model / card / environment. The kit hook turns it into exit 3; nothing falls back."""
+    """Raised when an optimization cannot be enabled for this model or environment."""
 
 
 def say(*a):
@@ -25,9 +26,6 @@ _EXITS = {}
 
 
 def register_exit(name, fn):
-    """fn() -> dict printed as `[protenix_fpf_ditfast] EXIT <name> {...}` at interpreter exit (and appended to $PTX_LEVER_REPORT as one JSON line).
-    Counts are Python-level calls: inside the sampler graph a stack forward is entered at the eager record step and at capture; replays do not
-    re-enter Python (the graphed sampler's own stats count those)."""
     if not _EXITS:
         atexit.register(_print_exits)
     _EXITS[name] = fn
@@ -40,9 +38,10 @@ def exits() -> dict:
 def _print_exits():
     for name, fn in _EXITS.items():
         try:
-            say(f"EXIT {name} " + json.dumps(fn(), default=str))
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                say(f"EXIT {name} " + json.dumps(fn(), default=str))
         except Exception as e:  # pragma: no cover
-            say(f"EXIT {name} census failed: {e!r}")
+            say(f"EXIT {name} failed to report statistics: {e!r}")
     p = os.environ.get("PTX_LEVER_REPORT", "")
     if p:
         try:

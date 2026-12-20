@@ -1,0 +1,64 @@
+/* TM-align: sequence-independent structure alignment of monomer proteins by
+ * TM-score superposition. Please report issues to yangzhanglab@umich.edu
+ * 
+ * References to cite:
+ * Y Zhang, J Skolnick. Nucl Acids Res 33, 2302-9 (2005)
+ *
+ * DISCLAIMER:
+ *  Permission to use, copy, modify, and distribute the Software for any
+ *  purpose, with or without fee, is hereby granted, provided that the
+ *  notices on the head, the reference information, and this copyright
+ *  notice appear in all copies or substantial portions of the Software.
+ *  It is provided "as is" without express or implied warranty.
+ *
+ * ==========================
+ * How to install the program
+ * ==========================
+ * The following command compiles the program in your Linux computer:
+ *
+ *     g++ -static -O3 -ffast-math -lm -o TMalign TMalign.cpp
+ *
+ * The '-static' flag should be removed on Mac OS, which does not support
+ * building static executables.
+ *
+ * ======================
+ * How to use the program
+ * ======================
+ * You can run the program without argument to obtain the document.
+ * Briefly, you can compare two structures by:
+ *
+ *     ./TMalign structure1.pdb structure2.pdb
+ *
+ * ==============
+ * Update history
+ * ==============
+ * 2012/01/24: A C/C++ code of TM-align was constructed by Jianyi Yang
+ * 2016/05/21: Several updates of this program were made by Jianji Wu:
+ *            (1) fixed several compiling bugs
+ *            (2) made I/O of C/C++ version consistent with the Fortran version
+ *            (3) added outputs including full-atom and ligand structures
+ *            (4) added options of '-i', '-I' and '-m'
+ * 2016/05/25: Fixed a bug on PDB file reading
+ * 2018/06/04: Several updates were made by Chengxin Zhang, including
+ *            (1) Fixed bug in reading PDB files with negative residue index,
+ *            (2) Implemented the fTM-align algorithm (by the '-fast' option)
+ *                as described in R Dong, S Pan, Z Peng, Y Zhang, J Yang
+ *                (2018) Nucleic acids research. gky430.
+ *            (3) Included option to perform TM-align against a whole 
+ *                folder of PDB files. A full list of options not available
+ *                in the Fortran version can be explored by TMalign -h
+ * 2018/07/27: Added the -byresi option for TM-score superposition without
+ *             re-alignment as in TMscore and TMscore -c
+ * 2018/08/07: Added the -dir option
+ * 2018/08/14: Added the -split option
+ * 2018/08/16: Added the -infmt1, -infmt2 options.
+ * 2019/01/07: Added support for PDBx/mmCIF format.
+ * 2019/02/09: Fixed asymmetric alignment bug.
+ * 2019/03/17: Added the -cp option for circular permutation
+ * 2019/07/23: Supported RasMol output by '-o' option
+ * 2019/07/24: Fixed bug on PyMOL format output by '-o' option with mmCIF input
+ * 2019/08/18: Fixed bug on RasMol format output file *_atm. Removed excessive
+ *             circular permutation alignment by -cp
+ * 2019/08/20: Clarified PyMOL syntax.
+ * 2019/08/22: Added four additional PyMOL scripts.
+ */

@@ -1,26 +1,15 @@
-"""infopt_graphs.protenix.fastln_stream — make Protenix's fast_layernorm CUDA extension stream-correct (capture-safe).
+"""Rebuild Protenix's fast LayerNorm extension to launch on the current CUDA stream.
 
-Background (Protenix 2.0.0, protenix/model/layer_norm/kernel/layer_norm_cuda_kernel.cu): every forward launch is written as
-    LayerNormForwardV2<T, V><<<grid, block>>>(...)
-i.e. WITHOUT a stream argument -> the kernel always runs on the LEGACY DEFAULT STREAM, whatever torch's current stream is.
-In stock eager inference torch's current stream IS the legacy default stream, so the stock path is correct.  Under CUDA-graph
-capture (which must run on a non-default stream) the launch is not recorded — the extension never checks the launch error —
-so a replayed graph reads LayerNorm outputs that were never written (=> NaN coordinates).  The
-same launches also race with any multi-stream use of the model.
-
-FIX (numerics-free): rebuild the SAME sources with `, 0, at::cuda::getCurrentCUDAStream()` added to every `<<<grid, block>>>`
-launch (forward and backward), with the SAME compiler flags Protenix uses (protenix/model/layer_norm/torch_ext_compile.py),
-into a process-local build directory, and swap the module object that `protenix.model.layer_norm.layer_norm` calls.  The kernel
-code, grid/block geometry, dtypes and epsilon are untouched; only the stream the kernel is enqueued on changes.
-`verify_bitwise()` checks the patched extension against the original on a set of shapes/dtypes (torch.equal on output, mean,
-invvar) — the kernel-level Tier-1 evidence (D39(1): bitwise).
-
-Usage:  from infopt_graphs.protenix.fastln_stream import install_stream_correct_fastln
-        rep = install_stream_correct_fastln()   # builds (~1-2 min first time; cached under build_dir), checks, swaps
-Disable: INFOPT_FASTLN_STREAM=0 (then capture of any region containing a fast LayerNorm produces NaN — do not do this).
+Upstream launches omit a stream, so they run on the legacy default stream and are not recorded under
+CUDA graph capture. Only the launch stream changes. Compiler flags follow
+protenix/model/layer_norm/torch_ext_compile.py.
 """
+
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
 import hashlib
 import os
 import re
@@ -34,13 +23,13 @@ _LAUNCH_RE = re.compile(r"<<<\s*([^<>]*?)\s*>>>\s*\(")
 
 
 def _patch_launch_sites(src: str) -> tuple[str, int]:
-    """Add `, 0, at::cuda::getCurrentCUDAStream()` to every launch that has only <grid, block> (2 args)."""
+    """Add the current CUDA stream to every `<<<grid, block>>>` launch."""
     n = 0
 
     def repl(m):
         nonlocal n
         args = m.group(1)
-        # count top-level commas (dim3(a, b) contains commas inside parentheses)
+        # Count top-level commas only, since dim3(a, b) contains commas.
         depth = 0
         top_commas = 0
         for ch in args:
@@ -50,7 +39,7 @@ def _patch_launch_sites(src: str) -> tuple[str, int]:
                 depth -= 1
             elif ch == "," and depth == 0:
                 top_commas += 1
-        if top_commas == 1:  # <<<grid, block>>>
+        if top_commas == 1:
             n += 1
             return f"<<<{args}, 0, at::cuda::getCurrentCUDAStream()>>>("
         return m.group(0)
@@ -80,26 +69,43 @@ def build_stream_correct_fastln(build_dir: str, verbose: bool = False) -> Dict[s
             text, n = _patch_launch_sites(text)
             rep["patched_launches"][fn] = n
         dst = os.path.join(build_dir, fn)
-        open(dst, "w").write(text)
+        # Skip unchanged files, since another process may be compiling them.
+        if not (os.path.isfile(dst) and open(dst).read() == text):
+            open(dst, "w").write(text)
         if fn.endswith((".cu", ".cpp")):
             srcs.append(dst)
-    rep["patched_source_sha256"] = {fn: hashlib.sha256(open(os.path.join(build_dir, fn), "rb").read()).hexdigest() for fn in rep["source_sha256"]}
+    rep["patched_source_sha256"] = {
+        fn: hashlib.sha256(open(os.path.join(build_dir, fn), "rb").read()).hexdigest() for fn in rep["source_sha256"]
+    }
     t0 = time.time()
-    mod = ptx_compile(name="fast_layer_norm_cuda_v2_stream", sources=srcs, extra_include_paths=[build_dir], build_directory=build_dir)
+    with open(os.path.join(build_dir, "building"), "a") as held:
+        with contextlib.suppress(OSError):  # Remove a stale lock from a killed build, or torch waits forever.
+            fcntl.lockf(held, fcntl.LOCK_EX), os.remove(os.path.join(build_dir, "lock"))
+        mod = ptx_compile(
+            name="fast_layer_norm_cuda_v2_stream",
+            sources=srcs,
+            extra_include_paths=[build_dir],
+            build_directory=build_dir,
+        )
     rep["build_s"] = round(time.time() - t0, 1)
     rep["module"] = mod
     return rep
 
 
+def _own_randn(device):
+    """Return `torch.randn` with a private seeded generator, leaving the global RNG untouched."""
+    return functools.partial(torch.randn, device=device, generator=torch.Generator(device).manual_seed(0))
+
+
 def verify_bitwise(orig, patched, device="cuda") -> Dict[str, Any]:
-    """The original extension vs the stream-correct rebuild on the current (legacy) stream: outputs must be bitwise equal."""
-    torch.manual_seed(0)
+    """Check that the rebuilt extension matches the original bit for bit."""
+    randn = _own_randn(device)
     cases = []
     for dtype in (torch.float32, torch.bfloat16, torch.float16):
         for rows, cols in ((1302, 128), (167, 384), (167 * 167, 128), (4096, 768), (33, 449), (7, 16), (1, 384)):
-            x = torch.randn(rows, cols, device=device, dtype=dtype) * 3
-            w = torch.randn(cols, device=device, dtype=dtype)
-            b = torch.randn(cols, device=device, dtype=dtype)
+            x = randn(rows, cols, dtype=dtype) * 3
+            w = randn(cols, dtype=dtype)
+            b = randn(cols, dtype=dtype)
             eps = 1e-5
             o1 = orig.forward_with_both_affine(x, (cols,), w, b, eps)
             o2 = patched.forward_with_both_affine(x, (cols,), w, b, eps)
@@ -109,65 +115,87 @@ def verify_bitwise(orig, patched, device="cuda") -> Dict[str, Any]:
             o4 = patched.forward_none_affine(x, (cols,), eps)
             torch.cuda.synchronize()
             eq2 = [bool(torch.equal(a, c)) for a, c in zip(o3, o4)]
-            cases.append({"dtype": str(dtype), "rows": rows, "cols": cols, "both_affine_equal": eq, "none_affine_equal": eq2,
-                          "finite": bool(torch.isfinite(o2[0]).all())})
+            cases.append(
+                {
+                    "dtype": str(dtype),
+                    "rows": rows,
+                    "cols": cols,
+                    "both_affine_equal": eq,
+                    "none_affine_equal": eq2,
+                    "finite": bool(torch.isfinite(o2[0]).all()),
+                }
+            )
     ok = all(all(c["both_affine_equal"]) and all(c["none_affine_equal"]) and c["finite"] for c in cases)
     return {"all_bitwise_equal": ok, "n_cases": len(cases), "cases": cases}
 
 
 def verify_side_stream(patched, device="cuda") -> Dict[str, Any]:
-    """On a side stream, the patched extension must give the same result as on the default stream (the original cannot:
-    it launches on the legacy stream regardless)."""
-    x = torch.randn(1302, 128, device=device) * 3
-    w = torch.randn(128, device=device); b = torch.randn(128, device=device)
+    """Check the patched extension on a side stream and under CUDA graph replay."""
+    randn = _own_randn(device)
+    x, w, b = randn(1302, 128) * 3, randn(128), randn(128)
     ref = patched.forward_with_both_affine(x, (128,), w, b, 1e-5)[0].clone()
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
-        y = x * 1.0  # produce the input on the side stream, then LN must follow it in stream order
+        y = x * 1.0  # Produce the input on the side stream so LayerNorm must follow it in stream order.
         out = patched.forward_with_both_affine(y, (128,), w, b, 1e-5)[0]
     torch.cuda.current_stream().wait_stream(s)
     torch.cuda.synchronize()
-    # capture test: LN inside a CUDA graph
     g = torch.cuda.CUDAGraph()
     xs = x.clone()
     with torch.cuda.graph(g):
         og = patched.forward_with_both_affine(xs, (128,), w, b, 1e-5)[0]
-    g.replay(); torch.cuda.synchronize()
-    return {"side_stream_equal": bool(torch.equal(out, ref)), "graph_replay_equal": bool(torch.equal(og, ref)),
-            "graph_replay_finite": bool(torch.isfinite(og).all())}
+    g.replay()
+    torch.cuda.synchronize()
+    return {
+        "side_stream_equal": bool(torch.equal(out, ref)),
+        "graph_replay_equal": bool(torch.equal(og, ref)),
+        "graph_replay_finite": bool(torch.isfinite(og).all()),
+    }
 
 
 def install_stream_correct_fastln(build_dir: str = None, require_bitwise: bool = True) -> Dict[str, Any]:
-    """Build (cached), check and swap in the stream-correct extension.  Returns the report (no module objects)."""
+    """Build, verify and install the patched fast LayerNorm extension, returning a report."""
     if os.environ.get("INFOPT_FASTLN_STREAM", "1") in ("0", "false", "off"):
         return {"installed": False, "reason": "INFOPT_FASTLN_STREAM=0"}
     import protenix.model.layer_norm.layer_norm as LN
+
     if getattr(LN, "_infopt_stream_patched", False):
-        cached = getattr(LN, "_infopt_fastln_report", None)      # return the first installer's checking report (prebuilt or rebuild)
+        cached = getattr(LN, "_infopt_fastln_report", None)
         if isinstance(cached, dict) and cached.get("installed"):
-            rep = dict(cached); rep["reason"] = "already installed (cached load report of the first install: " + str(cached.get("reason")) + ")"; rep["cached_report"] = True
+            rep = dict(cached)
+            rep["reason"] = (
+                "already installed (cached load report of the first install: " + str(cached.get("reason")) + ")"
+            )
+            rep["cached_report"] = True
             return rep
-        return {"installed": True, "reason": "already installed (NO cached load report)", "cached_report": False}
+        return {"installed": True, "reason": "already installed (no cached load report)", "cached_report": False}
     orig = LN.fast_layer_norm_cuda_v2
-    build_dir = build_dir or os.environ.get("INFOPT_FASTLN_BUILD_DIR") or os.path.join(os.getcwd(), "fastln_stream_build")
+    from torch.utils.cpp_extension import _get_build_directory
+
+    build_dir = build_dir or os.environ.get("INFOPT_FASTLN_BUILD_DIR") or _get_build_directory("fastln_stream", False)
     rep = build_stream_correct_fastln(build_dir)
     mod = rep.pop("module")
     rep["bitwise"] = verify_bitwise(orig, mod)
     rep["side_stream"] = verify_side_stream(mod)
     if require_bitwise and not rep["bitwise"]["all_bitwise_equal"]:
-        raise RuntimeError(f"stream-correct fast LayerNorm is NOT bitwise equal to the original: {rep['bitwise']}")
+        raise RuntimeError(
+            f"output of the rebuilt fast LayerNorm is not bitwise equal to the original: {rep['bitwise']}"
+        )
     LN.fast_layer_norm_cuda_v2 = mod
     LN._infopt_stream_patched = True
     LN._infopt_fastln_orig = orig
-    rep["installed"] = True; rep["cached_report"] = False
-    if "reason" not in rep: rep["reason"] = "source rebuild loaded and checked (bitwise + side-stream)"
-    LN._infopt_fastln_report = dict(rep)        # cached for any later installer in this process
+    rep["installed"] = True
+    rep["cached_report"] = False
+    if "reason" not in rep:
+        rep["reason"] = "source rebuild loaded and checked (bitwise + side-stream)"
+    LN._infopt_fastln_report = dict(rep)
     return rep
 
 
 def uninstall_stream_correct_fastln():
     import protenix.model.layer_norm.layer_norm as LN
+
     if getattr(LN, "_infopt_stream_patched", False):
         LN.fast_layer_norm_cuda_v2 = LN._infopt_fastln_orig
         LN._infopt_stream_patched = False

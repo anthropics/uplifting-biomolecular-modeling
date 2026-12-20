@@ -1,21 +1,13 @@
 #!/usr/bin/env python
-"""Check that the installed pxdesign / protenix / pxdbench are the pins of stock/PINS.json — standard library only.
+"""Check that installed pxdesign, protenix and pxdbench match the pins in stock/PINS.json.
 
-A package whose pin names a tree copy ("src": pxdesign, protenix) is pinned when its version equals the pin AND its installed source equals that copy under stock/src/<Repo>/<package>/
-file for file (every .py/.cu/.cpp/.h/.hpp/.cuh, compared on every route — an editable checkout, a wheel, an archive or a git install
-alike; sub-second). A differing or an extra file refuses on every route. A file of the tree's copy that is absent from the install is
-tolerated only when pip's direct_url.json records the pinned git commit (a non-editable install ships what the package's setup.py
-lists: Protenix's setup.py names `model/layer_norm/kernel/*` as package data and nothing under `openfold_local/utils/kernel/csrc/`);
-on any other route a missing file refuses. The recorded commit is reported as provenance, never as the pass by itself. Anything
-else — another commit, a modified checkout, a missing package — is refused (exit 3) with the pin printed. A package whose pin names no tree
-copy (pxdbench: PXDesignBench is fetched from its repository at install and nothing of it is carried here) is pinned by version AND commit: the
-commit pip recorded in direct_url.json, or, for an editable checkout, the commit its .git HEAD points at; no record of either is a refusal. The running stack (python,
-torch, CUDA) is reported against pinned_stack.pinned (the pinned stack's versions); a different stack is a line in the report,
-not a refusal, unless --strict-stack is given.
+Each package must match its pinned version. Those with a bundled copy under stock/src are also
+compared file by file against it, and others must match the pinned git commit. Uses only the
+standard library.
 
-    python stock/check_pins.py [--quiet] [--json] [--strict-stack]     (rc 0 pinned | 3 not pinned)
-Also importable: check(pins) -> (bad, detail) and stack_report(pins) -> dict, used by opt/pxdesign_opt/stack.py (one implementation).
+    python stock/check_pins.py [--quiet] [--json] [--strict-stack]
 """
+
 import hashlib
 import importlib.metadata as md
 import importlib.util
@@ -56,14 +48,13 @@ def installed_root(package):
 
 
 def checkout_commit(package_root):
-    """The commit an editable checkout stands at, read from its .git (HEAD, then the loose ref or packed-refs) without running git — None when
-    the package directory is not inside a checkout or the files are unreadable."""
+    """Return the HEAD commit of the enclosing git checkout without running git, or None."""
     d = package_root
     for _ in range(4):
         if d is None:
             return None
         g = os.path.join(d, ".git")
-        if os.path.isfile(g):                                                         # a worktree/submodule pointer: "gitdir: <path>"
+        if os.path.isfile(g):  # A worktree or submodule .git file points to the real git dir.
             line = open(g, encoding="utf-8", errors="replace").read().strip()
             g = os.path.normpath(os.path.join(d, line.split(":", 1)[1].strip())) if line.startswith("gitdir:") else None
         if g and os.path.isdir(g):
@@ -77,7 +68,7 @@ def checkout_commit(package_root):
                     else:
                         head = ""
                         packed = os.path.join(g, "packed-refs")
-                        for ln in (open(packed, encoding="utf-8") if os.path.isfile(packed) else []):
+                        for ln in open(packed, encoding="utf-8") if os.path.isfile(packed) else []:
                             parts = ln.split()
                             if len(parts) == 2 and parts[1] == ref:
                                 head = parts[0]
@@ -90,20 +81,28 @@ def checkout_commit(package_root):
 
 
 def content_check(package, src_dir):
-    """Compare the installed package directory with stock/src/<Repo>/<package>/: returns (ok, summary)."""
+    """Compare the installed package with its bundled copy and return (ok, summary)."""
     inst = installed_root(package)
     ref = os.path.join(src_dir, package)
     if inst is None:
         return False, {"installed_root": None, "reason": "not importable"}
     if not os.path.isdir(ref):
-        return False, {"installed_root": inst, "reason": f"tree copy missing: {ref}"}
+        return False, {"installed_root": inst, "reason": f"reference source not found: {ref}"}
     a, b = source_files(inst), source_files(ref)
     missing = sorted(set(b) - set(a))
     extra = sorted(set(a) - set(b))
     differ = sorted(k for k in set(a) & set(b) if sha256(a[k]) != sha256(b[k]))
     ok = not (missing or extra or differ)
-    return ok, {"installed_root": inst, "files_compared": len(set(a) & set(b)), "missing": missing[:20], "extra": extra[:20], "differ": differ[:20],
-                "n_missing": len(missing), "n_extra": len(extra), "n_differ": len(differ)}
+    return ok, {
+        "installed_root": inst,
+        "files_compared": len(set(a) & set(b)),
+        "missing": missing[:20],
+        "extra": extra[:20],
+        "differ": differ[:20],
+        "n_missing": len(missing),
+        "n_extra": len(extra),
+        "n_differ": len(differ),
+    }
 
 
 def check(pins, tree=TREE):
@@ -113,49 +112,97 @@ def check(pins, tree=TREE):
         try:
             dist = md.distribution(pkg)
         except md.PackageNotFoundError:
-            bad.append(f"{pkg}: not installed (want {pin['repo']} @ {pin['commit']}; {pin['install']})")
+            bad.append(
+                f"{pkg}: not installed. Expected {pin['repo']} @ {pin['commit']} ({pin['install']}). If you used 'pip "
+                "install --user' or PYTHONPATH, use a virtual environment instead"
+            )
             detail[pkg] = {"version": None, "commit": None, "pinned": False, "source": "not installed"}
             continue
         raw = dist.read_text("direct_url.json")
         info = json.loads(raw) if raw else {}
         commit = (info.get("vcs_info") or {}).get("commit_id")
         url = info.get("url")
-        if not pin.get("src"):                                                        # fetched from the repository at install, no tree copy: version AND commit
+        if not pin.get("src"):  # No bundled copy, so require the pinned version and commit.
             editable = bool((info.get("dir_info") or {}).get("editable"))
             head = checkout_commit(installed_root(pkg)) if not commit else None
             found = commit or head
             version_ok = dist.version == pin["version"]
             pinned = bool(version_ok and found and found == pin["commit"])
-            how = (f"git commit {commit}" if commit else ((f"editable checkout {url} at commit {head}" if head else f"editable checkout {url} (no .git to read a commit from)") if editable else (url or "a non-git install")))
-            detail[pkg] = {"version": dist.version, "commit": found, "pinned": pinned, "source": how, "by": "version+commit" if pinned else "none", "content": None}
+            how = (
+                f"git commit {commit}"
+                if commit
+                else (
+                    (
+                        f"editable checkout {url} at commit {head}"
+                        if head
+                        else f"editable checkout {url} (no .git to read a commit from)"
+                    )
+                    if editable
+                    else (url or "a non-git install")
+                )
+            )
+            detail[pkg] = {
+                "version": dist.version,
+                "commit": found,
+                "pinned": pinned,
+                "source": how,
+                "by": "version+commit" if pinned else "none",
+                "content": None,
+            }
             if not pinned:
                 why = []
                 if not version_ok:
-                    why.append(f"version {dist.version} != {pin['version']}")
+                    why.append(f"version {dist.version}, expected {pin['version']}")
                 if not found:
-                    why.append("no commit on record (neither pip's direct_url.json nor a .git in the checkout)")
+                    why.append("could not determine the git commit from pip's direct_url.json or from .git")
                 elif found != pin["commit"]:
                     why.append(f"commit {found} != {pin['commit']}")
-                bad.append(f"{pkg} {dist.version}: installed from {how}; {'; '.join(why)}; want {pin['repo']} @ {pin['commit']} ({pin['install']})")
+                bad.append(
+                    f"{pkg} {dist.version}: installed from {how}; {'; '.join(why)}. Expected {pin['repo']} @ "
+                    f"{pin['commit']} ({pin['install']})"
+                )
             continue
-        by_commit = bool(commit and commit == pin["commit"])                    # provenance: pip's record of the install, never the pass by itself
+        by_commit = bool(commit and commit == pin["commit"])  # Compare the source files even if the commit matches.
         by_content, content = content_check(pkg, os.path.join(tree, pin["src"]))
         c = content or {}
         if not by_content and by_commit and c.get("n_missing") and not (c.get("n_extra") or c.get("n_differ")):
-            by_content = True                                                     # files setup.py does not ship are absent from a non-editable git install
-            c["missing_tolerated"] = "install recorded at the pinned commit: the tree's files absent here are ones the package does not ship"
+            by_content = True  # A non-editable git install omits files that setup.py does not ship.
+            c["missing_tolerated"] = (
+                "installed from the required commit: the missing files are ones the package does not ship"
+            )
         version_ok = dist.version == pin["version"]
         pinned = bool(by_content and version_ok)
-        how = (f"git commit {commit}" if commit else ("editable checkout " + url if (info.get("dir_info") or {}).get("editable") else (url or "a non-git install")))
-        detail[pkg] = {"version": dist.version, "commit": commit, "pinned": pinned, "source": how,
-                       "by": ("content" + (" (commit recorded)" if by_commit else "")) if by_content else "none", "content": content}
+        how = (
+            f"git commit {commit}"
+            if commit
+            else (
+                "editable checkout " + url
+                if (info.get("dir_info") or {}).get("editable")
+                else (url or "a non-git install")
+            )
+        )
+        detail[pkg] = {
+            "version": dist.version,
+            "commit": commit,
+            "pinned": pinned,
+            "source": how,
+            "by": ("content" + (" (commit recorded)" if by_commit else "")) if by_content else "none",
+            "content": content,
+        }
         if not pinned:
             why = []
             if not version_ok:
-                why.append(f"version {dist.version} != {pin['version']}")
+                why.append(f"version {dist.version}, expected {pin['version']}")
             if not by_content:
-                why.append(f"source differs from {pin['src']} (missing {c.get('n_missing')}, extra {c.get('n_extra')}, differ {c.get('n_differ')}: {(c.get('differ') or c.get('missing') or c.get('extra') or [c.get('reason')])[:3]})")
-            bad.append(f"{pkg} {dist.version}: installed from {how}; {'; '.join(why)}; want {pin['repo']} @ {pin['commit']} ({pin['install']})")
+                why.append(
+                    f"source differs from {pin['src']} ({c.get('n_missing')} missing, {c.get('n_extra')} extra, "
+                    f"{c.get('n_differ')} changed: "
+                    f"{(c.get('differ') or c.get('missing') or c.get('extra') or [c.get('reason')])[:3]})"
+                )
+            bad.append(
+                f"{pkg} {dist.version}: installed from {how}; {'; '.join(why)}. Expected {pin['repo']} @ "
+                f"{pin['commit']} ({pin['install']})"
+            )
     return bad, detail
 
 
@@ -170,7 +217,7 @@ def stack_report(pins_all):
         got["triton"] = md.version("triton")
     except md.PackageNotFoundError:
         pass
-    if "torch" in sys.modules:                                        # never import torch here: the CUDA version comes from the wheel tag otherwise
+    if "torch" in sys.modules:  # Avoid importing torch just to read its CUDA version.
         t = sys.modules["torch"]
         got["cuda"] = getattr(getattr(t, "version", None), "cuda", None)
         try:
@@ -180,8 +227,19 @@ def stack_report(pins_all):
     if got["cuda"] is None and got["torch"] and "+cu" in got["torch"]:
         tag = got["torch"].split("+cu", 1)[1]
         got["cuda"] = f"{tag[:-1]}.{tag[-1]}" if len(tag) >= 3 else tag
-    diffs = {k: (got[k], want.get(k)) for k in ("python", "torch", "cuda") if got.get(k) and want.get(k) and got[k] != want[k]}
-    return {"status": pins_all["pinned_stack"]["status"], "pinned_id": want.get("id"), "running": got, "pinned": want, "differs": diffs, "equal": not diffs}
+    diffs = {
+        k: (got[k], want.get(k))
+        for k in ("python", "torch", "cuda")
+        if got.get(k) and want.get(k) and got[k] != want[k]
+    }
+    return {
+        "status": pins_all["pinned_stack"]["status"],
+        "pinned_id": want.get("id"),
+        "running": got,
+        "pinned": want,
+        "differs": diffs,
+        "equal": not diffs,
+    }
 
 
 def read_pins():
@@ -199,16 +257,23 @@ def main(argv=None):
     elif not quiet:
         for name, d in detail.items():
             if d["pinned"]:
-                print(f"{name} {d['version']}: pinned (by {d['by']}: {d['source']})")
+                print(f"{name} {d['version']}: verified (by {d['by']}, {d['source']})")
         run = stack["running"]
-        line = f"stack: python {run['python']} torch {run['torch']} cuda {run['cuda']} — pinned stack: {stack['status']}; pinned {stack['pinned_id']} (torch {stack['pinned']['torch']}): " + ("equal" if stack["equal"] else f"differs {stack['differs']}")
+        line = (
+            f"stack: python {run['python']} torch {run['torch']} cuda {run['cuda']}, expected environment "
+            f"{stack['pinned_id']} (torch {stack['pinned']['torch']}, status: {stack['status']}): "
+            + ("equal" if stack["equal"] else f"differs {stack['differs']}")
+        )
         print(line)
     if bad:
         for b in bad:
             print(f"check_pins: {b}", file=sys.stderr)
         sys.exit(3)
     if strict_stack and not stack["equal"]:
-        print(f"check_pins: --strict-stack: running stack differs from the pinned one: {stack['differs']}", file=sys.stderr)
+        print(
+            f"check_pins: --strict-stack: library versions differ from the required ones: {stack['differs']}",
+            file=sys.stderr,
+        )
         sys.exit(3)
 
 
