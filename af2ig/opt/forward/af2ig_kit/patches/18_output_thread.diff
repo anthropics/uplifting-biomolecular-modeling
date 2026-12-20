@@ -1,0 +1,89 @@
+# Patch: 18_output_thread.diff
+# The output thread of -overlap_output gets only NumPy arrays. exact computes the two RMSDs in the main thread.
+# Licence: MIT, same as upstream dl_binder_design
+#
+--- a/af2_initial_guess/predict_pdb.py
++++ b/af2_initial_guess/predict_pdb.py
+@@ -560,7 +560,7 @@
+             pae_target = np.mean( pae[binderlen:,binderlen:] )
+             pae_interaction_total = ( pae_interaction1 + pae_interaction2 ) / 2
+ 
+-        time_ = timer() - self.t0
++        time_ = timer() - feat_holder.t0  # Not self.t0, which may belong to a later design with -overlap_output.
+ 
+         score_dict = {
+                 "plddt_total" : plddt,
+@@ -612,23 +612,23 @@
+ 
+         feat_holder.plddt_array = confidences['plddt']
+ 
+-        if feat_holder.monomer:
+-            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
+-            target_mask[feat_holder.binderlen:] = True
+-        else:
+-            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
+-            target_mask[feat_holder.binderlen:] = True
+-
+-        pred_for_rmsd = structure_module.get('final_atom_positions_device', this_protein.atom_positions)
+-        rmsds = af2_util.calculate_rmsds(
++        # Now we can finally write the scores and the predicted structure to disk
++        self.generate_scoredict(feat_holder, confidences, feat_holder.rmsds or self.calculate_rmsds(feat_holder, this_protein.atom_positions))
++        self.struct_manager.dump_structure(feat_holder, this_protein, confidences)
++
++    def calculate_rmsds(self, feat_holder, pred_for_rmsd):
++        """Return the binder- and target-aligned RMSDs.
++
++        Runs mostly in float32 on the GPU if `pred_for_rmsd` is a JAX array, else in NumPy.
++        """
++        target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
++        target_mask[feat_holder.binderlen:] = True  # For a monomer binderlen is -1, as in predict.py.
++
++        return af2_util.calculate_rmsds(
+             feat_holder.initial_all_atom_positions,
+             pred_for_rmsd,
+             target_mask
+         )
+-
+-        # Now we can finally write the scores and the predicted structure to disk
+-        self.generate_scoredict(feat_holder, confidences, rmsds)
+-        self.struct_manager.dump_structure(feat_holder, this_protein, confidences)
+ 
+     def prepare_struct(self, tag):
+         """Read a PDB file and build the model inputs. May run on a worker thread."""
+@@ -686,15 +686,19 @@
+             prediction_result = self.model_runner.apply(*model_args)
+         # Block so that the model timing is accurate.
+         jax.tree_util.tree_map(lambda x: x.block_until_ready(), prediction_result)
+-        if args.host_outputs:
+-            dev_final_atom_positions = prediction_result['structure_module']['final_atom_positions']
++        dev_final_atom_positions = prediction_result['structure_module']['final_atom_positions']
++        if args.host_outputs or WRITER is not None:  # The output writer thread needs NumPy arrays.
+             # Copy all outputs to the host in one transfer. Except in `fast` and `big`, the RMSDs
+             # use the GPU copy of the positions to match upstream's precision.
+             prediction_result = jax.device_get(prediction_result)
+-            prediction_result['structure_module']['final_atom_positions_device'] = dev_final_atom_positions
+         t_model = time.time()
+ 
+         print(f'Tag: {feat_holder.tag} finished AF2 prediction in {timer() - start} seconds')
++
++        # `fast` and `big` compute RMSDs later, in the output step.
++        # Other modes compute them here because the output writer thread must not use the GPU.
++        feat_holder.rmsds = None if os.environ.get('AF2IG_OPT_TIER') in ('fast', 'big') else self.calculate_rmsds(feat_holder, dev_final_atom_positions)
++        feat_holder.t0 = self.t0
+ 
+         if WRITER is not None:
+             # Run the output step and checkpoint on the writer thread, in order.
+@@ -931,10 +935,12 @@
+         except Exception as e:
+             if is_oom(e): raise
+             print(f'precompile: featurization failed for {pth}: {e!r}'); return None
++    key0 = jax.random.PRNGKey(0)      # created in the main thread because it uses the GPU. The other threads only need its shape and dtype
+     def _compile(item):
+         L, (pth, (fh, feat, ig)) = item
+         t = time.time()
+-        _, rec = af2_runner.model_program((af2_runner.model_runner.params, jax.random.PRNGKey(0), feat, ig), L)
++        # Compile ahead of time without running a forward pass.
++        _, rec = af2_runner.model_program((af2_runner.model_runner.params, key0, feat, ig), L)
+         af2_runner.seen_lengths.add(L)
+         return rec
+     # Compile the first length alone, then the rest in the background. Each design waits only for its own length.

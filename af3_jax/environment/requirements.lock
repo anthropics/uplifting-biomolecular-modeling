@@ -1,13 +1,8 @@
-# AlphaFold 3 (JAX) optimization kit — the tested stack, and the one list of it in this tree: `uv pip freeze` of the stock interpreter
-# /alphafold3_venv/bin/python (a uv 0.9.24 virtual environment of Python 3.12.1, python-build-standalone 20240107 x86_64_v3, unpacked in /usr/local) on
-# Ubuntu 24.04 with the CUDA 12.6.3 base image and gcc 13.3, less stock itself — the fork at the STOCK.md pin (alphafold3-open 3.1.4, the one stock patch
-# applied), which environment/Dockerfile installs from the prebuilt wheel af3_jax/stock/wheels/ (stock/PINS.json upstream.wheel) after this list.
-# stock/check_pins.py compares that interpreter with these lines before every route. jax 0.10.2 loads the CUDA 12.9 runtime, cuDNN 9.17 and NCCL 2.29
-# from the nvidia-*-cu12 wheels below and ptxas from nvidia-cuda-nvcc-cu12; the GPU driver is the host's and must run CUDA 12 (driver 550 or newer; 580
-# tested). torch 2.7.1+cpu, PyTorch's CPU build (the weights converter's only extra), is not a PyPI file: its line names PyTorch's own wheel by URL and
-# sha256, so no package index but PyPI is consulted. Install with `--no-deps` (the list is complete): `pip install --no-deps -r requirements.lock`
-# (uv: `uv pip install --no-deps -r requirements.lock`). This kit (af3_jax/opt) and its shared core (common/opt_core) are not in it: they install
-# editable into an environment of their own (README.md Setup).
+# Pinned Python packages for AlphaFold 3 (JAX), excluding AlphaFold 3 itself.
+# The list is complete, so install with:
+#     pip install --no-deps -r requirements.lock
+# This kit and `opt_core` install into a separate environment.
+# The host GPU driver must support CUDA 12 (driver 550 or newer).
 absl-py==2.3.1
 aiofiles==25.1.0
 annotated-types==0.7.0
@@ -38,7 +33,7 @@ msgpack==1.1.2
 nest-asyncio==1.6.0
 networkx==3.6.1
 numpy==2.4.1
-nvidia-cublas-cu12==12.9.1.4
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cccl-cu12==12.9.27
 nvidia-cuda-cupti-cu12==12.9.79
 nvidia-cuda-nvcc-cu12==12.9.86

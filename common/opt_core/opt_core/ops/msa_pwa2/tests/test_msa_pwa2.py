@@ -1,13 +1,13 @@
-"""opt_core.ops.msa_pwa2: the candidate sets by alignment class and the vouch-envelope constants (CPU); the gate words and every candidate
-in the tolerance class of the stock statements (GPU, bf16 autocast; skipped without CUDA / triton). The BITWISE proof of this exact cell is
-the engine's: an adapter compares each candidate torch.equal against the engine's own module at run time (the lock discipline) and the engine
-kit carries the unit test against its stock class; this file holds the engine-free contracts."""
+"""Tests for opt_core.ops.msa_pwa2 against a PyTorch reference."""
+
 import pytest
 
 
 def _mod():
-    pytest.importorskip("torch"); pytest.importorskip("triton")
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
     from opt_core.ops import msa_pwa2 as X
+
     return X
 
 
@@ -29,13 +29,17 @@ def test_vouch_envelope_constants():
 def _schema(torch, c_h=32, heads=8, seed=0):
     torch.manual_seed(seed)
     ns = torch.nn.Module()
-    ns.norm_m = torch.nn.LayerNorm(64); ns.norm_z = torch.nn.LayerNorm(128)
-    ns.proj_m = torch.nn.Linear(64, c_h * heads, bias=False); ns.proj_g = torch.nn.Linear(64, c_h * heads, bias=False)
-    ns.proj_z = torch.nn.Linear(128, heads, bias=False); ns.proj_o = torch.nn.Linear(c_h * heads, 64, bias=False)
+    ns.norm_m = torch.nn.LayerNorm(64)
+    ns.norm_z = torch.nn.LayerNorm(128)
+    ns.proj_m = torch.nn.Linear(64, c_h * heads, bias=False)
+    ns.proj_g = torch.nn.Linear(64, c_h * heads, bias=False)
+    ns.proj_z = torch.nn.Linear(128, heads, bias=False)
+    ns.proj_o = torch.nn.Linear(c_h * heads, 64, bias=False)
     ns.num_heads, ns.c_h, ns.inf = heads, c_h, 1e6
     for p in ns.parameters():
         torch.nn.init.normal_(p, std=0.12)
-    torch.nn.init.normal_(ns.norm_m.weight, 1.0, 0.2); torch.nn.init.normal_(ns.norm_m.bias, 0.0, 0.2)
+    torch.nn.init.normal_(ns.norm_m.weight, 1.0, 0.2)
+    torch.nn.init.normal_(ns.norm_m.bias, 0.0, 0.2)
     return ns.cuda().eval()
 
 
@@ -49,7 +53,8 @@ def _inputs(torch, S, N, dt, seed=1):
 
 
 def _ref(torch, mod, m, z, mask):
-    mn = mod.norm_m(m); zn = mod.norm_z(z)
+    mn = mod.norm_m(m)
+    zn = mod.norm_z(z)
     b = mod.proj_z(zn).permute(0, 3, 1, 2)
     b = b + (1 - mask[:, None]) * -mod.inf
     w = torch.softmax(b, dim=-1)
@@ -62,6 +67,7 @@ def _ref(torch, mod, m, z, mask):
 def test_gate_words():
     X = _mod()
     import torch
+
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     mod = _schema(torch)
@@ -78,6 +84,7 @@ def test_gate_words():
 def test_every_candidate_is_in_the_tolerance_class(S, N, dt):
     X = _mod()
     import torch
+
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     mod = _schema(torch)
@@ -90,4 +97,6 @@ def test_every_candidate_is_in_the_tolerance_class(S, N, dt):
             assert got.dtype == torch.bfloat16 and got.shape == ref.shape
             err = (got.float() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()
             assert float(err) < 2e-2, (km, R, float(err))
-            assert torch.equal(got, X.pwa_forward(mod, m, z, mask, chunk, km, R)), "run-to-run bitwise"
+            assert torch.equal(got, X.pwa_forward(mod, m, z, mask, chunk, km, R)), (
+                "output differs between identical runs"
+            )

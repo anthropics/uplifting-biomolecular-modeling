@@ -1,5 +1,4 @@
 {
- "_doc": "Every (kit table, cc, triton) TriMul launch-cell selection that had an admitted row in a kit's own fpf_trimul_v4 table through the previous per-kit loader (land_*), beside the ONE core table's selection for that kit's shape class (core_*). A kit table is identified by 'table' = the first 16 hex digits of the sha256 of its bytes (tables: its shape class, the cards it has rows for, its pinned-stack triton); the test finds the tree's kit tables by content. triton 'other' = a triton with no exact row anywhere (resolves '<cc>|*'; modelled with the tensor-descriptor API present). measured = the kit's pinned-stack triton on a card it has a config of record for, or a kit's own Blackwell sweep (triton-3.7 image). identical=false rows are the selections that change: either unmeasured, or a measured selection now served by a cell the core table names under 'successors' (the same output bytes on the tested matrix; tests/test_trimul_v4_one_table.py accepts exactly those).",
  "tables": {
   "4e8341ef22fed41b": {
    "C": 128,
@@ -31,7 +30,7 @@
    ],
    "stack_triton": "3.7"
   },
-  "a7e9113a22d2e43a": {
+  "66db04c28d9d7684": {
    "C": 128,
    "D": 128,
    "has_bias": true,
@@ -4746,7 +4745,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "8.0",
    "triton": "3.3",
    "C": 128,
@@ -4784,7 +4783,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "8.0",
    "triton": "3.6",
    "C": 128,
@@ -4822,7 +4821,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "8.0",
    "triton": "3.7",
    "C": 128,
@@ -4860,7 +4859,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "8.0",
    "triton": "other",
    "C": 128,
@@ -4898,7 +4897,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "9.0",
    "triton": "3.3",
    "C": 128,
@@ -4936,7 +4935,7 @@
    "identical": true
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "9.0",
    "triton": "3.6",
    "C": 128,
@@ -4975,7 +4974,7 @@
    "identical": false
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "9.0",
    "triton": "3.7",
    "C": 128,
@@ -5014,7 +5013,7 @@
    "identical": false
   },
   {
-   "table": "a7e9113a22d2e43a",
+   "table": "66db04c28d9d7684",
    "cc": "9.0",
    "triton": "other",
    "C": 128,

@@ -1,5 +1,5 @@
-"""opt_core.extern: digest_file / tree_files / digest_tree over out-of-git artifacts (never repo content -- see the module
-docstring). Pure filesystem + hashlib, no framework."""
+"""Tests for file and directory hashing in opt_core.extern."""
+
 import hashlib
 import os
 
@@ -10,7 +10,7 @@ from opt_core import extern
 
 def test_digest_file_matches_hashlib_and_is_stable(tmp_path):
     p = tmp_path / "weights.bin"
-    p.write_bytes(b"some external artifact bytes" * 50000)                 # 28 * 50000 = 1_400_000 B ~= 1.33 MiB: genuinely over one 1 MiB chunk (1 << 20)
+    p.write_bytes(b"some external artifact bytes" * 50000)  # About 1.3 MiB, larger than the 1 MiB read chunk.
     want = hashlib.sha256(p.read_bytes()).hexdigest()
     assert extern.digest_file(str(p)) == want == extern.digest_file(str(p))
 
@@ -40,21 +40,21 @@ def test_digest_tree_changes_with_any_file_and_with_the_file_set(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")
     base = extern.digest_tree(str(tmp_path))
-    assert base == extern.digest_tree(str(tmp_path))                       # stable, deterministic across calls
+    assert base == extern.digest_tree(str(tmp_path))
 
     (tmp_path / "b.txt").write_text("b-changed")
-    assert extern.digest_tree(str(tmp_path)) != base                       # a file's bytes changing moves the tree digest
+    assert extern.digest_tree(str(tmp_path)) != base
 
     (tmp_path / "b.txt").write_text("b")
     (tmp_path / "c.txt").write_text("c")
-    assert extern.digest_tree(str(tmp_path)) != base                       # adding a file (same other bytes) also moves it
+    assert extern.digest_tree(str(tmp_path)) != base
 
 
 def test_digest_tree_files_argument_restricts_to_the_named_subset(tmp_path):
     (tmp_path / "a.txt").write_text("a")
     (tmp_path / "b.txt").write_text("b")
     only_a = extern.digest_tree(str(tmp_path), files=["a.txt"])
-    (tmp_path / "b.txt").write_text("b-changed")                           # b is excluded from the subset: no effect on only_a
+    (tmp_path / "b.txt").write_text("b-changed")
     assert extern.digest_tree(str(tmp_path), files=["a.txt"]) == only_a
 
 

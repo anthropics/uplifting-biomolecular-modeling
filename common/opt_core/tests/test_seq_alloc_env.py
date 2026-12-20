@@ -1,4 +1,5 @@
-"""opt_core.seq.alloc_env: the host malloc tunables (plan, ensure, stamp, line fields); the CUDA allocator policy is opt_core.mem.torch_alloc's."""
+"""Tests for opt_core.seq.alloc_env, the host malloc tunables."""
+
 import ast
 import sys
 
@@ -13,9 +14,11 @@ def test_host_malloc_plan_forms():
     off = ae.plan_host_malloc("KIT_MALLOC", {"KIT_MALLOC": "0"})
     assert off["active"] is False and "KIT_MALLOC=0" in off["source"]
     fresh = ae.plan_host_malloc("KIT_MALLOC", {})
-    assert fresh["active"] is True and fresh["source"].startswith("launcher:") and fresh["present"] == {k: None for k in T}
+    assert (
+        fresh["active"] is True and fresh["source"].startswith("launcher:") and fresh["present"] == {k: None for k in T}
+    )
     pre = ae.plan_host_malloc("KIT_MALLOC", dict(T))
-    assert pre["active"] is True and pre["source"].startswith("explicit env")
+    assert pre["active"] is True and pre["source"].startswith("environment variables set at startup")
     st = ae.stamp_host_malloc("KIT_MALLOC", {"KIT_MALLOC": "0"})
     assert st == {"tunables": {k: None for k in T}, "active": False, "source": off["source"]}
     assert ae.line_fields(st) == {"host_malloc": "off (" + off["source"] + ")"}
@@ -27,14 +30,24 @@ def test_host_malloc_plan_forms():
 def test_host_malloc_ensure_applies_on_glibc():
     env = {}
     st = ae.ensure_host_malloc("KIT_MALLOC", env)
-    assert st["active"] is True and st["mallopt"] == {k: 1 for k in ae.HOST_MALLOC_TUNABLES} and env == ae.HOST_MALLOC_TUNABLES
-    assert ae.host_malloc_line(st) == "host_malloc=on (launcher: mallopt in-process + the env exported for exec'd children)"
+    assert (
+        st["active"] is True
+        and st["mallopt"] == {k: 1 for k in ae.HOST_MALLOC_TUNABLES}
+        and env == ae.HOST_MALLOC_TUNABLES
+    )
+    assert (
+        ae.host_malloc_line(st)
+        == "host_malloc=on (launcher: settings applied with mallopt and exported to child processes)"
+    )
     assert ae.ensure_host_malloc("KIT_MALLOC", {"KIT_MALLOC": "0"})["mallopt"] is None
 
 
 def test_cuda_allocator_policy_is_not_duplicated_here():
-    assert not any(n in dir(ae) for n in ("cuda_alloc_conf", "apply_cuda_alloc_conf", "AllocConfLate", "ALLOC_CONF_VAR"))
-    from opt_core.mem import torch_alloc                     # the one owner of PYTORCH_CUDA_ALLOC_CONF
+    assert not any(
+        n in dir(ae) for n in ("cuda_alloc_conf", "apply_cuda_alloc_conf", "AllocConfLate", "ALLOC_CONF_VAR")
+    )
+    from opt_core.mem import torch_alloc
+
     assert torch_alloc.ENV == "PYTORCH_CUDA_ALLOC_CONF"
 
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-from __future__ import annotations  # keeps the Rosetta type annotations below lazy when PyRosetta is absent
+# From dl_binder_design's af2_initial_guess/af2_util.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): can be imported
+# without PyRosetta.
+from __future__ import annotations  # Keep annotations lazy so the module imports without PyRosetta.
 
 import numpy as np
 from typing import Tuple
@@ -15,8 +18,7 @@ try:
     from pyrosetta import *
     from rosetta import *
 except ImportError:
-    # PyRosetta is only needed by the silent-file / pose path of predict.py; the PDB front end
-    # (predict_pdb.py) uses the numpy functions of this module and runs without it.
+    # PyRosetta is only needed for pose input.
     pass
 # I don't think we need to call init() here but I'm not sure
 

@@ -11,8 +11,8 @@
 //   gate       : o = sigmoid(g) * p (* mask) on the fp32 accumulators, sigmoid(g) = 1 / (1 + exp(-g)) with ex2.approx / rcp.approx class
 //                arithmetic, THEN one bf16 rounding (planes, and the K3 update before the residual add).
 //   residual   : out = bf16(o) + z in fp32, stored in z's dtype (bf16 z -> bf16 sum = the framework's bf16 add; fp32 z -> fp32 sum).
-// Bit-exact variant (template EXACT / LNX; bf16 z; c a multiple of 64): the same bodies with the stock library's LayerNorm summation orders
-// (stock_tree0 / stock_tree_frag below); everything else in the statement above is already the stock arithmetic.
+// Bit-exact variant (template EXACT / LNX; bf16 z; c 64, 128, 256 or 384): the same bodies with the LayerNorm of
+// csrc/common/exact_math.cuh; everything else in the statement above is already the stock arithmetic.
 // The per-element / per-statistic arithmetic (bf16 rounding, sigmoid, affine, residual adds, approximate instructions) is csrc/common/tmn_math.cuh's;
 // this file adds the sm_80 fragment / quad-row layouts, the loaders and the reduction trees that live with those layouts.
 #pragma once
@@ -61,10 +61,7 @@ template <bool CS> TM_DEVI void st_global_16(void* ptr, const float4& v) {
   else *reinterpret_cast<float4*>(ptr) = v;
 }
 TM_DEVI float round_bf16(float v) { return math::round_bf16(v); }
-// sigmoid / rsqrt / division forms: the shared statement's (sigmoid(g) = rcp.approx.ftz(1 + ex2.approx.ftz(-g log2 e)), the stock library's
-// arithmetic; div_full / ex2_approx_nf for the reference Triton kernels' statistics division).
-TM_DEVI float ex2_approx(float t) { return math::ex2_approx_ftz(t); }
-TM_DEVI float rcp_approx(float v) { return math::rcp_approx_ftz(v); }
+// sigmoid / rsqrt / division forms: the shared statement's (div_full for the reference Triton kernels' statistics division).
 TM_DEVI float div_full(float a, float b) { return math::div_full(a, b); }
 TM_DEVI float rsqrt_approx(float v) { return math::rsqrt_approx_ftz(v); }
 TM_DEVI float sigmoidf_(float g) { return math::sigmoid(g); }
@@ -103,118 +100,6 @@ template <int ROWB> TM_DEVI uint32_t swz(int r, int g) { return (uint32_t)(r * R
 // bf16x2 registers in column order, out[4kk + e] = columns 32kk + 8q + {2e, 2e+1}.  valid == false: the row reads as zeros (LN -> beta).
 // bf16 rows: leaves = the K/8 sequential sums of 8 contiguous values (leaf 4kk + q lives in lane q), butterfly offsets K/16 .. 4 in-lane over
 // kk, then lane xor 2, lane xor 1.  Variance leaves: d0*d0 then fma(d, d, acc) for the next 7.
-// ---- the stock library's LayerNorm summation orders (cuequivariance_torch 0.11.1 triangle_multiplicative_update, bf16 input) for the bit-exact
-// variant, any K that is a multiple of 64 (statement transcribed from csrc/tmn_kernels.cuh stock_row_sum / ln_stock, where it is bit-identical
-// to the library at c 64 / 128 / 256 / 384 on sm_90a; the K = 256 orders were first established by trimul_tx 1.2):
-//   the K channels are K/64 chunks of 64 accumulated elementwise first, A[c'] = ((x[c'] + x[c'+64]) + x[c'+128]) + ... (c' = channel mod 64; for the
-//   centred squares: acc = d0*d0, then fma(d, d, acc) for the later chunks);
-//   TREE 0 (token-major kernel = LN_in, any N): t_w = ((A[8w] + A[8w+1]) + ...) + A[8w+7] (w = 0..7), then a butterfly over w with xor 4, 2, 1;
-//   TREE 1 (transposing kernel = LN_out over channel-major planes, plane row length N % 4 == 0): t[c'] = A[c'] + A[c'+32] (c' < 32), then a
-//   butterfly over c' with xor 2, 1, 16, 8, 4;  TREE 2 (transposing kernel, N % 4 != 0): t_v = ((A[v] + A[v+4]) + A[v+8]) + ... + A[v+60]
-//   (v = 0..3, stride 4), then S = (t0 + t2) + (t1 + t3);   mean = S * rn(1/K); rstd = rsqrt.approx.ftz(fma(S2, rn(1/K), eps)) (ONE rounding: the
-//   library's divide-by-constant is a multiply by the rounded reciprocal contracted with the eps add; identical to the two-step form at power-of-two
-//   K, the only bit-identical form at K = 384); y = fma((x - mean) * rstd, gamma, beta) -> bf16 (rn).
-// TREE 0 in the quad row layout (lane q holds columns 32kk + 8q .. +7): kk = 2 chunk + h, c' in [32h + 8q, 32h + 8q + 8), so the chunk accumulation
-// and the sequential run w = 4h + q are lane-local; xor 4 is lane-local (h), xor 2 | 1 are lane shuffles.
-template <int K, int PASS>                // PASS 0: sum of x; 1: sum of (x - mean)^2 with the contracted chunk accumulation
-TM_DEVI float stock_tree0(const uint32_t (&raw)[K / 8], float mean) {
-  static_assert(K % 64 == 0, "the stock-order trees are written for widths that are multiples of 64");
-  constexpr int NCH = K / 64;
-  float t[2];
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    float A[8];
-#pragma unroll
-    for (int sl = 0; sl < 8; ++sl) {
-      const int r = sl >> 1, e = sl & 1;
-      auto xv = [&](int c) { const uint32_t w = raw[4 * (2 * c + h) + r]; return e ? bf16hi(w) : bf16lo(w); };
-      if (PASS == 0) {
-        float acc = xv(0);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) acc = __fadd_rn(acc, xv(c));
-        A[sl] = acc;
-      } else {
-        float d = __fsub_rn(xv(0), mean), acc = __fmul_rn(d, d);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) { d = __fsub_rn(xv(c), mean); acc = __fmaf_rn(d, d, acc); }
-        A[sl] = acc;
-      }
-    }
-    float a = __fadd_rn(A[0], A[1]);
-#pragma unroll
-    for (int sl = 2; sl < 8; ++sl) a = __fadd_rn(a, A[sl]);
-    t[h] = a;
-  }
-  float sum = __fadd_rn(t[0], t[1]);                                              // w xor 4
-  sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));                    // w xor 2
-  sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));                    // w xor 1
-  return sum;
-}
-// TREE 1 / TREE 2 on mma A fragments f[K/16][4] of one m16 tile (register m of k-step ks = channel 16 ks + {2q, 2q+1, 8+2q, 9+2q}[m]; ROW 0 = regs 0/2,
-// ROW 1 = regs 1/3): c' mod 16 is fixed per register slot, so the chunk accumulation is thread-local (k-steps ks4 + 4 c, c < K/64).
-template <int ROW, int KS> TM_DEVI float frag_val(const uint32_t (&f)[KS][4], int ks, int m) {
-  const uint32_t r = f[ks][ROW + (m >> 1) * 2];
-  return (m & 1) ? bf16hi(r) : bf16lo(r);
-}
-template <int TREE, int ROW, int PASS, int KS>
-TM_DEVI float stock_tree_frag(const uint32_t (&f)[KS][4], float mean, int lane) {
-  static_assert(TREE == 1 || TREE == 2, "fragment trees: 1 (row length % 4 == 0) or 2");
-  static_assert(KS % 4 == 0, "the stock-order trees are written for widths that are multiples of 64");
-  constexpr int NCH = KS / 4;
-  float A[4][4];
-#pragma unroll
-  for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      if (PASS == 0) {
-        float acc = frag_val<ROW>(f, ks4, m);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) acc = __fadd_rn(acc, frag_val<ROW>(f, ks4 + 4 * c, m));
-        A[ks4][m] = acc;
-      } else {
-        float d = __fsub_rn(frag_val<ROW>(f, ks4, m), mean), acc = __fmul_rn(d, d);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) { d = __fsub_rn(frag_val<ROW>(f, ks4 + 4 * c, m), mean); acc = __fmaf_rn(d, d, acc); }
-        A[ks4][m] = acc;
-      }
-    }
-  }
-  const int q = lane & 3;
-  if (TREE == 1) {
-    float u[2][4];
-#pragma unroll
-    for (int k2 = 0; k2 < 2; ++k2) {
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const float t = __fadd_rn(A[k2][m], A[k2 + 2][m]);                               // c' + 32: k-steps ks4 and ks4 + 2
-        u[k2][m] = __fadd_rn(t, __shfl_xor_sync(0xffffffffu, t, 1));                    // c' xor 2 lives in lane ^ 1
-      }
-    }
-    const float v00 = __fadd_rn(u[0][0], u[0][1]), v01 = __fadd_rn(u[0][2], u[0][3]);   // c' xor 1: lo + hi
-    const float v10 = __fadd_rn(u[1][0], u[1][1]), v11 = __fadd_rn(u[1][2], u[1][3]);
-    const float w0 = __fadd_rn(v00, v10), w1 = __fadd_rn(v01, v11);                     // c' xor 16: ks4 0 + 1
-    const float zz = __fadd_rn(w0, w1);                                                   // c' xor 8: register pair 0/1 + 2/3
-    (void)q;
-    return __fadd_rn(zz, __shfl_xor_sync(0xffffffffu, zz, 2));                           // c' xor 4 lives in lane ^ 2
-  } else {
-    // run v = c' & 3 visits c' = v + 4 j, j = 0..15: term j lives in lane-half (q >> 1) == (j & 1) (register m = 0 / 2 for j % 4 in {0,1} / {2,3} of
-    // k-step ks4 = j >> 2); this lane carries two runs: v = 2 (q & 1) (registers m = 0, 2) and v + 1 (registers m = 1, 3)
-    const int half = q >> 1;
-    float sa = A[0][0], sb = A[0][1];
-#pragma unroll
-    for (int j = 1; j < 16; ++j) {
-      const int ks4 = j >> 2, m0 = (j & 2) ? 2 : 0;
-      const float va = __shfl_xor_sync(0xffffffffu, sa, 2), vb = __shfl_xor_sync(0xffffffffu, sb, 2);
-      const float na = __fadd_rn(va, A[ks4][m0]), nb = __fadd_rn(vb, A[ks4][m0 + 1]);
-      const bool mine = half == (j & 1);
-      sa = mine ? na : sa; sb = mine ? nb : sb;
-    }
-    const float ua = __fadd_rn(sa, __shfl_xor_sync(0xffffffffu, sa, 1)), ub = __fadd_rn(sb, __shfl_xor_sync(0xffffffffu, sb, 1));   // v xor 2 pairs: (t0 + t2), (t1 + t3)
-    const float S = __fadd_rn(ua, ub);                                                    // (t0 + t2) + (t1 + t3), complete in lane-half 1
-    return __shfl_sync(0xffffffffu, S, lane | 2);
-  }
-}
-
 template <int K> struct RowRaw { uint32_t w[K / 8]; };                 // a bf16 row's 16-B pieces held by one lane (columns 32kk + 8q .. +7)
 template <int K> struct RowRawF { float w[K / 4]; };                   // an fp32 row's pieces
 template <int K>
@@ -242,10 +127,9 @@ template <int K, bool EXACT = false>
 TM_DEVI void row_ln(const RowRaw<K>& rr, const float* __restrict__ gamma, const float* __restrict__ beta, float eps, int q, uint32_t (&out)[K / 8]) {
   constexpr int KK = K / 32;
   const uint32_t (&raw)[K / 8] = rr.w;
-  if constexpr (EXACT) {                                                            // the stock library's order (TREE 0), K a multiple of 64
-    const float mean = math::ln_mean(stock_tree0<K, 0>(rr.w, 0.f), 1.f / K);
-    const float rstd = rsqrt_approx(__fmaf_rn(stock_tree0<K, 1>(rr.w, mean), 1.f / K, eps));
-    auto affx = [&](float v, float g, float bb) { return math::ln_affine(v, mean, rstd, g, bb); };
+  if constexpr (EXACT) {                                                            // the stock library's order
+    const auto ln = exact_math::Row<exact_math::NORM_IN, K, 0>::from_words(rr.w, q, eps);
+    auto affx = [&](float v, float g, float bb) { return ln.apply(v, g, bb); };
 #pragma unroll
     for (int kk = 0; kk < KK; ++kk) {
       const int c0 = 32 * kk + 8 * q;
@@ -376,20 +260,19 @@ TM_DEVI void store_row_smem(const uint32_t (&row)[K / 8], uint8_t* tile, int r, 
 template <int K, int LNX = 0>
 TM_DEVI void ln_frags(uint32_t (&f)[K / 16][4], const float* __restrict__ gamma, const float* __restrict__ beta, int q, float eps, int lane = 0) {
   constexpr int KS = K / 16;
-  if constexpr (LNX != 0) {                                                         // the stock library's order (TREE 1 | 2), K a multiple of 64
-    const float mA = math::ln_mean(stock_tree_frag<LNX, 0, 0>(f, 0.f, lane), 1.f / K), mB = math::ln_mean(stock_tree_frag<LNX, 1, 0>(f, 0.f, lane), 1.f / K);
-    const float rA = rsqrt_approx(__fmaf_rn(stock_tree_frag<LNX, 0, 1>(f, mA, lane), 1.f / K, eps));
-    const float rB = rsqrt_approx(__fmaf_rn(stock_tree_frag<LNX, 1, 1>(f, mB, lane), 1.f / K, eps));
-    auto y = [&](float v, float mean, float r, float g, float bb) { return math::ln_affine(v, mean, r, g, bb); };
+  if constexpr (LNX != 0) {                                                         // the stock library's order
+    using Row = exact_math::Row<exact_math::NORM_OUT, K, LNX == 1 ? 0 : 1>;
+    Row lnA, lnB;
+    Row::from_fragment(f, lane, eps, lnA, lnB);
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
       const int k0 = 16 * ks + 2 * q;
       const float2 g0 = __ldg(reinterpret_cast<const float2*>(gamma + k0)), b0 = __ldg(reinterpret_cast<const float2*>(beta + k0));
       const float2 g1 = __ldg(reinterpret_cast<const float2*>(gamma + k0 + 8)), b1 = __ldg(reinterpret_cast<const float2*>(beta + k0 + 8));
-      f[ks][0] = pack_bf16(y(bf16lo(f[ks][0]), mA, rA, g0.x, b0.x), y(bf16hi(f[ks][0]), mA, rA, g0.y, b0.y));
-      f[ks][1] = pack_bf16(y(bf16lo(f[ks][1]), mB, rB, g0.x, b0.x), y(bf16hi(f[ks][1]), mB, rB, g0.y, b0.y));
-      f[ks][2] = pack_bf16(y(bf16lo(f[ks][2]), mA, rA, g1.x, b1.x), y(bf16hi(f[ks][2]), mA, rA, g1.y, b1.y));
-      f[ks][3] = pack_bf16(y(bf16lo(f[ks][3]), mB, rB, g1.x, b1.x), y(bf16hi(f[ks][3]), mB, rB, g1.y, b1.y));
+      f[ks][0] = pack_bf16(lnA.apply(bf16lo(f[ks][0]), g0.x, b0.x), lnA.apply(bf16hi(f[ks][0]), g0.y, b0.y));
+      f[ks][1] = pack_bf16(lnB.apply(bf16lo(f[ks][1]), g0.x, b0.x), lnB.apply(bf16hi(f[ks][1]), g0.y, b0.y));
+      f[ks][2] = pack_bf16(lnA.apply(bf16lo(f[ks][2]), g1.x, b1.x), lnA.apply(bf16hi(f[ks][2]), g1.y, b1.y));
+      f[ks][3] = pack_bf16(lnB.apply(bf16lo(f[ks][3]), g1.x, b1.x), lnB.apply(bf16hi(f[ks][3]), g1.y, b1.y));
     }
     return;
   }

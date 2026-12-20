@@ -1,63 +1,22 @@
-"""Host offload of pair / trunk tensors: pinned-RAM parking, whole-tensor residency per call, and row/column-block streaming.
+"""Offload pair tensors and module weights to pinned host memory.
 
-Contract. ONE registry lever, ``host_park`` (family ``offload``; declared with :func:`opt_core.mem.registry.register` at import, so
-``mem.apply((..., "host_park"), ctx)`` selects it — the kit's switch ``switches={"host_park": on/off}``, its settings in
-``ctx.settings["host_park"]``), with two lines under that one switch: the *resident* line parks named tensors (or every
-parameter / buffer of a named module) in pinned host memory and brings a whole tensor back to the device per call
-(:meth:`HostPark.resident`, :meth:`HostPark.park_module`; the census names them ``resident:tensor`` / ``resident:module``); the
-*streamed* line never materialises the parked pair tensor on the device — :func:`stream_blocks` runs a block function over row or
-column blocks through a fixed-size device window of ``window`` block buffers, prefetching block k+1 on a side CUDA stream while block
-k computes and writing block k's result back on the same side stream (census: ``streamed``). Everything the lever needs is here and
-named: the settings (:class:`Settings`, read through ``ctx.setting``: ``pin_max_gb`` · ``min_tokens`` · ``block`` · ``window`` ·
-``cols`` · ``host_reserve_gb``; the device is the hook ``ctx.hooks["host_park"]["device"]``), the preconditions (``applies(ctx)`` =
-:func:`_applies`, then :meth:`HostPark.check`), the size gate (:meth:`HostPark.gate` — the crossing is a recorded event and a census
-``skip`` ``below_gate:<n>/<min>`` when the input is under ``min_tokens``), the pinned budget (:class:`PinPool`: a request
-above ``pin_max_gb`` or above the host's available RAM, or a failed pin, is a refusal — never a pageable buffer), the copy path
-(rows = contiguous cudaMemcpyAsync through torch; columns = pitched ``cudaMemcpy2DAsync`` through the process's own libcudart, or
-the recorded ``cols="rowloop"`` alternative — one memcpy per row, the same bytes, never chosen silently), the stream discipline
-(per-slot events ready / done / written; a fence from the compute stream before the side stream writes any device buffer the
-compute stream allocated; a slot is refilled only after its write-back event; the compute stream never touches a block before its
-ready event; :func:`stream_blocks` returns only after every write-back landed; :meth:`HostPark.release` / ``close`` quiesce both
-streams before a pinned buffer is freed, because the pitched cudart copies are invisible to torch's pinned allocator), and the
-record: the :class:`opt_core.mem.registry.Applied` of the lever (settings in force, ``undo`` = ``close``), the census marks / skips
-on the kit's ``AppliedRecord``, and :meth:`HostPark.record` (the lever's detailed record: settings, every check, every event, every
-refusal, the lines engaged, pinned peak, bytes moved, the copy library found) for the kit's manifest.
+The resident path copies a whole tensor or module to the GPU for each call. `stream_blocks` applies
+`fn` to row or column blocks of a [..., N, N, C] tensor, copying blocks on a side stream. `fn` needs
+to be block-separable: each output block depends only on its own input block.
 
-Refusals are BY NAME: every silently degraded path is an :class:`OffloadRefusal` here — a
-:class:`opt_core.mem.registry.RefusalError` whose precondition is a key of the closed catalogue :data:`REFUSALS` (the lever's declared
-``preconditions``); the tests hold every raised name to it. No stock fallback, no pageable fallback, no ``return original`` when a
-name is not parked, no untested copy path; a refusal raised on a run-time path propagates (the unit fails by name) and is noted on
-the kit's record. The lever is inference-only (``grad_enabled``) and eager-only (``graphs``).
+Failed preconditions raise OffloadRefusal instead of falling back to pageable memory. Offload is
+inference-only and cannot run under CUDA graph capture.
 
-Exactness. The resident line is ``bitwise``: parking and restoring are byte copies and the op runs on the device at its own shapes.
-The streamed line is exact only for a block-separable ``fn`` — every output row (column) block depends on its own input block alone
-(pair transitions, layer norms over the channel dim, per-row softmax / row-wise attention, elementwise updates); a triangle
-multiplication or an update that reads other rows is NOT streamable by this helper (an engine streams it through
-:meth:`HostTensor.rows` / :meth:`HostTensor.cols` itself). Block-separable is necessary, not sufficient, for ``bitwise``: a GEMM inside
-``fn`` runs at M = block·N instead of N·N and cuBLAS may select a different kernel (a different reduction order) — one source
-measured a Hopper kernel switch near M ≈ 1e6 rows. The caller therefore DECLARES the label per call (``exact="bitwise" | "band" | "measured"``
-with a reason); the record keeps the declaration and the kit's equality run measures it. Nothing here re-orders arithmetic on
-its own: the copies are exact and ``fn`` is the engine's own code.
+The resident path gives bit-identical results. Each `stream_blocks` call declares its exactness and
+a reason.
 
-Adapter hook spec — what an engine passes. (1) ``"host_park"`` on its big line and the settings in ``ctx.settings["host_park"]``
-(``pin_max_gb`` and ``min_tokens`` are the engine's line values — no library default; the flags
-``ctx.settings["host_park"]`` keys ``pin_max_gb, min_tokens, block, window, cols, host_reserve_gb``; a string value is cast) and the device in
-``ctx.hooks["host_park"]["device"]``; after ``mem.apply(...)`` the handle is ``park = park_of(ctx)``. (2) The token count of the item
-for :meth:`HostPark.gate` (inside the kit's ``unit_begin`` / ``unit_end``). (3) Module references and attribute paths for the
-resident line: ``park.park_module(module, "name")`` for the modules whose weights leave the device between calls (the diffusion /
-confidence stacks while the trunk runs), ``park.park("z_init", tensor)`` for the pair tensors an engine holds across blocks or
-recycles (the recycling copy, template pair, the diffusion pair cache). (4) For the streamed line: the pair tensor in
-``[..., N, N, C]`` layout (leading dims flattened as a batch; every leading entry is copied as one slab), the block dim (``"rows"`` =
-the -3 axis, ``"cols"`` = the -2 axis), and a block-separable ``fn(block, i0, i1) -> block`` closing over the engine's module (the
-transition, the row-wise attention, the layer norm), with its ``exact`` label and reason. A line-wide ``block`` larger than an
-item's N is clamped to N as a recorded event. The engine class map lives in the engine's adapter. The mechanism is engine-free: no
-engine name, import, shape or default in this file.
+Torch is imported inside functions so that this module imports without it.
 
-Every mechanism here is engine-free: this module names no kit and no engine.
-
-Torch is imported lazily: importing this module needs only the standard library and ``opt_core.mem.registry`` (the core's rule);
-every function that touches a tensor imports torch at call time.
+Block-separable is necessary, not sufficient, for `bitwise`: a GEMM inside `fn` runs at M = block·N
+instead of N·N and cuBLAS may select a different kernel (a different reduction order) — a
+Hopper kernel switch was measured near M ≈ 1e6 rows.
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -73,38 +32,49 @@ from .torch_hostpair import GiB, PinPool as _PinPool, PinRefused, host_mem_avail
 
 LEVER = "host_park"
 FAMILY = "offload"
-SETTINGS = ("pin_max_gb", "min_tokens", "block", "window", "cols", "host_reserve_gb")     # the keys of ctx.settings["host_park"]
+SETTINGS = ("pin_max_gb", "min_tokens", "block", "window", "cols", "host_reserve_gb")
 
-# ----------------------------------------------------------------------------------------------------------------- refusals (by name)
 REFUSALS: Dict[str, str] = {
-    "no_cuda": "the settings name a cuda device and torch reports no cuda device",
-    "bad_setting": "a setting is missing, malformed or out of range (the value and the range are in the details)",
-    "pin_budget_exceeded": "a pinned allocation would take the pinned total above pin_max_gb (never pageable instead)",
-    "host_ram_insufficient": "a pinned allocation exceeds the host's MemAvailable minus host_reserve_gb (never pageable, never swap)",
-    "host_ram_unknown": "/proc/meminfo is unreadable so the host RAM check cannot run (the check is a precondition, not optional)",
-    "pin_alloc_failed": "torch could not pin the buffer (locked-memory limit); a pageable buffer is not a substitute",
-    "cudart_unavailable": "cols='pitched' needs cudaMemcpy2DAsync from a loadable libcudart and none was found (cols='rowloop' is the named alternative)",
-    "cudart_error": "a cudaMemcpy2DAsync call returned a non-zero cudaError_t (the code is in the details)",
-    "not_parked": "the name is not parked (the source kits returned the original tensor here)",
-    "already_parked": "the name is already parked; park once, restore or unpark first",
-    "not_contiguous": "only a contiguous tensor is parked (a strided source would be copied through a device temporary of its own size)",
-    "layout_unsupported": "the streamed line needs a [..., N, N, C] tensor (N == N on the two token axes), a block dim of rows or cols, and dense blocks",
-    "window_invalid": "block must be in [1, N] and window >= 2 (one buffer computing, one prefetching)",
-    "fn_shape_mismatch": "fn returned a block whose shape or dtype differs from its input block (the streamed contract)",
-    "exact_unlabelled": "a streamed call must declare exact='bitwise' | 'band' | 'measured' with a reason (recorded, then measured)",
-    "device_mismatch": "a tensor handed to the lever lives on a device other than the one the settings name",
-    "graphs": "CUDA-graph capture is in the composed line (ctx.graphs) or the current stream is capturing: the side-stream ring and the host copies cannot be captured — the trunk runs eagerly",
-    "grad_enabled": "autograd is enabled (a requires_grad tensor or grad mode on a streamed call): the lever is inference-only; run under torch.no_grad()",
-    "not_applied": "host_park was not applied on this ctx (put 'host_park' on the big line and mem.apply(...) first)",
-    "closed": "the HostPark was closed; its buffers are released",
+    "no_cuda": "a CUDA device is configured but torch reports no CUDA device",
+    "bad_setting": "a setting is missing, malformed or out of range",
+    "pin_budget_exceeded": "total pinned memory would exceed pin_max_gb (no fallback to pageable memory)",
+    "host_ram_insufficient": (
+        "a pinned allocation exceeds the host's MemAvailable minus host_reserve_gb (no fallback to "
+        "pageable memory or swap)"
+    ),
+    "host_ram_unknown": "/proc/meminfo is not readable, so the required host RAM check cannot run",
+    "pin_alloc_failed": "torch failed to pin the buffer (locked-memory limit), with no fallback to pageable memory",
+    "cudart_unavailable": (
+        "cols='pitched' requires cudaMemcpy2DAsync from libcudart, which was not found (use cols='rowloop' instead)"
+    ),
+    "cudart_error": "a cudaMemcpy2DAsync call returned a non-zero cudaError_t",
+    "not_parked": "the name is not parked",
+    "already_parked": "the name is already parked (restore or unpark it first)",
+    "not_contiguous": "only contiguous tensors can be parked",
+    "layout_unsupported": (
+        "streaming requires a [..., N, N, C] tensor with equal token axes, a block dim of rows "
+        "or cols, and dense blocks"
+    ),
+    "window_invalid": "block must be in [1, N] and window must be >= 2",
+    "fn_shape_mismatch": "fn returned a block whose shape or dtype differs from its input block",
+    "exact_unlabelled": "a streamed call must declare exact='bitwise', 'band' or 'measured' with a reason",
+    "device_mismatch": "a tensor passed to host_park is on a different device than the configured one",
+    "graphs": (
+        "host offload copies cannot be used with CUDA graph capture (ctx.graphs is set or the "
+        "current stream is capturing)"
+    ),
+    "grad_enabled": "host_park supports inference only, but autograd is enabled (run under torch.no_grad())",
+    "not_applied": (
+        "host_park was not applied on this ctx (add 'host_park' to the big mode and call mem.apply(...) first)"
+    ),
+    "closed": "the HostPark is closed and its buffers are released",
 }
 
 _COLS_MODES = ("pitched", "rowloop")
 
 
 class OffloadRefusal(RefusalError):
-    """A named refusal of the lever: a :class:`opt_core.mem.registry.RefusalError` whose :class:`Refusal` names ``host_park``, the
-    precondition ``kind`` (a key of :data:`REFUSALS`, kept as ``.name``), the one-line ``reason`` and the ``details`` that decided it."""
+    """Error raised when an offload precondition fails."""
 
     def __init__(self, kind: str, reason: str, **details: Any):
         assert kind in REFUSALS, kind
@@ -112,24 +82,14 @@ class OffloadRefusal(RefusalError):
         super().__init__(refuse(LEVER, kind, reason, **details))
 
     def gate(self):
-        """The refusal in the core's :class:`opt_core.gates.Gate` form (name, ok=False, reason, details)."""
+        """Return this error as a failed Gate."""
         from opt_core.gates import Gate
 
         return Gate(name=f"{LEVER}:{self.name}", ok=False, reason=self.reason, details=dict(self.details))
 
 
-# ----------------------------------------------------------------------------------------------------------------- settings
 @dataclass(frozen=True)
 class Settings:
-    """The lever's named settings (all recorded). ``pin_max_gb`` and ``min_tokens`` have no default: the engine's big line states them.
-
-    ``block`` rows (columns) per streamed block; ``window`` device block buffers (>= 2); ``cols`` = ``"pitched"`` (cudaMemcpy2DAsync,
-    one call per column block per leading entry) or ``"rowloop"`` (one memcpy per row — the same bytes, more launches, no cudart
-    dependency); ``host_reserve_gb`` = host RAM kept free of pinned buffers; ``device`` = ``"cuda"`` (or ``"cuda:<i>"``) for the lever,
-    ``"cpu"`` for the CPU test line, which runs the same block schedule with plain copies, no pinning and no streams, and makes no
-    memory claim (an engine adapter never passes it).
-    """
-
     pin_max_gb: float
     min_tokens: int
     block: int = 256
@@ -156,11 +116,14 @@ class Settings:
 
     @classmethod
     def from_ctx(cls, ctx: Ctx) -> "Settings":
-        """The settings through the core grammar: ``ctx.setting("host_park", <name>)`` = the kit's ``ctx.settings["host_park"][<name>]``
-        when set, else the kit's ``ctx.settings["host_park"][<name>]``, else the class default (``pin_max_gb`` / ``min_tokens`` have
-        none: absent = ``bad_setting`` by name); ``device`` is the hook ``ctx.hooks["host_park"]["device"]`` (default ``"cuda"``). A
-        flag that fails its cast is the registry's refusal naming the flag; every value read is noted on the record."""
-        casts = {"pin_max_gb": float, "min_tokens": int, "block": int, "window": int, "cols": str, "host_reserve_gb": float}
+        casts = {
+            "pin_max_gb": float,
+            "min_tokens": int,
+            "block": int,
+            "window": int,
+            "cols": str,
+            "host_reserve_gb": float,
+        }
         vals: Dict[str, Any] = {}
         for key in SETTINGS:
             v = ctx.setting(LEVER, key, None, cast=casts[key])
@@ -168,8 +131,12 @@ class Settings:
                 vals[key] = v
         missing = [k for k in ("pin_max_gb", "min_tokens") if k not in vals]
         if missing:
-            raise OffloadRefusal("bad_setting", "required settings absent (the engine's big line states them; no library default)",
-                                 missing=missing, settings=[setting_ref(LEVER, m) for m in missing])
+            raise OffloadRefusal(
+                "bad_setting",
+                "required settings are missing (the big mode must set them)",
+                missing=missing,
+                settings=[setting_ref(LEVER, m) for m in missing],
+            )
         vals["device"] = ctx.hook(LEVER, "device", "cuda")
         return cls(**vals)
 
@@ -177,13 +144,11 @@ class Settings:
         return asdict(self)
 
 
-# ----------------------------------------------------------------------------------------------------------------- host RAM + cudart
 def host_mem_available_bytes(meminfo: str = "/proc/meminfo") -> int:
-    """MemAvailable from /proc/meminfo in bytes (the package's one reader, :func:`opt_core.mem.torch_hostpair.host_mem_available_bytes`);
-    ``host_ram_unknown`` when it cannot be read."""
+    """Return MemAvailable from /proc/meminfo in bytes."""
     try:
         return _host_mem_available_bytes(meminfo, lever=LEVER)
-    except PinRefused as r:                                       # the reader's one kind
+    except PinRefused as r:
         raise OffloadRefusal("host_ram_unknown", r.detail) from None
 
 
@@ -191,7 +156,7 @@ _CUDART: Dict[str, Any] = {"lib": None, "path": None, "tried": False}
 
 
 def _loaded_cudart_paths() -> List[str]:
-    """Paths of every libcudart mapped into this process (the copy torch loaded comes first in the candidate order)."""
+    """Return the paths of libcudart libraries mapped into this process."""
     paths: List[str] = []
     try:
         with open("/proc/self/maps") as fh:
@@ -206,11 +171,12 @@ def _loaded_cudart_paths() -> List[str]:
 
 
 def cudart() -> Tuple[Any, str]:
-    """The process's libcudart with ``cudaMemcpy2DAsync`` bound (the copy already mapped by torch first, then the nvidia wheel,
-    then torch/lib, then the soname); ``cudart_unavailable`` by name when none loads. Cached per process."""
+    """Load libcudart and bind cudaMemcpy2DAsync, preferring a copy already loaded."""
     if _CUDART["tried"]:
         if _CUDART["lib"] is None:
-            raise OffloadRefusal("cudart_unavailable", "no libcudart with cudaMemcpy2DAsync loadable via ctypes", tried=_CUDART["path"])
+            raise OffloadRefusal(
+                "cudart_unavailable", "no libcudart with cudaMemcpy2DAsync loadable via ctypes", tried=_CUDART["path"]
+            )
         return _CUDART["lib"], _CUDART["path"]
     _CUDART["tried"] = True
     cands = _loaded_cudart_paths()
@@ -235,8 +201,10 @@ def cudart() -> Tuple[Any, str]:
             lib = ctypes.CDLL(c)
             f = lib.cudaMemcpy2DAsync
             f.restype = ctypes.c_int
-            f.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
-                          ctypes.c_int, ctypes.c_void_p]
+            f.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+                ctypes.c_int, ctypes.c_void_p,
+            ]
             _CUDART["lib"], _CUDART["path"] = lib, c
             return lib, c
         except Exception:
@@ -248,23 +216,28 @@ def cudart() -> Tuple[Any, str]:
 _H2D, _D2H = 1, 2  # cudaMemcpyKind
 
 
-def memcpy2d_async(dst_ptr: int, dpitch: int, src_ptr: int, spitch: int, width: int, height: int, kind: int, stream: int) -> None:
-    """One pitched copy of ``height`` rows of ``width`` bytes (``cudaMemcpy2DAsync``); a non-zero cudaError_t is ``cudart_error``."""
+def memcpy2d_async(
+    dst_ptr: int, dpitch: int, src_ptr: int, spitch: int, width: int, height: int, kind: int, stream: int
+) -> None:
+    """Issue one cudaMemcpy2DAsync of `height` rows of `width` bytes."""
     lib, _ = cudart()
-    rc = lib.cudaMemcpy2DAsync(ctypes.c_void_p(dst_ptr), ctypes.c_size_t(dpitch), ctypes.c_void_p(src_ptr), ctypes.c_size_t(spitch),
-                               ctypes.c_size_t(width), ctypes.c_size_t(height), ctypes.c_int(kind), ctypes.c_void_p(stream))
+    rc = lib.cudaMemcpy2DAsync(
+        ctypes.c_void_p(dst_ptr), ctypes.c_size_t(dpitch), ctypes.c_void_p(src_ptr), ctypes.c_size_t(spitch),
+        ctypes.c_size_t(width), ctypes.c_size_t(height), ctypes.c_int(kind), ctypes.c_void_p(stream),
+    )
     if rc != 0:
-        raise OffloadRefusal("cudart_error", "cudaMemcpy2DAsync failed", cudaError=int(rc), memcpy_kind=kind, width=width, height=height)
+        raise OffloadRefusal(
+            "cudart_error", "cudaMemcpy2DAsync failed", cudaError=int(rc), memcpy_kind=kind, width=width, height=height
+        )
 
 
 def _dense_block(t3) -> bool:
-    """``[n, w, c]`` with a dense ``[w, c]`` inner plane (any row pitch): what a pitched copy can address."""
+    """Return whether `t3` is 3-D with its last two dims contiguous, as pitched copies require."""
     return t3.dim() == 3 and t3.stride(2) == 1 and t3.stride(1) == t3.shape[2]
 
 
-# ----------------------------------------------------------------------------------------------------------------- streams (cuda | cpu)
 class _Streams:
-    """The side copy stream and events on CUDA; every method a no-op on CPU (the same schedule, no concurrency)."""
+    """Manage a CUDA side stream for copies. All methods are no-ops on CPU."""
 
     def __init__(self, device: str):
         self.cuda = device != "cpu"
@@ -294,7 +267,7 @@ class _Streams:
             stream.wait_event(ev)
 
     def fence(self, src, dst):
-        """``dst`` waits everything enqueued on ``src`` so far (a device buffer allocated on ``src`` may be written on ``dst``)."""
+        """Make stream `dst` wait for `src`, so `dst` can use buffers allocated on `src`."""
         if self.cuda and src is not dst:
             ev = self.event()
             ev.record(src)
@@ -316,23 +289,24 @@ class _Streams:
             stream.synchronize()
 
 
-# ----------------------------------------------------------------------------------------------------------------- pinned budget
 class PinPool(_PinPool):
-    """The lever's binding of the package's ONE pinned host-buffer pool (:class:`opt_core.mem.torch_hostpair.PinPool`): budget
-    ``pin_max_gb``, host-RAM reserve ``host_reserve_gb`` (request + reserve must fit MemAvailable), plain host tensors on
-    ``device="cpu"`` (recorded ``pinned=False``; only the budget is enforced — the CPU test line, no memory claim), refusals worded as
-    this lever's (:class:`OffloadRefusal` ``pin_budget_exceeded`` · ``host_ram_insufficient`` · ``host_ram_unknown`` · ``pin_alloc_failed``);
-    ``alloc`` never returns a pageable buffer; ``release`` returns the bytes to the budget."""
+    """Pinned buffer pool capped by `pin_max_gb` and available host RAM, with no pageable fallback."""
 
     def __init__(self, settings: Settings):
-        super().__init__(int(settings.pin_max_gb * GiB), reserve_bytes=int(settings.host_reserve_gb * GiB), pin=settings.device != "cpu",
-                         pageable=False, lever=LEVER, avail=lambda: host_mem_available_bytes())
+        super().__init__(
+            int(settings.pin_max_gb * GiB),
+            reserve_bytes=int(settings.host_reserve_gb * GiB),
+            pin=settings.device != "cpu",
+            pageable=False,
+            lever=LEVER,
+            avail=lambda: host_mem_available_bytes(),
+        )
         self.s = settings
 
     def alloc(self, shape: Sequence[int], dtype, tag: str):
         try:
             return super().alloc(shape, dtype, tag)
-        except PinRefused as r:                                   # the pool's kinds ARE this lever's refusal names (one literal raise site each)
+        except PinRefused as r:
             if r.kind == "pin_budget_exceeded":
                 raise OffloadRefusal("pin_budget_exceeded", r.detail, **r.details) from None
             if r.kind == "host_ram_insufficient":
@@ -344,26 +318,24 @@ class PinPool(_PinPool):
             raise OffloadRefusal(r.kind, r.detail, **r.details) from None
 
 
-# ----------------------------------------------------------------------------------------------------------------- a parked tensor
 class HostTensor:
-    """A parked tensor: ``host`` (pinned, contiguous, the parked shape), block accessors that copy on the given stream (the compute
-    stream by default) and ``to_device`` / ``put`` for the whole tensor. Layout for rows / cols: ``[..., N, N, C]`` — leading dims are
-    one flattened batch; ``rows(i0, i1)`` → ``[..., i1-i0, N, C]``; ``cols(j0, j1)`` → ``[..., N, j1-j0, C]`` (pitched or rowloop).
-    Every accessor is ASYNCHRONOUS on its stream and returns no event: synchronise the stream before reading ``host`` after a
-    ``put*`` (``resident`` / ``stream_blocks`` do). Pinned-buffer lifetime: torch tracks the copies it issues (``copy_`` / ``to``)
-    and gates the pinned block's reuse on their events; the pitched ``cudaMemcpy2DAsync`` copies are invisible to torch, so
-    :meth:`HostPark.release` / :meth:`HostPark.close` synchronise the side and compute streams themselves before a buffer is freed."""
+    """Tensor in pinned host memory that can be copied to the GPU whole or in blocks.
+
+    Block copies need the layout [..., N, N, C]. Copies are asynchronous, so synchronize the stream
+    before reading `host` after a put.
+    """
 
     def __init__(self, park: "HostPark", name: str, host, shape: Tuple[int, ...], dtype):
         self.park, self.name, self.host, self.shape, self.dtype = park, name, host, tuple(shape), dtype
         self.pinned = park.pool.pin
         self.nbytes = host.numel() * host.element_size()
 
-    # --- layout helpers ---------------------------------------------------------------------------------------------------------
     def _pair_dims(self) -> Tuple[int, int, int, int]:
-        """(B, N, N, C) of the flattened layout; ``layout_unsupported`` otherwise."""
+        """Return (B, N, N, C) with leading dims flattened into B."""
         if len(self.shape) < 3 or self.shape[-3] != self.shape[-2]:
-            raise self.park._refuse("layout_unsupported", "rows/cols need [..., N, N, C]", name=self.name, shape=self.shape)
+            raise self.park._refuse(
+                "layout_unsupported", "rows/cols need [..., N, N, C]", name=self.name, shape=self.shape
+            )
         b = int(math.prod(self.shape[:-3])) if len(self.shape) > 3 else 1
         return b, self.shape[-3], self.shape[-2], self.shape[-1]
 
@@ -372,7 +344,10 @@ class HostTensor:
         return self.host.view(b, n, n, c)
 
     def _out(self, shape, out, stream):
-        """A device buffer for a block: the caller's ``out`` (fenced by the caller) or a fresh one, fenced from the compute stream."""
+        """Return `out`, or allocate a GPU buffer that `stream` can use.
+
+        Callers that pass `out` must handle stream synchronization themselves.
+        """
         import torch
 
         st = self.park.streams
@@ -382,9 +357,8 @@ class HostTensor:
         st.fence(st.compute(), stream)
         return g
 
-    # --- whole tensor ----------------------------------------------------------------------------------------------------------
     def to_device(self, stream=None):
-        """The whole parked tensor on the device (H2D on ``stream`` or the compute stream); the host copy stays parked."""
+        """Copy the whole host tensor to the GPU."""
         st = self.park.streams
         stream = stream or st.compute()
         with st.on(stream):
@@ -393,7 +367,7 @@ class HostTensor:
         return g
 
     def put(self, g, stream=None) -> None:
-        """Write a whole device tensor back (D2H) into the parked buffer; shape and dtype must match."""
+        """Copy a GPU tensor back into the host buffer."""
         self.park._check_like(self, g)
         st = self.park.streams
         stream = stream or st.compute()
@@ -401,14 +375,17 @@ class HostTensor:
             self.host.copy_(g, non_blocking=True)
         self.park._moved(d2h=self.nbytes)
 
-    # --- row blocks: contiguous slabs per leading entry -------------------------------------------------------------------------
     def _check_out(self, out, shape) -> None:
         if out is not None and (tuple(out.shape) != tuple(shape) or out.dtype != self.dtype):
-            raise self.park._refuse("fn_shape_mismatch", "out buffer differs from the block's shape/dtype", want=(tuple(shape), str(self.dtype)),
-                                    got=(tuple(out.shape), str(out.dtype)))
+            raise self.park._refuse(
+                "fn_shape_mismatch",
+                "out buffer differs from the block's shape/dtype",
+                want=(tuple(shape), str(self.dtype)),
+                got=(tuple(out.shape), str(out.dtype)),
+            )
 
     def rows(self, i0: int, i1: int, out=None, stream=None):
-        """Row block ``[..., i1-i0, N, C]`` on the device (H2D into ``out`` or a fresh buffer), asynchronous on ``stream``."""
+        """Copy the row block [..., i1-i0, N, C] to the GPU asynchronously."""
         b, n, _, c = self._pair_dims()
         st = self.park.streams
         stream = stream or st.compute()
@@ -422,7 +399,7 @@ class HostTensor:
         return out.view(self.shape[:-3] + (i1 - i0, n, c))
 
     def put_rows(self, i0: int, i1: int, g, stream=None) -> None:
-        """Write a row block back (D2H), asynchronous on ``stream``."""
+        """Copy a row block back to the host asynchronously."""
         b, n, _, c = self._pair_dims()
         st = self.park.streams
         stream = stream or st.compute()
@@ -433,9 +410,8 @@ class HostTensor:
                 h[k, i0:i1].copy_(gv[k], non_blocking=True)
         self.park._moved(d2h=g.numel() * g.element_size())
 
-    # --- column blocks: pitched 2-D copies (or the rowloop alternative; plain copies on the CPU line) --------------------------
     def cols(self, j0: int, j1: int, out=None, stream=None):
-        """Column block ``[..., N, j1-j0, C]`` on the device (pitched cudaMemcpy2DAsync, or rowloop), asynchronous on ``stream``."""
+        """Copy the column block [..., N, j1-j0, C] to the GPU asynchronously."""
         b, n, _, c = self._pair_dims()
         st = self.park.streams
         stream = stream or st.compute()
@@ -450,9 +426,15 @@ class HostTensor:
         elif self.park.cols_mode == "pitched":
             for k in range(b):
                 if not _dense_block(out[k]):
-                    raise self.park._refuse("layout_unsupported", "column block destination is not dense over [w, C]", strides=tuple(out[k].stride()))
-                memcpy2d_async(out[k].data_ptr(), out[k].stride(0) * es, h[k].data_ptr() + j0 * c * es, h[k].stride(0) * es,
-                               w * c * es, n, _H2D, st.raw(stream))
+                    raise self.park._refuse(
+                        "layout_unsupported",
+                        "column block destination is not dense over [w, C]",
+                        strides=tuple(out[k].stride()),
+                    )
+                memcpy2d_async(
+                    out[k].data_ptr(), out[k].stride(0) * es, h[k].data_ptr() + j0 * c * es, h[k].stride(0) * es,
+                    w * c * es, n, _H2D, st.raw(stream),
+                )
         else:
             with st.on(stream):
                 for k in range(b):
@@ -462,8 +444,10 @@ class HostTensor:
         return out.view(self.shape[:-3] + (n, w, c))
 
     def put_cols(self, j0: int, j1: int, g, stream=None) -> None:
-        """Write a column block back (D2H), asynchronous on ``stream``; the pitched path needs a dense ``[N, w, C]`` source per
-        leading entry (``layout_unsupported`` otherwise — never a temporary made on another stream)."""
+        """Copy a column block back to the host asynchronously.
+
+        Pitched copies require the last two dims of `g` to be contiguous.
+        """
         b, n, _, c = self._pair_dims()
         st = self.park.streams
         stream = stream or st.compute()
@@ -478,9 +462,15 @@ class HostTensor:
             for k in range(b):
                 src = gv[k]
                 if not _dense_block(src):
-                    raise self.park._refuse("layout_unsupported", "column block source is not dense over [w, C]", strides=tuple(src.stride()))
-                memcpy2d_async(h[k].data_ptr() + j0 * c * es, h[k].stride(0) * es, src.data_ptr(), src.stride(0) * es,
-                               w * c * es, n, _D2H, st.raw(stream))
+                    raise self.park._refuse(
+                        "layout_unsupported",
+                        "column block source is not dense over [w, C]",
+                        strides=tuple(src.stride()),
+                    )
+                memcpy2d_async(
+                    h[k].data_ptr() + j0 * c * es, h[k].stride(0) * es, src.data_ptr(), src.stride(0) * es,
+                    w * c * es, n, _D2H, st.raw(stream),
+                )
         else:
             with st.on(stream):
                 for k in range(b):
@@ -495,16 +485,15 @@ class HostTensor:
         (self.put_rows if dim == "rows" else self.put_cols)(a, b, g, stream)
 
 
-# ----------------------------------------------------------------------------------------------------------------- module parking
 class ModulePark:
-    """Every parameter / buffer of a module parked in pinned host memory (``p.data`` is the host buffer); ``resident`` brings them to the
-    device for one call: as a context, or through the forward hooks installed by :meth:`HostPark.park_module` (device copies
-    allocated on the compute stream, filled on the side stream behind a fence, the compute stream waits their ready event; dropped
-    after the call — inference only, never written back)."""
+    """Module parameters or buffers offloaded to pinned host memory and loaded to the GPU per call.
+
+    Inference only: the GPU copies are dropped after each call, never written back.
+    """
 
     def __init__(self, park: "HostPark", name: str, module, what: str):
         self.park, self.name, self.module, self.what = park, name, module, what
-        self.entries: List[Tuple[str, Any, Any]] = []       # (qualified name, parameter-or-buffer, host tensor)
+        self.entries: List[Tuple[str, Any, Any]] = []
         self.nbytes = 0
         self._hooks: List[Any] = []
         self._dev: List[Any] = []
@@ -537,7 +526,7 @@ class ModulePark:
         self.park._moved(h2d=self.nbytes)
 
     def resident_exit(self):
-        for (_, t, h) in self.entries:
+        for _, t, h in self.entries:
             t.data = h
         self._dev = []
 
@@ -550,21 +539,13 @@ class ModulePark:
             self.resident_exit()
 
 
-# ----------------------------------------------------------------------------------------------------------------- the lever
 class HostPark:
-    """The ``host_park`` lever: parked tensors and modules under one pinned budget, one side stream, one record.
-
-    ``check()`` runs the preconditions (``no_cuda``; ``cudart_unavailable`` when ``cols='pitched'``; the host RAM probe) and records
-    them; ``gate(n_tokens)`` records the size-gate crossing; ``park`` / ``park_like`` / ``get`` / ``unpark`` / ``release`` /
-    ``resident`` are the resident line; ``park_module`` / ``unpark_module`` park a module's tensors with per-call residency;
-    :meth:`stream_blocks` is the streamed line; ``record()`` is the applied-record entry; ``close()`` releases everything (a closed
-    park refuses by name). The lever never frees or mutates a device tensor it did not allocate.
-    """
+    """Offloaded tensors and modules sharing one pinned-memory budget and one copy stream."""
 
     def __init__(self, settings: Settings, tag: str = LEVER, ctx: Optional[Ctx] = None):
         self.s = settings
         self.tag = tag
-        self.ctx = ctx                             # the kit's registry context: census marks / skips / notes land on ctx.record
+        self.ctx = ctx
         self.device = settings.device
         self.cols_mode = settings.cols
         self.pool = PinPool(settings)
@@ -574,7 +555,7 @@ class HostPark:
         self.events: List[Dict[str, Any]] = []
         self.refusals: List[Dict[str, Any]] = []
         self.checks: List[Dict[str, Any]] = []
-        self.lines: List[str] = []                 # lines engaged, in order: resident:tensor | resident:module | streamed
+        self.lines: List[str] = []
         self.gate_crossed: Optional[bool] = None
         self.first_refusal: Optional[str] = None
         self.h2d_bytes = 0
@@ -583,7 +564,6 @@ class HostPark:
         self.closed = False
         self._t0 = time.time()
 
-    # --- bookkeeping ------------------------------------------------------------------------------------------------------------
     def _event(self, kind: str, **kw: Any) -> None:
         self.events.append({"event": kind, "t": round(time.time() - self._t0, 3), **kw})
 
@@ -602,8 +582,7 @@ class HostPark:
 
     @property
     def mode_ran(self) -> Optional[str]:
-        """The row-level mode field: the lines engaged (``resident:tensor`` · ``resident:module`` · ``streamed``, joined by ``+`` in
-        the order engaged), else ``refused:<first refusal>``, else ``below_gate`` when the gate said so, else None."""
+        """Return the offload paths that ran, or the reason none did, if known."""
         if self.lines:
             return "+".join(self.lines)
         if self.first_refusal is not None:
@@ -629,8 +608,13 @@ class HostPark:
 
     def _check_like(self, ht: HostTensor, g) -> None:
         if tuple(g.shape) != ht.shape or g.dtype != ht.dtype:
-            raise self._refuse("fn_shape_mismatch", "tensor differs from the parked shape/dtype", name=ht.name,
-                               parked=(ht.shape, str(ht.dtype)), given=(tuple(g.shape), str(g.dtype)))
+            raise self._refuse(
+                "fn_shape_mismatch",
+                "tensor differs from the parked shape/dtype",
+                name=ht.name,
+                parked=(ht.shape, str(ht.dtype)),
+                given=(tuple(g.shape), str(g.dtype)),
+            )
 
     def _alloc(self, shape, dtype, tag: str):
         try:
@@ -639,25 +623,32 @@ class HostPark:
             self._note(r)
             raise
 
-    # --- preconditions ------------------------------------------------------------------------------------------------------------
     def check(self) -> None:
-        """Preconditions, each recorded; the first absent one is a refusal by name (``no_cuda`` · ``host_ram_unknown`` ·
-        ``cudart_unavailable`` · ``graphs`` when the ctx composes on CUDA-graph capture); creates the side stream."""
+        """Check and record preconditions, raising on the first failure, then create the side stream."""
         import torch
 
         self._open()
         if self.ctx is not None and getattr(self.ctx, "graphs", False):
-            raise self._refuse("graphs", "ctx.graphs is set: the composed line captures CUDA graphs")
+            raise self._refuse("graphs", "ctx.graphs is set: this mode uses CUDA graph capture")
         if self.device != "cpu":
             if not torch.cuda.is_available():
                 raise self._refuse("no_cuda", f"settings.device={self.device} but torch.cuda.is_available() is False")
-            self.checks.append({"check": "cuda", "ok": True, "device": torch.cuda.get_device_name(torch.device(self.device))})
+            self.checks.append(
+                {"check": "cuda", "ok": True, "device": torch.cuda.get_device_name(torch.device(self.device))}
+            )
             try:
                 avail = host_mem_available_bytes()
             except OffloadRefusal as r:
                 self._note(r)
                 raise
-            self.checks.append({"check": "host_ram", "ok": True, "avail_gb": round(avail / GiB, 2), "reserve_gb": self.s.host_reserve_gb})
+            self.checks.append(
+                {
+                    "check": "host_ram",
+                    "ok": True,
+                    "avail_gb": round(avail / GiB, 2),
+                    "reserve_gb": self.s.host_reserve_gb,
+                }
+            )
             if self.cols_mode == "pitched":
                 try:
                     _, self.cudart_path = cudart()
@@ -666,13 +657,14 @@ class HostPark:
                     raise
                 self.checks.append({"check": "cudart", "ok": True, "path": self.cudart_path})
         else:
-            self.checks.append({"check": "cpu_line", "ok": True, "note": "no pinning, no streams, no memory claim"})
+            self.checks.append(
+                {"check": "cpu_line", "ok": True, "note": "CPU mode: no pinning, no side streams, no memory savings"}
+            )
         if self.streams is None:
             self.streams = _Streams(self.device)
         self._event("check", ok=True)
 
     def gate(self, n_tokens: int) -> bool:
-        """The size gate: True when ``n_tokens >= min_tokens`` (the lever engages), False = ``mode_ran below_gate``; both recorded."""
         self._open()
         crossed = int(n_tokens) >= self.s.min_tokens
         self._event("gate", n_tokens=int(n_tokens), min_tokens=self.s.min_tokens, crossed=crossed)
@@ -694,17 +686,18 @@ class HostPark:
         if t.device.type != want.type or (want.index is not None and t.device.index not in (None, want.index)):
             raise self._refuse("device_mismatch", f"{what} is on {t.device}, settings.device={self.device}")
 
-    # --- resident line: tensors ---------------------------------------------------------------------------------------------------
     def park(self, name: str, t, stream=None) -> HostTensor:
-        """Park ``t`` (contiguous, on the settings' device) under ``name``: a pinned buffer of its shape, D2H on ``stream`` (the
-        compute stream by default), synchronised before return so the caller may drop ``t`` (its device memory is the caller's)."""
+        """Copy a contiguous device tensor into a new pinned buffer under `name`.
+
+        Synchronizes before returning, so the caller may free `t`.
+        """
         self._open()
         st = self._ready()
         if name in self.tensors:
-            raise self._refuse("already_parked", f"{name} is parked", name=name)
+            raise self._refuse("already_parked", f"{name} is already parked", name=name)
         self._check_device(t, name)
         if getattr(t, "requires_grad", False):
-            raise self._refuse("grad_enabled", f"{name} requires grad: the parked buffer would carry autograd history", name=name)
+            raise self._refuse("grad_enabled", f"{name} requires grad (host_park supports inference only)", name=name)
         if not t.is_contiguous():
             raise self._refuse("not_contiguous", f"{name} is not contiguous", name=name, strides=tuple(t.stride()))
         host = self._alloc(tuple(t.shape), t.dtype, name)
@@ -715,24 +708,26 @@ class HostPark:
         ht = HostTensor(self, name, host, tuple(t.shape), t.dtype)
         self.tensors[name] = ht
         self._moved(d2h=ht.nbytes)
-        self._event("park", name=name, shape=list(t.shape), dtype=str(t.dtype), gb=round(ht.nbytes / GiB, 4), pinned=ht.pinned)
+        self._event(
+            "park", name=name, shape=list(t.shape), dtype=str(t.dtype), gb=round(ht.nbytes / GiB, 4), pinned=ht.pinned
+        )
         self._engaged("resident:tensor")
         return ht
 
     def park_like(self, name: str, shape: Sequence[int], dtype) -> HostTensor:
-        """An EMPTY parked buffer (the output of a streamed op, a double buffer); no D2H."""
         self._open()
         self._ready()
         if name in self.tensors:
-            raise self._refuse("already_parked", f"{name} is parked", name=name)
+            raise self._refuse("already_parked", f"{name} is already parked", name=name)
         host = self._alloc(tuple(shape), dtype, name)
         ht = HostTensor(self, name, host, tuple(shape), dtype)
         self.tensors[name] = ht
-        self._event("park_like", name=name, shape=list(shape), dtype=str(dtype), gb=round(ht.nbytes / GiB, 4), pinned=ht.pinned)
+        self._event(
+            "park_like", name=name, shape=list(shape), dtype=str(dtype), gb=round(ht.nbytes / GiB, 4), pinned=ht.pinned
+        )
         return ht
 
     def get(self, name: str) -> HostTensor:
-        """The parked tensor by name; ``not_parked`` by name otherwise (never the original)."""
         self._open()
         ht = self.tensors.get(name)
         if ht is None:
@@ -740,7 +735,7 @@ class HostPark:
         return ht
 
     def unpark(self, name: str, stream=None):
-        """Restore ``name`` to the device (H2D) and release its host buffer; returns the device tensor."""
+        """Copy `name` back to the device, free its host buffer, and return the device tensor."""
         ht = self.get(name)
         g = ht.to_device(stream)
         self.release(name)
@@ -748,15 +743,16 @@ class HostPark:
         return g
 
     def _quiesce(self) -> None:
-        """Every copy in flight on the side and compute streams has landed (the pitched cudart copies are invisible to torch's
-        pinned allocator, so the lever fences them itself before a pinned buffer is freed)."""
+        """Wait for copies on both streams before a pinned buffer is freed.
+
+        PyTorch's pinned allocator does not track direct cudaMemcpy2DAsync calls.
+        """
         st = self.streams
         if st is not None and st.cuda:
             st.sync(st.copy)
             st.sync(st.compute())
 
     def release(self, name: str) -> None:
-        """Drop a parked tensor's host buffer (its bytes return to the budget) after every in-flight copy landed."""
         ht = self.get(name)
         self._quiesce()
         del self.tensors[name]
@@ -765,18 +761,16 @@ class HostPark:
         self._event("release", name=name)
 
     def rename(self, old: str, new: str) -> None:
-        """Re-label a parked tensor (a streamed output becomes the next block's input without a copy)."""
         ht = self.get(old)
         if new in self.tensors:
-            raise self._refuse("already_parked", f"{new} is parked", name=new)
+            raise self._refuse("already_parked", f"{new} is already parked", name=new)
         del self.tensors[old]
         ht.name = new
         self.tensors[new] = ht
 
     @contextmanager
     def resident(self, name: str, writeback: bool = True) -> Iterator[Any]:
-        """Per-call residency of a parked tensor: the whole tensor H2D on enter (yielded), D2H back into the same buffer on exit
-        when ``writeback`` (the op's result replaces the parked bytes; synchronised), the device copy dropped on exit."""
+        """Yield a device copy of an offloaded tensor, writing it back on exit if `writeback`."""
         ht = self.get(name)
         st = self.streams
         g = ht.to_device()
@@ -790,14 +784,12 @@ class HostPark:
             self._event("resident_exit", name=name, writeback=writeback)
             del g
 
-    # --- resident line: modules -------------------------------------------------------------------------------------------------
     def park_module(self, module, name: str, what: str = "parameters", hooks: bool = True) -> ModulePark:
-        """Park every parameter (``what="parameters"``), buffer (``"buffers"``) or both (``"all"``) of ``module`` under ``name``; with
-        ``hooks`` the module's forward brings them to the device for the call and drops the copies after (inference only)."""
+        """Offload a module's tensors to pinned host memory, optionally with hooks that load them per forward."""
         self._open()
         self._ready()
         if name in self.modules:
-            raise self._refuse("already_parked", f"module {name} is parked", name=name)
+            raise self._refuse("already_parked", f"module {name} is already parked", name=name)
         if what not in ("parameters", "buffers", "all"):
             raise self._refuse("bad_setting", "what must be parameters | buffers | all", what=what)
         mp = ModulePark(self, name, module, what)
@@ -826,7 +818,6 @@ class HostPark:
         return mp
 
     def unpark_module(self, name: str) -> None:
-        """Restore the module's tensors to the device for good, remove the hooks, release the host buffers."""
         self._open()
         mp = self.modules.get(name)
         if mp is None:
@@ -840,34 +831,61 @@ class HostPark:
         del self.modules[name]
         self._event("unpark_module", name=name)
 
-    # --- streamed line ------------------------------------------------------------------------------------------------------------
-    def stream_blocks(self, fn: Callable, z, dim: str, block: Optional[int] = None, window: Optional[int] = None, out=None,
-                      exact: Optional[str] = None, reason: str = "") -> HostTensor:
-        """:func:`stream_blocks` with ``z`` / ``out`` given as parked names or :class:`HostTensor`; block / window default to the settings."""
+    def stream_blocks(
+        self,
+        fn: Callable,
+        z,
+        dim: str,
+        block: Optional[int] = None,
+        window: Optional[int] = None,
+        out=None,
+        exact: Optional[str] = None,
+        reason: str = "",
+    ) -> HostTensor:
         zt = self.get(z) if isinstance(z, str) else z
         ot = self.get(out) if isinstance(out, str) else out
-        return stream_blocks(fn, zt, dim, self.s.block if block is None else block, self.s.window if window is None else window,
-                             out=ot, exact=exact, reason=reason)
+        return stream_blocks(
+            fn,
+            zt,
+            dim,
+            self.s.block if block is None else block,
+            self.s.window if window is None else window,
+            out=ot,
+            exact=exact,
+            reason=reason,
+        )
 
-    # --- record -------------------------------------------------------------------------------------------------------------------
     def record(self) -> Dict[str, Any]:
-        """The applied-record entry: settings, ``mode_ran`` (``resident:tensor`` / ``resident:module`` / ``streamed`` joined by ``+``
-        | ``below_gate`` | ``refused:<name>`` | None), ``lines_ran``, ``gate_crossed``, checks, events, refusals, pinned peak / now,
-        bytes moved, the cudart path, the parked names."""
         return {
-            "lever": LEVER, "family": FAMILY, "tag": self.tag, "settings": self.s.as_dict(), "mode_ran": self.mode_ran, "ctx": self.ctx is not None,
-            "lines_ran": list(self.lines), "gate_crossed": self.gate_crossed,
-            "checks": list(self.checks), "events": list(self.events), "refusals": list(self.refusals),
-            "pinned_peak_gb": round(self.pool.bytes_peak / GiB, 4), "pinned_now_gb": round(self.pool.bytes_now / GiB, 4),
-            "pinned": self.pool.pin, "h2d_gb": round(self.h2d_bytes / GiB, 4), "d2h_gb": round(self.d2h_bytes / GiB, 4),
+            "lever": LEVER,
+            "family": FAMILY,
+            "tag": self.tag,
+            "settings": self.s.as_dict(),
+            "mode_ran": self.mode_ran,
+            "ctx": self.ctx is not None,
+            "lines_ran": list(self.lines),
+            "gate_crossed": self.gate_crossed,
+            "checks": list(self.checks),
+            "events": list(self.events),
+            "refusals": list(self.refusals),
+            "pinned_peak_gb": round(self.pool.bytes_peak / GiB, 4),
+            "pinned_now_gb": round(self.pool.bytes_now / GiB, 4),
+            "pinned": self.pool.pin,
+            "h2d_gb": round(self.h2d_bytes / GiB, 4),
+            "d2h_gb": round(self.d2h_bytes / GiB, 4),
             "cudart": self.cudart_path,
-            "parked": {n: {"shape": list(t.shape), "dtype": str(t.dtype), "gb": round(t.nbytes / GiB, 4)} for n, t in self.tensors.items()},
-            "parked_modules": {n: {"what": m.what, "n": len(m.entries), "gb": round(m.nbytes / GiB, 4)} for n, m in self.modules.items()},
+            "parked": {
+                n: {"shape": list(t.shape), "dtype": str(t.dtype), "gb": round(t.nbytes / GiB, 4)}
+                for n, t in self.tensors.items()
+            },
+            "parked_modules": {
+                n: {"what": m.what, "n": len(m.entries), "gb": round(m.nbytes / GiB, 4)}
+                for n, m in self.modules.items()
+            },
             "closed": self.closed,
         }
 
     def close(self) -> None:
-        """Release every parked buffer and module (modules are restored to the device first); the park refuses afterwards."""
         if self.closed:
             return
         self._quiesce()
@@ -880,23 +898,31 @@ class HostPark:
 
 
 def describe() -> Dict[str, Any]:
-    """The lever's static description for a registry / mode line: name, family, lines, exactness per line with its reason, settings."""
     return {
-        "name": LEVER, "family": FAMILY,
+        "name": LEVER,
+        "family": FAMILY,
         "lines": {
-            "resident": {"exact": "bitwise", "reason": "park/restore are byte copies; the op runs on the device at its own shapes"},
-            "streamed": {"exact": "declared per call (bitwise | band | measured)",
-                         "reason": "block-separable fn required; a GEMM in fn runs at M = block*N and cuBLAS may pick another kernel — measured"},
+            "resident": {
+                "exact": "bitwise",
+                "reason": "parking and restoring are byte copies, and the op runs on the device at its own shapes",
+            },
+            "streamed": {
+                "exact": "declared per call (bitwise | band | measured)",
+                "reason": (
+                    "block-separable fn required; a GEMM in fn runs at M = block*N and cuBLAS may pick "
+                    "another kernel — measured"
+                ),
+            },
         },
-        "settings": list(SETTINGS), "hooks": ("device",), "refusals": sorted(REFUSALS), "exact_labels": list(EXACT_LABELS),
+        "settings": list(SETTINGS),
+        "hooks": ("device",),
+        "refusals": sorted(REFUSALS),
+        "exact_labels": list(EXACT_LABELS),
     }
 
 
-# ----------------------------------------------------------------------------------------------------------------- the registry entry
 def _applies(ctx: Ctx) -> Optional[Refusal]:
-    """The lever's precondition check for :func:`opt_core.mem.apply`: the settings resolve (``bad_setting`` / the flag's refusal), the
-    ctx is not a graph-capturing line (``graphs``), and on a cuda device: cuda present (``no_cuda``), host RAM readable
-    (``host_ram_unknown``), libcudart loadable when ``cols='pitched'`` (``cudart_unavailable``). No allocation, no stream."""
+    """Check the offload preconditions without allocating. Return the failure, or None."""
     try:
         settings = Settings.from_ctx(ctx)
     except RefusalError as e:
@@ -919,49 +945,58 @@ def _applies(ctx: Ctx) -> Optional[Refusal]:
     return None
 
 
-@register(LEVER, family=FAMILY, exact="measured",
-          exact_reason="resident line bitwise (park / restore are byte copies; the op runs at its own shapes); streamed line declared "
-                       "per stream_blocks call (a block-separable fn is necessary, a shape-independent kernel choice is not given) and "
-                       "measured by the identity row",
-          applies=_applies, description="pinned-RAM parking of pair tensors / modules with per-call residency and row/column-block streaming",
-          preconditions=tuple(REFUSALS), settings=SETTINGS)
+@register(
+    LEVER,
+    family=FAMILY,
+    exact="measured",
+    exact_reason=(
+        "resident mode is bitwise exact, while streamed calls declare their exactness per call because cuBLAS may "
+        "pick a different kernel for block shapes"
+    ),
+    applies=_applies,
+    description=(
+        "parking of pair tensors and module weights in pinned host memory, copied to the GPU per "
+        "call or in row/column blocks"
+    ),
+    preconditions=tuple(REFUSALS),
+    settings=SETTINGS,
+)
 def host_park(ctx: Ctx) -> Applied:
-    """Apply (the registry contract): build the :class:`HostPark` from the ctx's settings and ``device`` hook, run :meth:`HostPark.check`
-    (each precondition recorded), attach it as ``ctx.host_park`` (:func:`park_of`), and return the :class:`Applied` whose ``settings``
-    are the values in force, whose ``undo`` is :meth:`HostPark.close`. The lever marks the census itself from its own paths
-    (``resident:tensor`` / ``resident:module`` / ``streamed`` through ``ctx.record.mark``; ``below_gate`` through ``ctx.record.skip``);
-    ``park.record()`` is the lever's detailed record for the kit's manifest."""
+    """Build and check a HostPark from the ctx settings, and attach it as `ctx.host_park`."""
     settings = Settings.from_ctx(ctx)
     park = HostPark(settings, tag=ctx.tag, ctx=ctx)
     park.check()
-    ctx.host_park = park                        # the adapter's handle (a dataclass instance takes the attribute)
-    return Applied(lever=LEVER, settings={**settings.as_dict(), "cudart": park.cudart_path, "pinned": park.pool.pin},
-                   sites=("ctx.host_park",),
-                   notes=["HostPark attached as ctx.host_park (park_of(ctx)); lines mark the census as resident:tensor / resident:module / "
-                          "streamed; the gate skips as below_gate:<n>/<min>; park.record() is the lever's detailed record"],
-                   undo=park.close)
+    ctx.host_park = park
+    return Applied(
+        lever=LEVER,
+        settings={**settings.as_dict(), "cudart": park.cudart_path, "pinned": park.pool.pin},
+        sites=("ctx.host_park",),
+        notes=["HostPark is available as ctx.host_park (use park_of(ctx)). park.record() returns the detailed record"],
+        undo=park.close,
+    )
 
 
 def park_of(ctx: Ctx) -> "HostPark":
-    """The :class:`HostPark` the lever attached to ``ctx`` at apply time; ``not_applied`` by name otherwise."""
     park = getattr(ctx, "host_park", None)
     if park is None:
         raise OffloadRefusal("not_applied", REFUSALS["not_applied"], prefix=getattr(ctx, "prefix", None))
     return park
 
 
-# ----------------------------------------------------------------------------------------------------------------- stream_blocks
-def stream_blocks(fn: Callable, z: HostTensor, dim: str, block: int, window: int, out: Optional[HostTensor] = None,
-                  exact: Optional[str] = None, reason: str = "") -> HostTensor:
-    """Run ``fn(block_dev, a, b) -> block_dev`` over the ``dim`` (``"rows"`` | ``"cols"``) blocks of a parked pair tensor ``z``
-    through ``window`` input and ``window`` output device block buffers; results land in ``out`` (a parked buffer of z's shape;
-    ``None`` = in place into ``z``, valid because a block-separable fn reads only the block it writes). Schedule per block k with
-    slot s = k % window: the side stream H2D-fills input slot s (behind the slot's previous done event) and records ready[s]; the
-    compute stream waits ready[s], runs ``fn`` (shape/dtype held to the input block: ``fn_shape_mismatch``), waits written[s]
-    (the slot's previous write-back), copies the result into output slot s, records done[s]; the side stream waits done[s],
-    D2H-writes output slot s to the host, records written[s]; blocks k+1 … k+window-1 are in flight meanwhile. Returns after the
-    side stream drained (every write-back landed; the host bytes are complete). ``exact`` must be declared (see the module
-    docstring); the call is one recorded event."""
+def stream_blocks(
+    fn: Callable,
+    z: HostTensor,
+    dim: str,
+    block: int,
+    window: int,
+    out: Optional[HostTensor] = None,
+    exact: Optional[str] = None,
+    reason: str = "",
+) -> HostTensor:
+    """Apply a block-separable `fn` to row or column blocks of an offloaded pair tensor.
+
+    Results go to `out`, or back into `z` if `out` is None. Returns after all host copies complete.
+    """
     import torch
 
     if not isinstance(z, HostTensor):
@@ -970,22 +1005,32 @@ def stream_blocks(fn: Callable, z: HostTensor, dim: str, block: int, window: int
     park._open()
     st = park._ready()
     if exact not in EXACT_LABELS or not str(reason or "").strip():
-        raise park._refuse("exact_unlabelled", f"exact={exact!r}, reason={reason!r}; declare one of {EXACT_LABELS} with a non-empty reason",
-                           fn=getattr(fn, "__name__", "?"))
+        raise park._refuse(
+            "exact_unlabelled",
+            f"exact={exact!r}, reason={reason!r}; declare one of {EXACT_LABELS} with a non-empty reason",
+            fn=getattr(fn, "__name__", "?"),
+        )
     if torch.is_grad_enabled():
-        raise park._refuse("grad_enabled", "torch grad mode is on for a streamed call (autograd would hold every block's intermediates)")
+        raise park._refuse("grad_enabled", "grad mode is on for a streamed call (run under torch.no_grad())")
     if st.cuda and torch.cuda.is_current_stream_capturing():
         raise park._refuse("graphs", "the current CUDA stream is capturing a graph")
     if dim not in ("rows", "cols"):
         raise park._refuse("layout_unsupported", "dim must be 'rows' or 'cols'", dim=dim)
     b, n, _, c = z._pair_dims()
     if block > n:
-        park._event("block_clamped", block=block, N=n)      # a line-wide block on a smaller item: one block of N rows, recorded
+        park._event("block_clamped", block=block, N=n)
         block = n
     if block < 1 or window < 2:
-        raise park._refuse("window_invalid", "block >= 1 and window >= 2", block=block, window=window, N=n)
+        raise park._refuse(
+            "window_invalid", "block must be >= 1 and window must be >= 2", block=block, window=window, N=n
+        )
     if out is not None and (out.shape != z.shape or out.dtype != z.dtype):
-        raise park._refuse("fn_shape_mismatch", "out differs from z in shape/dtype", out=(out.shape, str(out.dtype)), z=(z.shape, str(z.dtype)))
+        raise park._refuse(
+            "fn_shape_mismatch",
+            "out differs from z in shape/dtype",
+            out=(out.shape, str(out.dtype)),
+            z=(z.shape, str(z.dtype)),
+        )
     dst = out if out is not None else z
     nb = math.ceil(n / block)
     lead = z.shape[:-3]
@@ -1024,8 +1069,13 @@ def stream_blocks(fn: Callable, z: HostTensor, dim: str, block: int, window: int
         blk = slot_view(bufs[s], a, e).view(lead + ((e - a, n, c) if dim == "rows" else (n, e - a, c)))
         o = fn(blk, a, e)
         if not torch.is_tensor(o) or tuple(o.shape) != tuple(blk.shape) or o.dtype != blk.dtype:
-            raise park._refuse("fn_shape_mismatch", "fn must return a block of the input block's shape and dtype", k=k,
-                               got=(tuple(getattr(o, "shape", ())), str(getattr(o, "dtype", None))), want=(tuple(blk.shape), str(blk.dtype)))
+            raise park._refuse(
+                "fn_shape_mismatch",
+                "fn must return a block of the input block's shape and dtype",
+                k=k,
+                got=(tuple(getattr(o, "shape", ())), str(getattr(o, "dtype", None))),
+                want=(tuple(blk.shape), str(blk.dtype)),
+            )
         if used[s]:
             st.wait(comp, written[s])
         oslot = slot_view(obufs[s], a, e)
@@ -1042,7 +1092,21 @@ def stream_blocks(fn: Callable, z: HostTensor, dim: str, block: int, window: int
         comp.wait_stream(side)
         st.sync(side)
     del bufs, obufs
-    park._event("stream", name=z.name, out=dst.name, dim=dim, block=block, window=window, n_blocks=nb, N=n, C=c, batch=b,
-                exact=exact, reason=reason, cols_mode=park.cols_mode if dim == "cols" else None, s=round(time.time() - t0, 3))
+    park._event(
+        "stream",
+        name=z.name,
+        out=dst.name,
+        dim=dim,
+        block=block,
+        window=window,
+        n_blocks=nb,
+        N=n,
+        C=c,
+        batch=b,
+        exact=exact,
+        reason=reason,
+        cols_mode=park.cols_mode if dim == "cols" else None,
+        s=round(time.time() - t0, 3),
+    )
     park._engaged("streamed")
     return dst

@@ -1,16 +1,5 @@
-"""Test helpers a kit's adoption tests use: recorded fixture lines and recorded fixture manifests.
+"""Test helpers for comparing log lines and manifests, and running sharded code on threads."""
 
-Contract. Adoption of the core is accepted only when the kit's observable record is unchanged: :func:`golden_lines` matches the lines a
-formatter produced against the lines (a literal, or a regex given as ``re:<pattern>``, each matched against a full line —
-never a truncated copy) and returns every line left unmatched and every produced line the record forbids;
-:func:`manifest_diff` compares a manifest with a new one key by key (dotted paths) and returns the additions, the removals and
-the changed values — an adoption may add keys, never remove or change one.
-
-:func:`run_ranks` is the CPU launcher of the row-sharded family (:mod:`opt_core.mem.rowpair`): P "ranks" run as threads of one process on the
-``threaded`` comm backend (:class:`opt_core.mem.rowpair.dist.ThreadHub`), so a sharded statement is compared with its dense statement in one
-interpreter without a process group. The global torch RNG is shared by the rank threads: build random weights / inputs in the main thread and
-pass them in (or use a per-thread ``torch.Generator``); module-level monkeypatches are process-global — install them before ``run_ranks``.
-"""
 from __future__ import annotations
 
 import re
@@ -26,7 +15,7 @@ def _matches(spec: str, line: str) -> bool:
 
 
 def golden_lines(expected: Sequence[str], produced: Iterable[str], forbid: Sequence[str] = ()) -> dict:
-    """``{"unmatched": [expected specs no produced line matched], "forbidden": [produced lines a forbid spec matched], "ok": bool}``."""
+    """Match produced lines against literal or `re:` regex specs, and report forbidden lines."""
     produced = [ln.rstrip("\n") for ln in produced]
     unmatched = [spec for spec in expected if not any(_matches(spec, ln) for ln in produced)]
     forbidden = [ln for ln in produced if any(_matches(spec, ln) for spec in forbid)]
@@ -51,9 +40,7 @@ def _flatten(doc, prefix: str = "") -> dict:
 
 
 def manifest_diff(record: Mapping, new: Mapping, volatile: Sequence[str] = ()) -> dict:
-    """Key-by-key comparison of two manifests. ``volatile`` names dotted paths (or path prefixes) whose values may differ (wall
-    clocks, pids, temp paths). Returns ``{"added": [...], "removed": [...], "changed": {path: (record, new)}, "ok": bool}`` where
-    ``ok`` = nothing removed and nothing changed."""
+    """Compare manifests by dotted path, ignoring value changes under `volatile` paths."""
     a, b = _flatten(record), _flatten(new)
 
     def is_volatile(path):
@@ -66,11 +53,13 @@ def manifest_diff(record: Mapping, new: Mapping, volatile: Sequence[str] = ()) -
 
 
 def run_ranks(P: int, fn: Callable, *args, timeout_s: float = 600.0, **kwargs) -> list:
-    """Run ``fn(rank, P, *args, **kwargs)`` on P rank-threads sharing one :class:`opt_core.mem.rowpair.dist.ThreadHub`; returns the results
-    ordered by rank. Inside ``fn``, ``opt_core.mem.rowpair.dist.comm()`` is the calling thread's rank (``backend == "threaded"``) and every
-    primitive of the family works. The first rank that raises aborts the hub (peers blocked in a collective are released) and its traceback is
-    re-raised here as ``RuntimeError``; a run longer than ``timeout_s`` is an error naming the ranks still alive."""
+    """Run `fn(rank, P, *args, **kwargs)` on P threads and return results ordered by rank.
+
+    Threads share the global torch RNG and monkeypatches, so create random inputs and patches
+    before calling.
+    """
     from .mem.rowpair.dist import ThreadHub, clear_layout_cache, register_thread_comm, unregister_thread_comm
+
     P = int(P)
     hub = ThreadHub(P)
     out = [None] * P
@@ -80,10 +69,10 @@ def run_ranks(P: int, fn: Callable, *args, timeout_s: float = 600.0, **kwargs) -
         register_thread_comm(r, P, hub)
         try:
             out[r] = fn(r, P, *args, **kwargs)
-        except BaseException as e:  # noqa: BLE001 — every failure is reported with its rank
+        except BaseException as e:  # noqa: BLE001
             err[r] = (e, traceback.format_exc())
             try:
-                hub.bar.abort()                                             # unblock peers waiting in a collective
+                hub.bar.abort()  # Unblock peers waiting in a collective.
             except Exception:  # noqa: BLE001
                 pass
         finally:
@@ -101,7 +90,9 @@ def run_ranks(P: int, fn: Callable, *args, timeout_s: float = 600.0, **kwargs) -
             hub.bar.abort()
         except Exception:  # noqa: BLE001
             pass
-        raise RuntimeError(f"run_ranks(P={P}): ranks {alive} still running after {timeout_s}s (a rank skipped a collective?)")
+        raise RuntimeError(
+            f"run_ranks(P={P}): ranks {alive} still running after {timeout_s}s (a rank skipped a collective?)"
+        )
     first = [r for r in range(P) if err[r] is not None and not isinstance(err[r][0], threading.BrokenBarrierError)]
     rest = [r for r in range(P) if err[r] is not None]
     for r in first + rest:

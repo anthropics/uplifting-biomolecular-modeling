@@ -150,24 +150,24 @@
    "role": "sm80_fwd",
    "sha256": "463526b03d9be3ebe7f19e45a2dfca92f370dff42860963f5fe7781ee34ed686",
    "sources_sha256": {
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d16.cu": "76539b983a51e623a3b8e492b0b3310dad6d4a05f995a890746514a94355327a",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d32.cu": "b26c55672bef4df47d50db2e59adde8d1d40e4720c996088c79f0cdde8db95d6",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d64.cu": "44aee8ff73ab7163286fcf0866ca678c15bf97dae25b69d1f9528f83b51b74df",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_sm80.h": "11e0875f43676a211dbf5d78bf50202a4c51bf80d7cb5337602aa3c5811aae72",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/launch_sm80.cuh": "977ad52e011f71406bc6a3c1fb538e85f29c364d669858c33c2ec328cf59be28",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/triattn_sm80.cuh": "239ed0c6ee3e34402a46fc4269f926bff6d056ebab235907b672a2cdbd236def",
-    "triattn_sm80_abi.h": "1af1f61af9f4929989777d7215c21d0d71c0a3f6aa4de2eeed721fbac4ea5611",
-    "triattn_sm80_xla.cu": "62e6dee0b80ecf4480d42a8d1c15e996defb14484f9da5b38db97be55e2d57df"
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d16.cu": "053ab9fdfda55664c1c246c3209e823bffcbdd45640dd61e4d3e8a801336f583",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d32.cu": "f9478c62ee7cf397a0fddacc7e37f3cf77f9f109e65dd908b7643ce96d3d884d",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_d64.cu": "4b8c49a00fd1027709a6171f3b092128a0ec3cc997c2efefbc011ed654083aad",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/inst_sm80.h": "3fc290f60eecf4e2f5f061f47421d0e9c9aa8e21e66f0401765567a9a5db7d17",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/launch_sm80.cuh": "c9dccb1d5341b028b50c7d3403b19df9d33cff2d18f3843d07663d40fc573b43",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/triattn_sm80.cuh": "4bc15f2f0a37b664334292737c0cc5c83c99eae02356a2719536af6c476f5a88",
+    "triattn_sm80_abi.h": "c56b72782a0074f62c76c37959c48bce82da69219b9d81bd4d23c5d625693d4e",
+    "triattn_sm80_xla.cu": "e8f5c1d264c1156b95d07260c1093e90f05f48b842ff62a805d7024e216b6492"
    }
   },
   {
    "abi_version": 1,
    "arch": "sm_90a",
-   "build_s": 80.7,
-   "built_utc": "2026-09-12T06:52:46Z",
-   "bytes": 2200072,
+   "build_s": 94.0,
+   "built_utc": "2026-12-11T06:09:10Z",
+   "bytes": 2200080,
    "cudart": "static",
-   "cutlass_tag": "v4.7.1",
+   "cutlass_tag": "v4.2.0",
    "entry": "triattn_m1_xla_fwd",
    "file": "bin/cuda/sm_90a/libtriattn_m1_xla.so",
    "instantiations": [
@@ -218,22 +218,22 @@
     "GLIBC_max": "2.34"
    },
    "role": "m1_fwd",
-   "sha256": "9f9970752196c0c81d222a3790b10fa81e1976158212ac9f3e39ac9a33bb9dae",
+   "sha256": "6e08ed6ddad2793c5d853b25ad73932bb0383e03b4c30e13c9153cae5ce44581",
    "sources_sha256": {
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/fa3_utils.h": "776172706a741081ba0a32058ca6d0ce94bea976a5689d0965b162eaf7f5d9cc",
-    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/m1/triattn_m1_sm90.cuh": "55f5262071d0a26e74e6831610252d7795e81a06ca852bd6a92f5f555d3a1c75",
-    "triattn_m1_abi.h": "4b87c4b60d30f12f9f3a6f6fd588c72728fad7a441cbf6e3e293df7421dae5d7",
-    "triattn_m1_xla.cu": "fd618e535d63c5d53c3871100333539c1efbf1aa6f5864efc58b5bcc3b64b6f9"
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/fa3_utils.h": "ecf8374055ee61c8f79f9e82b26c968861080b2579a797b1853ca7fd9f5e5aed",
+    "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/m1/triattn_m1_sm90.cuh": "f19bc861a5b732e7ed96cb79e60e5a660caf88b1a2d674108eee59efb4e45b19",
+    "triattn_m1_abi.h": "43f828c4b31db0de1dacb7d3f9d1de201d384bb3dd63fb92caecb8eceab853ee",
+    "triattn_m1_xla.cu": "4d0b073f7a6e19e08d6c11dab3c215aeb3b7f9cd73e826b943ab95ef09466903"
    }
   },
   {
    "abi_version": 1,
    "arch": "sm_90a",
-   "build_s": 6.2,
-   "built_utc": "2026-09-11T15:43:18Z",
-   "bytes": 1370352,
+   "build_s": 7.1,
+   "built_utc": "2026-12-11T06:07:29Z",
+   "bytes": 1370360,
    "cudart": "static",
-   "device_prefix_bytes": 42559,
+   "device_prefix_bytes": 28867,
    "entry": "triattn_mw_cuda_fwd",
    "file": "bin/cuda/sm_90a/libtriattn_mw_cuda.so",
    "kind": "cuda",
@@ -272,24 +272,24 @@
     "GLIBC_max": "2.34"
    },
    "role": "fwd",
-   "sha256": "3fb0a62950de01c078528aaf8541b531160b4f25ddf5f245a97c2e83b8d7c32f",
+   "sha256": "a414b37c247cf4633d10775d411ecccec940ea0d74bdca72156456edcbb6e4ca",
    "sources_sha256": {
-    "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "aa22a8a237f1915f467b2091de84c7060790c1641f6c4d8b3758c33172cf1e33",
-    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "14eb59c6a2028df19fdc7ff34c180bd9acf0c292484bf3bb7ec013f447be33a5",
-    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu[device prefix]": "434e57cbbf16d7419d5824c1686c09d103bebe330dd9ae8488fcc82816ed3f61",
-    "triattn_cuda_abi.h": "1ddc93723760ceacae785fd0e089ad968359acdacbf2945ec5adef2e6f236dfe",
-    "triattn_mw_cuda.cu": "af9bb47d8597ac5221635f7c8a49717bd1057782511438c3ebef152fe27fac27"
+    "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "3a25f8d2c471b82c2b894fa2806aa98f11f4256ac4f540ef6b99668402f38c12",
+    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "fcb7e971d7dd0ff9c632f969747807d0e122ae9657fb59fcea7e93a47bbc758f",
+    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu[device prefix]": "b22568730cde07db31422fd596c88e07e76834f38b155d13ea8e95ca7ee9bd4f",
+    "triattn_cuda_abi.h": "711ef61e8fcfaecd1b0832a00254336e4f85b2771c4141baea4a1872bb7217d5",
+    "triattn_mw_cuda.cu": "880273d8b44a4abb07d2704239a50ee5f4d5fdecb2b877bd95fa781930259af8"
    },
    "split_mark": "#include <torch/types.h>"
   },
   {
    "abi_version": 2,
    "arch": "sm_90a",
-   "build_s": 6.2,
-   "built_utc": "2026-09-11T15:43:24Z",
-   "bytes": 1386744,
+   "build_s": 7.3,
+   "built_utc": "2026-12-11T06:07:36Z",
+   "bytes": 1386752,
    "cudart": "static",
-   "device_prefix_bytes": 43363,
+   "device_prefix_bytes": 29671,
    "entry": "triattn_mw_cuda_fwd_lse",
    "file": "bin/cuda/sm_90a/libtriattn_mw_cuda_lse.so",
    "kind": "cuda",
@@ -335,15 +335,15 @@
     "GLIBC_max": "2.34"
    },
    "role": "fwd_lse",
-   "sha256": "7b14bce069723235c444b47dd150398faf4cf30800f2aa62a064cd1f087f21a3",
+   "sha256": "2fe8301c09e17f3999c37a546e806b1645535f6705038a5504395b67b6c7d6e3",
    "sources_sha256": {
-    "csrc/cuda_lse.patch": "40a08a06e2683f3e22bc851bd3c3729060f44b73764611c86e5f53fcbc042ea4",
-    "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "aa22a8a237f1915f467b2091de84c7060790c1641f6c4d8b3758c33172cf1e33",
-    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "14eb59c6a2028df19fdc7ff34c180bd9acf0c292484bf3bb7ec013f447be33a5",
-    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu[device prefix]": "434e57cbbf16d7419d5824c1686c09d103bebe330dd9ae8488fcc82816ed3f61",
-    "triattn_cuda_abi.h": "1ddc93723760ceacae785fd0e089ad968359acdacbf2945ec5adef2e6f236dfe",
-    "triattn_mw.cu[device prefix + cuda_lse.patch]": "03ae9ca06fbd8c380f7a93e6d7002cb8c19a5ae1a24fb5258a93a00a0263b328",
-    "triattn_mw_cuda.cu": "af9bb47d8597ac5221635f7c8a49717bd1057782511438c3ebef152fe27fac27"
+    "csrc/cuda_lse.patch": "651fd077b27c2ae51f3195993d5c91c7711ad118b21eb75304b3216b3bf0d3a7",
+    "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "3a25f8d2c471b82c2b894fa2806aa98f11f4256ac4f540ef6b99668402f38c12",
+    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "fcb7e971d7dd0ff9c632f969747807d0e122ae9657fb59fcea7e93a47bbc758f",
+    "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu[device prefix]": "b22568730cde07db31422fd596c88e07e76834f38b155d13ea8e95ca7ee9bd4f",
+    "triattn_cuda_abi.h": "711ef61e8fcfaecd1b0832a00254336e4f85b2771c4141baea4a1872bb7217d5",
+    "triattn_mw.cu[device prefix + cuda_lse.patch]": "2421a1f55bc2a438942a9e940615925fed09868b7b6b85724df3a10b05c78911",
+    "triattn_mw_cuda.cu": "880273d8b44a4abb07d2704239a50ee5f4d5fdecb2b877bd95fa781930259af8"
    },
    "split_mark": "#include <torch/types.h>"
   },
@@ -4368,7 +4368,7 @@
    "role": "fwd_lse",
    "sha256": "32b41416a8711b7338065c22e121a29c1de649b830b1116652259601d38b8835",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -4529,7 +4529,7 @@
    "role": "fwd_lse",
    "sha256": "7114e863e7c04042ae5e79f135cfd28b07c19c1ca7372aeb80effc2bd1f7f3cd",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -4687,7 +4687,7 @@
    "role": "fwd_lse",
    "sha256": "5c9eb0402c1c0e026c0a75de51e3122f912b55899182cb5da8d1cd71f3a0ee6d",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -4848,7 +4848,7 @@
    "role": "fwd_lse",
    "sha256": "f7716f4964738b39008d3ca5f55eb259746779c2ea202d0ec27c5ba33078adcd",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5005,7 +5005,7 @@
    "role": "fwd_lse",
    "sha256": "101ca22a3febd59314b3693bfe02637debabe2a3e65bbcdbb6c277312a844af4",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5167,7 +5167,7 @@
    "role": "fwd_lse",
    "sha256": "856ebbd8e8884b266132433caa98c2cd681c1c96bdbda25c8371afae80681be2",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5324,7 +5324,7 @@
    "role": "fwd_lse",
    "sha256": "10c1b678f0e2ee8733ceec415027ae4741e05d65c3353353a4bd5582aef899a4",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5486,7 +5486,7 @@
    "role": "fwd_lse",
    "sha256": "0ff1971dc6f7a5593c57f821db4e3a430edddc4ad7db021b164e337c6677dbef",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5642,7 +5642,7 @@
    "role": "fwd_lse",
    "sha256": "4479c309bbce523962208fd27784e984f779629db91ee7b716209dd8308cc52e",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5801,7 +5801,7 @@
    "role": "fwd_lse",
    "sha256": "a6dc3fcc2e02131047876b6130dd828f5223286fdc0ee14a0141ae8b1dbd5746",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -5956,7 +5956,7 @@
    "role": "fwd_lse",
    "sha256": "5647b872bf0e979c7abb5507fd146a07ed663a68a09b54e949f34956a4956774",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -6116,7 +6116,7 @@
    "role": "fwd_lse",
    "sha256": "2702ab45b8b5bdd38f7cbf1252e305c65700f4304f51659aa72edcca52cdd0ac",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10140,7 +10140,7 @@
    "role": "fwd_lse",
    "sha256": "fd8faed52ec29119924fd2c6b47b8be4f5ff8696e111f1fca6b038496f2b3f74",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10301,7 +10301,7 @@
    "role": "fwd_lse",
    "sha256": "5daa2f042add7c46a1863dea5b4606c5ccf023028f8d35add48442e9224e0756",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10459,7 +10459,7 @@
    "role": "fwd_lse",
    "sha256": "3228add1de77825559deed9ca86fe79d72b7efeaee3ecbb8d54948ccd5664929",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10620,7 +10620,7 @@
    "role": "fwd_lse",
    "sha256": "2da25259f31968918b86ac729d8cf3c63585b5f63b62c8de21051efd5060aa04",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10777,7 +10777,7 @@
    "role": "fwd_lse",
    "sha256": "c9b84d4a8ea0ba95810536f811616bd5266417287769982fc5e805eed79f9050",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -10939,7 +10939,7 @@
    "role": "fwd_lse",
    "sha256": "4325d663fc433866323d10e9454f71050d3c872731ef18b334bb33fd90e74d02",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11096,7 +11096,7 @@
    "role": "fwd_lse",
    "sha256": "3bb6b0e4bb66d7086cb2016cecd8ca4f6ff8f223f4c09937176fd38ba31fb71c",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11258,7 +11258,7 @@
    "role": "fwd_lse",
    "sha256": "58668dde56e27fbd30cc012bfb1d46ad014a4fe19b2312f49db7451170c9315a",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11414,7 +11414,7 @@
    "role": "fwd_lse",
    "sha256": "49adb25f729ee600b255e0dc29d1ec479f7da371d04becf10115f882ae7d1052",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11573,7 +11573,7 @@
    "role": "fwd_lse",
    "sha256": "81731f0f6e909914a5b112d2180ccd9bdc13f7a9832a188b2a5723d5587bf79b",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11728,7 +11728,7 @@
    "role": "fwd_lse",
    "sha256": "ee3cf5194f4d8821f4294535be264f582b3dd607c9a4e83dff5f7491d8835c60",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11888,7 +11888,7 @@
    "role": "fwd_lse",
    "sha256": "331fb814a5b99140e9636b0590c665c53037e22154d0554a34f7d77603805fa6",
    "source": "kernels/triattn_xla/csrc/k2b_lse_kernel.py::_flash_triattn_fwd_lse",
-   "source_sha256": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
+   "source_sha256": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
    "triton": "3.7.1"
   },
   {
@@ -11921,10 +11921,10 @@
    },
    "sha256": "df93725ed04d0486823b615b3765f1141c42ae22239fe17aa9638cc61c5d63bb",
    "sources_sha256": {
-    "cubin_launch.cc": "168b32a4494b5c30754b9566e129f4edbe04906f6bf0bf6944f3e6671a422ec6",
-    "triattn_cuda_abi.h": "1ddc93723760ceacae785fd0e089ad968359acdacbf2945ec5adef2e6f236dfe",
+    "cubin_launch.cc": "a06a2380879a8335fe20c6d7b023c2282cfeedea01f4cf774af61a0666c4905b",
+    "triattn_cuda_abi.h": "711ef61e8fcfaecd1b0832a00254336e4f85b2771c4141baea4a1872bb7217d5",
     "triattn_m1_abi.h": "ac8a0bdea49bb68bc5e6c8408bb0d2a84cff745702c186cf10d4ba26c2d5de09",
-    "triattn_sm80_abi.h": "1af1f61af9f4929989777d7215c21d0d71c0a3f6aa4de2eeed721fbac4ea5611"
+    "triattn_sm80_abi.h": "c56b72782a0074f62c76c37959c48bce82da69219b9d81bd4d23c5d625693d4e"
    },
    "tag": "ffi-0.1"
   },
@@ -11957,28 +11957,28 @@
    },
    "sha256": "28c7450ef0ec0fbcde1b969748db7a7e71a20d9202fe0a69510e1f4461aec511",
    "sources_sha256": {
-    "cubin_launch.cc": "168b32a4494b5c30754b9566e129f4edbe04906f6bf0bf6944f3e6671a422ec6",
-    "triattn_cuda_abi.h": "1ddc93723760ceacae785fd0e089ad968359acdacbf2945ec5adef2e6f236dfe",
+    "cubin_launch.cc": "a06a2380879a8335fe20c6d7b023c2282cfeedea01f4cf774af61a0666c4905b",
+    "triattn_cuda_abi.h": "711ef61e8fcfaecd1b0832a00254336e4f85b2771c4141baea4a1872bb7217d5",
     "triattn_m1_abi.h": "ac8a0bdea49bb68bc5e6c8408bb0d2a84cff745702c186cf10d4ba26c2d5de09",
-    "triattn_sm80_abi.h": "1af1f61af9f4929989777d7215c21d0d71c0a3f6aa4de2eeed721fbac4ea5611"
+    "triattn_sm80_abi.h": "c56b72782a0074f62c76c37959c48bce82da69219b9d81bd4d23c5d625693d4e"
    },
    "tag": "ffi-0.3"
   }
  ],
  "schema": "triattn_xla/manifest/v1",
  "sources_sha256": {
-  "csrc/build.py": "ab914597208a1d6960098addac04738ceb0bdb4e8f14c8cae8836d96c58597dd",
-  "csrc/cubin_launch.cc": "168b32a4494b5c30754b9566e129f4edbe04906f6bf0bf6944f3e6671a422ec6",
-  "csrc/cuda_lse.patch": "40a08a06e2683f3e22bc851bd3c3729060f44b73764611c86e5f53fcbc042ea4",
-  "csrc/k2b_lse_kernel.py": "0d774ac88cac0d302e9e5ff2d5e8fd4efaede7a127035dde42066fef4a08968a",
-  "csrc/triattn_cuda_abi.h": "1ddc93723760ceacae785fd0e089ad968359acdacbf2945ec5adef2e6f236dfe",
-  "csrc/triattn_m1_abi.h": "4b87c4b60d30f12f9f3a6f6fd588c72728fad7a441cbf6e3e293df7421dae5d7",
-  "csrc/triattn_m1_xla.cu": "fd618e535d63c5d53c3871100333539c1efbf1aa6f5864efc58b5bcc3b64b6f9",
-  "csrc/triattn_mw_cuda.cu": "af9bb47d8597ac5221635f7c8a49717bd1057782511438c3ebef152fe27fac27",
-  "csrc/triattn_sm80_abi.h": "1af1f61af9f4929989777d7215c21d0d71c0a3f6aa4de2eeed721fbac4ea5611",
-  "csrc/triattn_sm80_xla.cu": "62e6dee0b80ecf4480d42a8d1c15e996defb14484f9da5b38db97be55e2d57df",
-  "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "aa22a8a237f1915f467b2091de84c7060790c1641f6c4d8b3758c33172cf1e33",
-  "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "14eb59c6a2028df19fdc7ff34c180bd9acf0c292484bf3bb7ec013f447be33a5"
+  "csrc/build.py": "52081e3036005833157ec00b31da1d97b229f4908a95a802df0554cdf05931c9",
+  "csrc/cubin_launch.cc": "a06a2380879a8335fe20c6d7b023c2282cfeedea01f4cf774af61a0666c4905b",
+  "csrc/cuda_lse.patch": "651fd077b27c2ae51f3195993d5c91c7711ad118b21eb75304b3216b3bf0d3a7",
+  "csrc/k2b_lse_kernel.py": "79b931c272348603c14d7054fe9bb8cd2bca88fd22d810d1f695b82aba9ecc75",
+  "csrc/triattn_cuda_abi.h": "711ef61e8fcfaecd1b0832a00254336e4f85b2771c4141baea4a1872bb7217d5",
+  "csrc/triattn_m1_abi.h": "43f828c4b31db0de1dacb7d3f9d1de201d384bb3dd63fb92caecb8eceab853ee",
+  "csrc/triattn_m1_xla.cu": "4d0b073f7a6e19e08d6c11dab3c215aeb3b7f9cd73e826b943ab95ef09466903",
+  "csrc/triattn_mw_cuda.cu": "880273d8b44a4abb07d2704239a50ee5f4d5fdecb2b877bd95fa781930259af8",
+  "csrc/triattn_sm80_abi.h": "c56b72782a0074f62c76c37959c48bce82da69219b9d81bd4d23c5d625693d4e",
+  "csrc/triattn_sm80_xla.cu": "e8f5c1d264c1156b95d07260c1093e90f05f48b842ff62a805d7024e216b6492",
+  "kernels/triattn/cuda_sm90a/csrc/mw_ptx.h": "3a25f8d2c471b82c2b894fa2806aa98f11f4256ac4f540ef6b99668402f38c12",
+  "kernels/triattn/cuda_sm90a/csrc/triattn_mw.cu": "fcb7e971d7dd0ff9c632f969747807d0e122ae9657fb59fcea7e93a47bbc758f"
  },
  "written_utc": "2026-09-12T06:53:25Z"
 }

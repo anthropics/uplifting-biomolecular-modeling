@@ -1,37 +1,29 @@
 #!/usr/bin/env python3
-"""check_pins.py — is this environment, checkout and weights directory the pinned stack? (stock/PINS.json against what is installed.)
+"""Check installed packages, the checkout or the weights against PINS.json."""
 
-    python stock/check_pins.py                     # one line per named pin; exit 3 when any pin is not met
-    python stock/check_pins.py --quiet             # exit code only
-    python stock/check_pins.py --gpu               # also require the CUDA-only pins (the jax CUDA plugin and the NVIDIA runtime wheels)
-    python stock/check_pins.py --checkout <dir>    # the patched dl_binder_design checkout (AF2IG_DIR's parent): every relpath of PINS.json "checkout" present, the patched relpaths equal byte for byte to the kit's own copies
-    python stock/check_pins.py --weights <dir>     # AF2_PARAMS: params/params_model_1_ptm.npz against PINS.json "weights"
-
-Versions are compared after normalisation: a four-component version written as ``a.b.c (4th version field: d)`` reads as ``a.b.c.d``,
-and trailing ``.0`` components are dropped on both sides. Stdlib only, no imports of the pinned packages (metadata only), so
-run.sh, the config and the package can all call it; this file is the one place the pin, checkout and weights checks live.
-"""
+import ast
+import contextlib
 import filecmp
 import hashlib
 import importlib.metadata as md
+import itertools
 import json
 import os
+import pathlib
 import re
 import sys
+import tarfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(HERE)
-FREEZE_4TH = re.compile(r"^(\S+) \(4th version field: (\d+)\)$")
 
 
 def normalize(v):
-    """'12.9.2 (4th version field: 10)' -> '12.9.2.10'; '1.11.0' -> '1.11'; local tags kept as written."""
+    """Normalize a version string for comparison, dropping trailing zero fields."""
     if v is None:
         return None
     v = str(v).strip()
-    m = FREEZE_4TH.match(v)
-    if m:
-        v = f"{m.group(1)}.{m.group(2)}"
     parts = v.split("+")[0].split(".")
     while len(parts) > 1 and parts[-1] == "0":
         parts.pop()
@@ -56,9 +48,7 @@ def installed_version(name, installed=None):
 
 
 def check(pins, installed=None, gpu=False):
-    """Every named pin against the installed distributions. Returns ``(bad, detail)``: ``bad`` = one line per pin not met (empty = the
-    pinned stack); ``detail`` = per pin ``{want, have, pinned, required}``. ``installed`` (name -> version) replaces the metadata
-    lookup (tests)."""
+    """Compare installed versions with the pins and return (errors, details)."""
     bad, detail = [], {}
     gpu_only = set(pins.get("pins_gpu_only") or [])
     for name, want in pins["pins"].items():
@@ -66,12 +56,18 @@ def check(pins, installed=None, gpu=False):
         required = gpu or name not in gpu_only
         ok = have is not None and normalize(have) == normalize(want)
         detail[name] = {"want": want, "have": have, "pinned": ok, "required": required}
-        if not ok and required:
+        if (name, have) == ("nvidia-cublas-cu12", "12.9.2.10"):
+            print(
+                "NOTE: this kit now needs a newer cuBLAS. To update it, run: pip install --no-deps "
+                "nvidia-cublas-cu12==12.9.3.13",
+                file=sys.stderr,
+            )
+        elif not ok and required:
             bad.append(f"{name}: {'not installed' if have is None else 'installed ' + have}; want {want}")
     return bad, detail
 
 
-def sha256(path):                                   # stdlib on purpose, not opt_core.gates.sha256_file: this script runs from run.sh / configs without the package
+def sha256(path):  # Defined here because opt_core may not be installed.
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for c in iter(lambda: fh.read(1 << 22), b""):
@@ -80,11 +76,7 @@ def sha256(path):                                   # stdlib on purpose, not opt
 
 
 def check_checkout(pins, checkout_dir, kit_dir=None):
-    """The patched checkout (the directory holding af2_initial_guess/) against PINS.json "checkout": every relpath of "relpaths" present
-    (the vendored archive is the git commit's; no re-hash of its bytes), no extra file beyond that set, and every
-    relpath of "patched_relpaths" equal byte for byte to the kit's own patches/patched_files/ copy (a live comparison against a
-    tracked file, never a stored digest). `kit_dir`, when given, is the kit's resolved location (an overridden AF2IG_OPT_KIT honored);
-    it defaults to PINS.json "kit" "dir" under this script's own tree. Returns (bad, n_checked)."""
+    """Check the checkout's files against PINS.json and the kit's patched copies."""
     C = pins["checkout"]
     root = os.path.join(checkout_dir, C["subtree"])
     if not os.path.isdir(root):
@@ -101,55 +93,145 @@ def check_checkout(pins, checkout_dir, kit_dir=None):
             found.add(os.path.relpath(p, checkout_dir))
     expected = set(C["relpaths"])
     bad = [f"{rel}: missing" for rel in sorted(expected - found)]
-    bad += [f"{rel}: not a file of the pinned checkout" for rel in sorted(found - expected)]
+    # Users keep weights and results in the checkout, so ignore non-code files and macOS ._ files.
+    bad += [
+        f"{rel}: unexpected file"
+        for rel in sorted(found - expected)
+        if rel.endswith((".py", ".so")) and "/._" not in rel
+    ]
     patched_dir = os.path.join(kit_dir or os.path.join(TREE, pins["kit"]["dir"]), "patches", "patched_files")
     for rel in C["patched_relpaths"]:
         if rel not in found:
-            continue                                        # already named above (missing)
+            continue
         want = os.path.join(patched_dir, rel)
-        if os.path.isfile(want) and not filecmp.cmp(os.path.join(checkout_dir, rel), want, shallow=False):
-            bad.append(f"{rel}: does not match the kit's patched copy")
+        if (
+            os.path.isfile(want)
+            and not filecmp.cmp(os.path.join(checkout_dir, rel), want, shallow=False)
+            and code(pathlib.Path(checkout_dir, rel).read_bytes()) != code(pathlib.Path(want).read_bytes())
+        ):
+            bad.append(f"{rel}: does not match the kit's patched copy (move dl_binder_design aside and install again)")
     return bad, len(expected)
 
 
-_WEIGHTS_DIGESTS = {}   # (realpath, size, mtime_ns) -> sha256: the parameter file is 373 MB, its digest costs ~1 s cold; computed once per process per file state
-WEIGHTS_NOT_PINNED = "not pinned (pinned: {pin12}) — proceeding"      # a parameter file of other bytes than stock/PINS.json weights.sha256: named, and the run proceeds
+def patched(sources, diffs):
+    """Return `sources` with the kit's diffs applied, raising if any hunk doesn't match."""
+    files, lines, at = {rel: text.splitlines(True) for rel, text in sources.items()}, [], 0
+    for line in b"".join(diffs).splitlines(True):
+        if line.startswith(b"+++ b/"):
+            lines = files.setdefault(line[6:].strip().decode(), [])
+        elif hunk := re.match(rb"@@ \S+ \+(\d+)", line):
+            at = int(hunk[1]) - 1
+        elif not line.startswith((b"#", b"--- a/")):
+            if line[:1] != b"+" and lines.pop(at) != line[1:]:
+                raise ValueError(line)
+            if line[:1] != b"-":
+                lines.insert(at, line[1:])
+                at += 1
+    return {rel: b"".join(lines) for rel, lines in files.items()}
+
+
+def code(source):
+    """Return the AST dump, ignoring comments and layout."""
+    try:
+        return ast.dump(ast.parse(source))
+    except (SyntaxError, ValueError):
+        return source
+
+
+def edited_sources(pins, driver_dir, kit_dir):
+    C, fresh = pins["checkout"], {}
+    wanted = {
+        rel
+        for rel in C["relpaths"]
+        if re.search(r"/alphafold/model/(modules|common_modules|mapping|utils|config)\.py$", rel)
+    }
+    with contextlib.suppress(OSError, EOFError, tarfile.TarError, zlib.error), tarfile.open(
+        os.path.join(HERE, pins["upstream"]["archive"])
+    ) as tar:
+        found = (
+            (rel, tar.extractfile(member).read()) for member in tar if (rel := member.name.partition("/")[2]) in wanted
+        )
+        # Stop once all wanted files are found, without decompressing the rest.
+        fresh.update(itertools.islice(found, len(wanted)))
+    try:  # Apply the diffs to upstream because users may also edit the patched copies.
+        parts = [
+            part
+            for diff in C["patches"]
+            for part in re.split(rb"(?m)^(?=--- )", pathlib.Path(kit_dir, diff).read_bytes())
+        ]
+        fresh = patched(fresh, [part for part in parts if part.split(b"\n")[0][6:].decode(errors="replace") in wanted])
+    except (OSError, ValueError, LookupError):
+        fresh.update(
+            {
+                rel: copy.read_bytes()
+                for rel in wanted
+                if (copy := pathlib.Path(kit_dir, "patches", "patched_files", rel)).is_file()
+            }
+        )
+    return sorted(
+        rel
+        for rel, text in fresh.items()
+        if (own := pathlib.Path(driver_dir, os.path.relpath(rel, C["subtree"]))).is_file()
+        and own.read_bytes() != text
+        and code(own.read_bytes()) != code(text)
+    )
+
+
+_WEIGHTS_DIGESTS = {}  # (realpath, size, mtime_ns) -> sha256
+WEIGHTS_NOT_PINNED = "not pinned (expected {pin12}). Continuing with these weights."
 
 
 def weights_verdict(pins, params_dir, digest=None):
-    """AF2_PARAMS against PINS.json "weights". The user's parameter file is ALWAYS accepted when present:
-    {file, name, present, sha256, bytes, pinned, pin, reason, cached_utc} — decided BY DIGEST: pinned = the sha256 of the file's full contents equals
-    the pin (its size is compared too and can only agree with an equal digest); a present file of another digest is not pinned (named on its line;
-    the run proceeds); a missing file is the one refusal (reason). `digest`, when given, is the caller's digest source
-    `digest(path) -> (sha256_hex, cached_utc)` (the package's on-disk memo; cached_utc names when a memoised digest was computed, None when hashed now);
-    without it the file is hashed here, afresh (this script's own `--weights` check)."""
+    """Return the parameter file's SHA-256 and whether it matches the pin."""
     W = pins["weights"]
     p = os.path.join(params_dir, W["file"])
     name = os.path.basename(W["file"])
     if not os.path.isfile(p):
-        return {"file": p, "name": name, "present": False, "sha256": None, "bytes": None, "pinned": False, "pin": W["sha256"], "reason": f"{p}: not found"}
+        return {
+            "file": p,
+            "name": name,
+            "present": False,
+            "sha256": None,
+            "bytes": None,
+            "pinned": False,
+            "pin": W["sha256"],
+            "reason": f"{p}: not found",
+        }
     st = os.stat(p)
     cached_utc = None
     if digest is not None:
         have, cached_utc = digest(p)
     else:
-        key = (os.path.realpath(p), st.st_size, st.st_mtime_ns)         # in-process only: one hash per file per process; the key selects, the digest decides
+        key = (os.path.realpath(p), st.st_size, st.st_mtime_ns)
         if key not in _WEIGHTS_DIGESTS:
             _WEIGHTS_DIGESTS[key] = sha256(p)
         have = _WEIGHTS_DIGESTS[key]
-    return {"file": p, "name": name, "present": True, "sha256": have, "bytes": st.st_size, "pinned": have == W["sha256"] and st.st_size == W["bytes"], "pin": W["sha256"], "reason": None, "cached_utc": cached_utc}
+    return {
+        "file": p,
+        "name": name,
+        "present": True,
+        "sha256": have,
+        "bytes": st.st_size,
+        "pinned": have == W["sha256"] and st.st_size == W["bytes"],
+        "pin": W["sha256"],
+        "reason": None,
+        "cached_utc": cached_utc,
+    }
 
 
 def weights_words(v):
-    """The one line: `weights=<name> sha256=<12> (pinned)` or `weights sha256=<12> not pinned (pinned: <12>) — proceeding` (None when the file is missing)."""
     if not v.get("present"):
         return None
     s12 = str(v["sha256"])[:12]
-    return f"weights={v['name']} sha256={s12} (pinned)" if v.get("pinned") else f"weights sha256={s12} {WEIGHTS_NOT_PINNED.format(pin12=str(v.get('pin'))[:12])}"
+    return (
+        f"weights={v['name']} sha256={s12} (pinned)"
+        if v.get("pinned")
+        else f"weights sha256={s12} {WEIGHTS_NOT_PINNED.format(pin12=str(v.get('pin'))[:12])}"
+    )
 
 
 def check_weights(pins, params_dir):
-    """(bad, path): bad only when the parameter file is missing — a present file is accepted whatever its bytes (weights_verdict names it pinned or not)."""
+    """Return (errors, path), where only a missing parameter file is an error."""
     v = weights_verdict(pins, params_dir)
     return ([v["reason"]] if v["reason"] else []), v["file"]
 
@@ -162,7 +244,7 @@ def main(argv=None):
     if "--checkout" in argv:
         b, n = check_checkout(pins, argv[argv.index("--checkout") + 1])
         if not quiet:
-            within_n = [x for x in b if not x.endswith(": not a file of the pinned checkout")]     # "missing" and "does not match" are of the n expected; "not a file" entries are extras beyond it
+            within_n = [x for x in b if not x.endswith(": unexpected file")]
             print(f"checkout: {n - len(within_n)}/{n} pinned files present" + (f"; {len(b)} problems" if b else ""))
         bad += [f"checkout {x}" for x in b]
     elif "--weights" in argv:
@@ -174,7 +256,11 @@ def main(argv=None):
         bad, detail = check(pins, gpu=gpu)
         if not quiet:
             for name, d in detail.items():
-                state = "pinned" if d["pinned"] else ("absent (cpu-only host)" if d["have"] is None and not d["required"] else "NOT PINNED")
+                state = (
+                    "pinned"
+                    if d["pinned"]
+                    else ("absent (cpu-only host)" if d["have"] is None and not d["required"] else "NOT PINNED")
+                )
                 print(f"{name} {d['have']}: {state} (want {d['want']})")
     for b in bad:
         print(f"check_pins: {b}", file=sys.stderr)

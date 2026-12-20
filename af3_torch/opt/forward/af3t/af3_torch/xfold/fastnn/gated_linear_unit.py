@@ -1,3 +1,7 @@
+# From xfold's xfold/fastnn/gated_linear_unit.py.
+# Modified by Anthropic PBC (first published 2026-09-17): the kernel uses 64-bit
+# offsets, which large inputs need.
+
 import torch
 
 import triton

@@ -14,5 +14,5 @@ Redistributed / patched third-party files and their licences (full texts under u
    - PyRosetta / Rosetta: not used, not required, not evaluated by this kit (upstream's silent-file path needs it; the
      PDB-directory front end of this kit does not).
 
-Kit-level notices (every component, copyright lines, statement of changes) and the verbatim licence texts: af2ig/THIRD_PARTY_NOTICES.md,
+Kit-level notices (components, copyright lines, statement of changes) and the verbatim licence texts: af2ig/THIRD_PARTY_NOTICES.md,
 af2ig/third_party_licenses/.

@@ -1,19 +1,8 @@
-"""opt_core.tools.graph_audit.audit — capture-safety instruments for CUDA-graph work (observe only; no numerics are touched).
+"""Tools that check whether code is safe to capture in a CUDA graph.
 
-Lifted from the vendored ``infopt_graphs.audit`` module two co-folding kits carried byte-for-byte but for one docstring line
-(sibling-map lineage L017); the instruments below are that module unchanged except that torch is imported on first use
-(the core imports no framework at module top level) and the docstrings name no engine.
-
-* SyncCensus      : context manager counting every host-synchronizing CUDA call inside a region, attributed to the
-                    innermost NON-torch Python frame (file:line:func) and to the innermost frame overall.  Built on
-                    torch.cuda.set_sync_debug_mode("warn"|"error").  mode="error" raises at the first sync (dry-run gate).
-* LaunchCounter   : torch.profiler census of CUDA runtime launches (cudaLaunchKernel*, cudaGraphLaunch, memcpy/memset,
-                    stream syncs) and of device kernel events for a region.
-* rng_fingerprint : md5 of every RNG a co-folding model consumes (python random, numpy global, torch CPU, torch CUDA).
-* RNGGuard        : asserts that a region consumes NO random numbers from any of those streams.
-* audit_capture_safety(fn, ...) : dry-run fn once on a side stream under SyncCensus(mode="error") + RNGGuard and report
-                    (syncs, rng use, allocation delta, peak memory).  Run it before capturing anything.
+They report host syncs, CUDA launches, RNG use and memory use. Torch is imported on first use.
 """
+
 from __future__ import annotations
 
 import collections
@@ -26,19 +15,20 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+
 def _torch():
-    """torch, imported on first use: the core imports no framework at module top level (an importer pays the import when it measures)."""
+    """Import torch on first use."""
     import torch
+
     return torch
 
 
 def _torch_dir() -> str:
-    """The directory of the torch package in use (frames under it are attributed to torch, not to the caller)."""
     return os.path.dirname(getattr(_torch(), "__file__", None) or os.sep)
 
 
 def _frames_for_site() -> Tuple[str, str]:
-    """(innermost non-torch frame 'file:line:func', innermost frame 'file:line:func') of the current stack."""
+    """Return (innermost non-torch frame, innermost frame) as 'file:line:func' strings."""
     st = traceback.extract_stack()
     here = os.path.abspath(__file__)
     inner = None
@@ -71,7 +61,7 @@ class SyncCensus:
         torch = _torch()
         assert self.mode in ("warn", "error")
         self._prev_mode = torch.cuda.get_sync_debug_mode()
-        torch.cuda.synchronize()  # drain pending work: count only what happens inside the region
+        torch.cuda.synchronize()  # Drain work queued before the region.
         self._cm = warnings.catch_warnings()
         self._cm.__enter__()
         warnings.simplefilter("always")
@@ -102,22 +92,36 @@ class SyncCensus:
         return False
 
     def report(self, top: int = 25) -> Dict[str, Any]:
-        return {"total_syncs": self.total, "by_site": self.by_site.most_common(top),
-                "by_inner_frame": self.by_inner.most_common(top), "examples": self.messages[:10]}
+        return {
+            "total_syncs": self.total,
+            "by_site": self.by_site.most_common(top),
+            "by_inner_frame": self.by_inner.most_common(top),
+            "examples": self.messages[:10],
+        }
 
 
-_LAUNCH_NAMES = ("cudaLaunchKernel", "cudaLaunchKernelExC", "cudaLaunchKernelEx", "cuLaunchKernel", "cuLaunchKernelEx",
-                 "cudaLaunchCooperativeKernel")
+_LAUNCH_NAMES = (
+    "cudaLaunchKernel",
+    "cudaLaunchKernelExC",
+    "cudaLaunchKernelEx",
+    "cuLaunchKernel",
+    "cuLaunchKernelEx",
+    "cudaLaunchCooperativeKernel",
+)
 _GRAPH_LAUNCH = ("cudaGraphLaunch",)
 _MEM_NAMES = ("cudaMemcpyAsync", "cudaMemsetAsync", "cudaMemcpy", "cudaMemset", "cudaMemcpy2DAsync")
 _SYNC_NAMES = ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize")
 
 
 class LaunchCounter:
-    """with LaunchCounter() as lc: ...; lc.summary().  Profiling adds host overhead: never time a profiled call."""
+    """Count CUDA launches, copies and syncs in a region with torch.profiler.
+
+    Profiling adds host overhead, so don't time profiled calls.
+    """
 
     def __init__(self, record_shapes: bool = False, top: int = 30):
         from torch.profiler import ProfilerActivity, profile
+
         self._prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=record_shapes)
         self.top = top
         self.events = None
@@ -156,20 +160,30 @@ class LaunchCounter:
                 c["memcpy_memset"] += 1
             elif n in _SYNC_NAMES:
                 c["stream_syncs"] += 1
-        top = [{"kernel": k[:110], "count": kern_count[k], "self_ms": round(v / 1e3, 3)} for k, v in kern_time.most_common(self.top)]
-        return {"kernel_launches": c["kernel_launches"], "graph_launches": c["graph_launches"], "memcpy_memset": c["memcpy_memset"],
-                "stream_syncs": c["stream_syncs"], "device_kernels": dev_kernels,
-                "device_kernel_time_ms": round(dev_time_us / 1e3, 3), "top_kernels": top,
-                "atomics_and_fused_attention": kernel_histogram(self.events)}
+        top = [
+            {"kernel": k[:110], "count": kern_count[k], "self_ms": round(v / 1e3, 3)}
+            for k, v in kern_time.most_common(self.top)
+        ]
+        return {
+            "kernel_launches": c["kernel_launches"],
+            "graph_launches": c["graph_launches"],
+            "memcpy_memset": c["memcpy_memset"],
+            "stream_syncs": c["stream_syncs"],
+            "device_kernels": dev_kernels,
+            "device_kernel_time_ms": round(dev_time_us / 1e3, 3),
+            "top_kernels": top,
+            "atomics_and_fused_attention": kernel_histogram(self.events),
+        }
 
 
-_ATOMIC_PATTERNS = ("scatter", "index_add", "index_put", "atomic", "masked_scatter", "embedding_backward", "fmha", "flash", "sdpa",
-                    "cudnn", "segment_reduce", "bincount", "histc", "nonzero", "unique", "sort", "cumsum")
+_ATOMIC_PATTERNS = (
+    "scatter", "index_add", "index_put", "atomic", "masked_scatter", "embedding_backward", "fmha", "flash", "sdpa",
+    "cudnn", "segment_reduce", "bincount", "histc", "nonzero", "unique", "sort", "cumsum",
+)
 
 
 def kernel_histogram(events, patterns=_ATOMIC_PATTERNS) -> Dict[str, Any]:
-    """From torch.profiler events: {pattern: {kernel_name: count}} for device kernels whose name matches one of the
-    patterns (case-insensitive).  Lists the nondeterminism-relevant kernels (atomics / fused attention) in a region."""
+    """Count device kernels whose names suggest atomics or fused attention."""
     out: Dict[str, Dict[str, int]] = {p: {} for p in patterns}
     total = 0
     for e in events:
@@ -188,10 +202,14 @@ def kernel_histogram(events, patterns=_ATOMIC_PATTERNS) -> Dict[str, Any]:
 
 def rng_fingerprint() -> Dict[str, str]:
     import numpy as np
+
     torch = _torch()
-    out = {"py": hashlib.md5(repr(random.getstate()).encode()).hexdigest()[:12],
-           "np": hashlib.md5(np.random.get_state()[1].tobytes()).hexdigest()[:12],
-           "torch_cpu": hashlib.md5(torch.random.get_rng_state().numpy().tobytes()).hexdigest()[:12]}
+    _, key, *position = np.random.get_state()
+    out = {
+        "py": hashlib.md5(repr(random.getstate()).encode()).hexdigest()[:12],
+        "np": hashlib.md5(key.tobytes() + repr(position).encode()).hexdigest()[:12],
+        "torch_cpu": hashlib.md5(torch.random.get_rng_state().numpy().tobytes()).hexdigest()[:12],
+    }
     if torch.cuda.is_available():
         out["torch_cuda"] = hashlib.md5(torch.cuda.get_rng_state().numpy().tobytes()).hexdigest()[:12]
     return out
@@ -217,8 +235,10 @@ class RNGGuard:
 
 
 def audit_capture_safety(fn: Callable, *args, stream: Optional[torch.cuda.Stream] = None, **kwargs) -> Dict[str, Any]:
-    """Dry-run fn(*args, **kwargs) once on a side stream with sync detector 'error' + RNG guard.
-    fn must already be warmed up (lazy inits such as cuDNN plan caches / Triton compiles are synchronizing)."""
+    """Run `fn` on a side stream and report RNG and memory use, stopping at the first host sync.
+
+    Warm up `fn` beforehand, since lazy initialization can cause a sync.
+    """
     torch = _torch()
     s = stream or torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())

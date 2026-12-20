@@ -1,18 +1,15 @@
-"""Bench-harness plug-ins of the Triton / Gluon kernels (contract: fn(q, k, v, bias, mask=None, scale=None) -> out [B, N, H, S, D]).
+"""Entry points for the Triton (k10) and Gluon (k12) triangle attention kernels.
 
-    --kernel tri=candidate:tri[:bf16bias]   the entry of record: k12 (Gluon, persistent, sm_90) for square bf16/fp16 pair attention
-                                    with D in {16, 32} and S >= 256 (16-bit bias) / 320 (fp32 bias); k10 (Triton, any CUDA GPU) for
-                                    everything else it supports (D in {16, 32, 64, 128}, S_q != S_kv, small S, non-Hopper GPUs).
-                                    With a 16-bit bias whose S is a multiple of 64 an unmasked call is ONE kernel launch (the bias is
-                                    read in place); an fp32 bias is staged to 16-bit tiles first (exact for bf16-representable values)
-    --kernel k10=candidate:k10      the Triton kernel alone
-    --kernel k12=candidate:k12      the Gluon kernel alone (raises Unsupported outside its domain)
+Inputs q, k and v are [B, N, H, S, D]. `tri` uses k12 for large square inputs with D in (16, 32) on
+sm_90, and k10 otherwise. Unsupported inputs raise `Unsupported`.
 
-Masks: any [B,N,1,1,S] bool key mask (padding prefixes per row, interior zeros, fully-masked rows -> uniform average of v like
-cuEquivariance); the batch OR pattern is folded into the staged bias so rows equal to it run mask-free and skip dead key tiles
-(masking.py).  Strided q/k/v views (engine projection layouts, column-attention transposes, 4-D operands unsqueezed by the caller) are read in place: k12 through rank-2 TMA views, k10 by pointer arithmetic; a copy is a named fallback (INFO['q_copied'...]).  Inputs outside
-the supported domain raise `Unsupported` (a NotImplementedError) naming the reason -- nothing degrades silently.
+Masks: any [B,N,1,1,S] bool key mask (padding prefixes per row, interior zeros, fully-masked rows ->
+uniform average of v like
+cuEquivariance); the batch OR pattern is folded into the staged bias so rows equal to it run
+mask-free and skip dead key tiles
+(masking.py).
 """
+
 from __future__ import annotations
 
 import os
@@ -26,15 +23,19 @@ from triattn.k10 import triattn_k10  # noqa: E402
 from triattn.k11 import Unsupported  # noqa: E402
 from triattn.k12 import triattn_k12  # noqa: E402
 
-BIAS_STAGING = "fp32 in; k12: 16-bit tiles (exact for bf16-representable bias), k10: 16-bit tiles only when lossless else fp32"
-K10_CONFIG = {16: dict(ROWS=4, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
-              32: dict(ROWS=4, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
-              64: dict(ROWS=2, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
-              128: dict(ROWS=1, BLOCK_M=64, BLOCK_N=32, num_warps=4, num_stages=2, PIPE=0)}   # per head_dim: shared-memory / register budget
+BIAS_STAGING = (
+    "fp32 in; k12: 16-bit tiles (exact for bf16-representable bias), k10: 16-bit tiles only when lossless else fp32"
+)
+K10_CONFIG = {
+    16: dict(ROWS=4, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
+    32: dict(ROWS=4, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
+    64: dict(ROWS=2, BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=2, PIPE=1),
+    128: dict(ROWS=1, BLOCK_M=64, BLOCK_N=32, num_warps=4, num_stages=2, PIPE=0),
+}
 K12_CONFIG = dict(ROWS=3, BLOCK_N=64, STAGES=3)
-K12_MIN_S_16 = 256        # k12 from here when the bias arrives in the 16-bit dtype (no staging launch: one kernel per unmasked call)
-K12_MIN_S_32 = 320        # ... and from here when an fp32 bias has to be staged first (below, k10's lighter CTAs win)
-K12_DIMS = (16, 32)       # K12_CONFIG's shared-memory / register budget (D=64/128 go to k10)
+K12_MIN_S_16 = 256  # Minimum S for k12 when the bias has q's dtype.
+K12_MIN_S_32 = 320  # Minimum S for k12 with an fp32 bias.
+K12_DIMS = (16, 32)  # K12_CONFIG fits in shared memory and registers only for D in {16, 32}.
 K10_DIMS = (16, 32, 64, 128)
 
 

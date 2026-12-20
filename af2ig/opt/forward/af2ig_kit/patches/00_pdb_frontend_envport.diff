@@ -1,19 +1,21 @@
-# Patch: 00_pdb_frontend_envport.diff
-# Lever: licence-free PDB-directory front end predict_pdb.py (the levers are opt-in flags of this driver: -host_outputs -device_params -precompile N -sort_by_length, preset -fast; the later patches of the series add theirs) + environment port (Biopython>=1.80 SCOPData; optional pyrosetta import)
-# Numerics class: exact (I/O only; stock flags reproduce predict.py's computation)
-# Default: n/a (new entry point)
-# Applies to: nrbennet/dl_binder_design @ cafa3853ac94dceb1b908c8d9e6954d71749871a (== upstream HEAD on 2026-08-23); apply with: patch -p1 < 00_pdb_frontend_envport.diff  (from the repository root)
+# Adds predict_pdb.py, a licence-free (no PyRosetta) front end that reads a directory of PDB files.
+# Optimizations are enabled by flags. Without them, it reproduces predict.py's computation.
+# Also adds support for Biopython 1.80 and later, and makes the pyrosetta import optional.
+# Applies to nrbennet/dl_binder_design @ cafa3853ac94dceb1b908c8d9e6954d71749871a.
+# Apply the patches in numeric order, with `patch -p1` from the repository root.
 # Licence: MIT, same as upstream dl_binder_design; files under af2_initial_guess/alphafold/ are Apache-2.0 (AlphaFold, DeepMind) and our modifications to them are contributed under Apache-2.0
-#
 --- a/af2_initial_guess/af2_util.py
 +++ b/af2_initial_guess/af2_util.py
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,8 @@
  #!/usr/bin/env python3
-+from __future__ import annotations  # keeps the Rosetta type annotations below lazy when PyRosetta is absent
++# From dl_binder_design's af2_initial_guess/af2_util.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): can be imported
++# without PyRosetta.
++from __future__ import annotations  # Keep annotations lazy so the module imports without PyRosetta.
  
  import numpy as np
  from typing import Tuple
-@@ -10,8 +11,13 @@
+@@ -10,8 +14,12 @@
  
  import jax.numpy as jnp
  
@@ -23,52 +25,48 @@
 +    from pyrosetta import *
 +    from rosetta import *
 +except ImportError:
-+    # PyRosetta is only needed by the silent-file / pose path of predict.py; the PDB front end
-+    # (predict_pdb.py) uses the numpy functions of this module and runs without it.
++    # PyRosetta is only needed for pose input.
 +    pass
  # I don't think we need to call init() here but I'm not sure
  
  def get_seq_from_pdb( pdb_fn ) -> str:
 --- a/af2_initial_guess/alphafold/data/mmcif_parsing.py
 +++ b/af2_initial_guess/alphafold/data/mmcif_parsing.py
-@@ -19,7 +19,10 @@
+@@ -11,6 +11,9 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++
++# Modified by Anthropic PBC (first published 2026-09-17, last changed
++# 2026-12-10): falls back to PDBData where Biopython has no SCOPData.
+ 
+ """Parses the mmCIF file format."""
+ import collections
+@@ -19,7 +22,10 @@
  
  from absl import logging
  from Bio import PDB
 -from Bio.Data import SCOPData
 +try:
-+  from Bio.Data import SCOPData  # Biopython < 1.80
-+except ImportError:  # Biopython >= 1.80 moved the table; same dictionary content
++  from Bio.Data import SCOPData
++except ImportError:  # Newer Biopython replaces SCOPData with PDBData.
 +  from Bio.Data import PDBData as SCOPData
  import dataclasses
  
  # Type aliases:
 --- a/af2_initial_guess/predict_pdb.py
 +++ b/af2_initial_guess/predict_pdb.py
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,681 @@
 +#!/usr/bin/env python
-+"""
-+predict_pdb.py -- PyRosetta-free PDB-directory front end for af2_initial_guess/predict.py
-+(dl_binder_design, Bennett et al. 2023).
++# From dl_binder_design's af2_initial_guess/predict.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-12): reads and writes
++# PDB files without PyRosetta, builds missing atoms, and adds options for speed and memory.
++"""Run AlphaFold2 initial guess on a directory of PDB files, without PyRosetta.
 +
-+The AlphaFold2 "initial guess + target template" computation is the one of predict.py, unchanged:
-+same vendored alphafold package (this directory), model_1_ptm, num_ensemble 1, max_msa_clusters 5,
-+max_extra_msa 5, num_recycle (default 3), template features for the target residues
-+(af2_util.generate_template_features), all-atom initial guess of the whole complex
-+(af2_util.parse_initial_guess), +200 residue-index offset at every chain break detected by
-+af2_util.check_residue_distances, TF feature pipeline with random_seed=0, model call with
-+jax.random.PRNGKey(0), scores exactly as predict.py computes them (pLDDT / PAE slices, Ca RMSDs).
-+
-+What differs from predict.py (I/O only):
-+  * structures are read from PDB files with a small numpy parser instead of PyRosetta poses
-+    (chain 1 = binder, all following chains = target; a one-chain file is a monomer);
-+    residues are taken in file order (predict.py renumbers poses with non-unique numbering, which
-+    gives the same order); atoms not present in the file are simply absent (PyRosetta would add
-+    e.g. terminal OXT atoms when it builds a pose -- this front end does not invent coordinates);
-+  * the predicted model is written with a plain PDB writer (heavy atoms in alphafold atom order,
-+    per-residue pLDDT in the B-factor column, binder = chain A, target = chain B) instead of a
-+    Rosetta pose dump; silent files are not supported (no Rosetta license needed or used).
-+The score file (-scorefilename) and checkpoint file have predict.py's exact format.
++Predicts and scores structures as in af2_initial_guess/predict.py (dl_binder_design, Bennett et al.
++2023), though some optimization flags change numerics slightly. The first chain is the binder and
++later chains are the target. Residues are taken in file order. Missing O, CB and target side-chain
++atoms are built from ideal geometry. There is no Rosetta license needed or used.
 +"""
 +
 +import os
@@ -86,8 +84,7 @@
 +import numpy as np
 +
 +script_dir = os.path.dirname(os.path.realpath(__file__))
-+# The vendored alphafold package (with the initial-guess modification) must win over any
-+# pip-installed alphafold: put this directory first on sys.path.
++# Import the vendored alphafold, not a pip-installed copy.
 +if sys.path[0] != script_dir:
 +    sys.path.insert(0, script_dir)
 +
@@ -119,13 +116,13 @@
 +
 +parser = argparse.ArgumentParser()
 +
-+# I/O Arguments (same names and defaults as predict.py where they exist)
++# I/O Arguments (same names and defaults as predict.py where they exist).
 +parser.add_argument( "-pdbdir", type=str, default="", help='The name of a directory of pdbs to run through the model' )
 +parser.add_argument( "-outpdbdir", type=str, default="outputs", help='The directory to which the output PDB files will be written' )
 +parser.add_argument( "-runlist", type=str, default='', help="The path of a list of pdb tags to run (default: ''; Run all PDBs)" )
 +parser.add_argument( "-checkpoint_name", type=str, default='check.point', help="The name of a file where tags which have finished will be written (default: check.point)" )
 +parser.add_argument( "-scorefilename", type=str, default='out.sc', help="The name of a file where scores will be written (default: out.sc)" )
-+parser.add_argument( "-maintain_res_numbering", action="store_true", default=False, help='Accepted for command-line compatibility; this front end always uses file order (see module docstring)' )
++parser.add_argument( "-maintain_res_numbering", action="store_true", default=False, help='Ignored (kept for compatibility with predict.py). Residues are always read in file order' )
 +
 +parser.add_argument( "-debug", action="store_true", default=False, help='When active, errors will cause the script to crash and the error message to be printed out (default: False)')
 +
@@ -135,25 +132,19 @@
 +parser.add_argument( "-no_initial_guess", action="store_true", default=False, help='When active, the model will not use an initial guess (default: False)' )
 +parser.add_argument( "-force_monomer", action="store_true", default=False, help='When active, the model will predict the structure of a monomer (default: False)' )
 +
-+# Front-end arguments (new)
 +parser.add_argument( "-af2_dir", type=str, default=os.path.join(script_dir, 'model_weights'),
 +                     help='Directory that contains params/params_model_1_ptm.npz (default: <this dir>/model_weights, as predict.py)' )
-+parser.add_argument( "-timers", type=str, default='', help='Optional path of a JSONL file receiving per-design wall-clock timers (does not change any computation)' )
++parser.add_argument( "-timers", type=str, default='', help='The name of a JSONL file where timings for each design will be written (default: none)' )
 +parser.add_argument( "-sort_by_length", action="store_true", default=False, help='Process inputs sorted by total length instead of by file name' )
 +
-+# Fast-inference kit levers (all opt-in; unset = the computation and scheduling of predict.py)
-+parser.add_argument( "-device_params", action="store_true", default=False, help='L1: put the model parameters on the GPU once at start-up instead of passing host numpy arrays to every model call (stock re-uploads ~370 MB of weights per design)' )
-+parser.add_argument( "-host_outputs", action="store_true", default=False, help='L6: copy the model outputs to host NumPy arrays in one transfer (jax.device_get) before post-processing, instead of letting numpy/scipy pull each device array lazily op by op; the arrays (float32 values) are the same' )
-+parser.add_argument( "-precompile", type=int, default=0, help='L7: before the prediction loop, featurize one input per distinct length and trigger the XLA compilations of the jitted model for all of them from N host threads in parallel (0 = off). The compiled executables are the ones the loop would have compiled serially; outputs unchanged' )
-+parser.add_argument( "-fast", action="store_true", default=False, help='Recommended exact stack: -host_outputs -device_params -sort_by_length (all exact: the stock output bytes)' )
++parser.add_argument( "-device_params", action="store_true", default=False, help='L1: copy the weights to the GPU once instead of for each design' )
++parser.add_argument( "-host_outputs", action="store_true", default=False, help='L6: copy the model outputs from the GPU in one transfer' )
++parser.add_argument( "-precompile", type=int, default=0, metavar='N', help='L7: compile the model for up to N input lengths in parallel' )
++parser.add_argument( "-fast", action="store_true", default=False, help='Shorthand for -host_outputs -device_params -sort_by_length (does not change results)' )
 +
 +args = parser.parse_args()
 +if args.fast:
 +    args.device_params = True; args.host_outputs = True; args.sort_by_length = True
-+
-+#################################
-+# Timers (pure instrumentation)
-+#################################
 +
 +class Timers:
 +    def __init__(self, path):
@@ -169,18 +160,12 @@
 +
 +timers = Timers(args.timers)
 +
-+#################################
-+# PDB reading / writing (replaces the PyRosetta pose I/O of predict.py)
-+#################################
 +
 +def read_pdb_structure(fn):
-+    '''
-+    Parse the ATOM records of a PDB file.
++    """Return (seq, chain_lengths, positions [L, 37, 3], mask [L, 37]) from a PDB file.
 +
-+    Returns (seq, chain_lengths, all_positions [L,37,3] float64, all_positions_mask [L,37] int64).
-+    Residues are taken in file order; a residue is identified by (chain id, residue number, insertion code).
-+    Atom parsing mirrors af2_util.af2_get_atom_positions (atom37 names; first altloc kept).
-+    '''
++    Atom parsing mirrors af2_util.af2_get_atom_positions.
++    """
 +    residues = collections.OrderedDict()
 +    with open(fn) as fh:
 +        for l in fh:
@@ -204,7 +189,7 @@
 +        chain_lengths[key[0]] = chain_lengths.get(key[0], 0) + 1
 +        seq.append(residue_constants.restype_3to1.get(resname, 'X'))
 +
-+        # same dtype path as af2_util.af2_get_atom_positions: float32 staging arrays copied into float64
++        # Stage in float32 before copying, as af2_util does.
 +        pos = np.zeros([residue_constants.atom_type_num, 3], dtype=np.float32)
 +        mask = np.zeros([residue_constants.atom_type_num], dtype=np.float32)
 +        for atom_name, xyz in atoms:
@@ -222,11 +207,10 @@
 +
 +
 +def write_pdb(fn, aatype, atom_positions, atom_mask, binderlen, plddt):
-+    '''
-+    Minimal PDB writer (format of alphafold.common.protein.to_pdb): heavy atoms in atom37 order,
-+    B-factor = per-residue pLDDT, chain A = binder (or the monomer), chain B = target,
-+    residues numbered 1..L continuously (as the Rosetta pose dump of predict.py numbers them).
-+    '''
++    """Write heavy atoms to a PDB file, as in alphafold.common.protein.to_pdb.
++
++    Chain A is the binder or monomer, chain B the target, and B-factors hold pLDDT.
++    """
 +    restypes = residue_constants.restypes + ['X']
 +    res_1to3 = lambda r: residue_constants.restype_1to3.get(restypes[r], 'UNK')
 +    atom_types = residue_constants.atom_types
@@ -295,7 +279,7 @@
 +class AF2_runner():
 +    '''
 +    This class handles generating features, running the model, and parsing outputs
-+    (predict.py's AF2_runner; only the pose I/O calls are replaced)
++    (adapted from predict.py's AF2_runner)
 +    '''
 +
 +    def __init__(self, args, struct_manager):
@@ -326,14 +310,11 @@
 +        t = time.time()
 +        model_params = data.get_model_haiku_params(model_name=self.model_name, data_dir=params_dir)
 +        timers.emit('params_loaded', dt=time.time() - t, params_dir=params_dir)
-+
 +        self.model_config = model_config
 +
 +        self.model_runner = model.RunModel(model_config, model_params)
 +        if args.device_params:
-+            # L1: one host->device transfer of the weights for the whole campaign instead of one per design.
-+            # jax.device_put of a numpy-backed tree yields arrays with the same values/dtypes; the jitted
-+            # program is the same (bitwise-identical outputs).
++            # Upload the weights to the GPU once, not per design.
 +            t = time.time()
 +            self.model_runner.params = jax.device_put(self.model_runner.params)
 +            timers.emit('params_on_device', dt=time.time() - t)
@@ -468,16 +449,13 @@
 +
 +        feat_holder.plddt_array = confidences['plddt']
 +
-+        # Calculate the RMSDs
 +        if feat_holder.monomer:
-+            # predict.py computes these with binderlen = -1 for monomers; keep the same call
 +            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
 +            target_mask[feat_holder.binderlen:] = True
 +        else:
 +            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
 +            target_mask[feat_holder.binderlen:] = True
 +
-+        # stock hands the device (jax) array to calculate_rmsds -> float32 SVD through jax; keep that path
 +        pred_for_rmsd = structure_module.get('final_atom_positions_device', this_protein.atom_positions)
 +        rmsds = af2_util.calculate_rmsds(
 +            feat_holder.initial_all_atom_positions,
@@ -490,7 +468,7 @@
 +        self.struct_manager.dump_structure(feat_holder, this_protein, confidences)
 +
 +    def prepare_struct(self, tag):
-+        '''CPU part of process_struct: read the PDB file and build the model inputs (may run on a worker thread)'''
++        """Read a PDB file and build the model inputs. May run on a worker thread."""
 +        t_start = time.time()
 +        seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag = self.struct_manager.load_structure(tag)
 +        t_loaded = time.time()
@@ -524,23 +502,17 @@
 +                                                     jax.random.PRNGKey(0),
 +                                                     feature_dict,
 +                                                     initial_guess )
-+        # block so that the model timer is meaningful (process_output pulls these arrays to the host next anyway)
++        # Block so that the model timing is accurate.
 +        jax.tree_util.tree_map(lambda x: x.block_until_ready(), prediction_result)
 +        if args.host_outputs:
-+            # L6: one device->host transfer of the whole output tree instead of many implicit per-op transfers
-+            # inside numpy/scipy post-processing. np.asarray of a jax Array yields the same float32 values.
-+            # EXCEPTION kept on purpose: predict.py feeds the *device* array of final atom positions to
-+            # af2_util.calculate_rmsds, whose numpy Kabsch/SVD then executes through jax in float32; with a host
-+            # float32 array numpy would promote to float64 (the reference coordinates are float64) and the two
-+            # RMSD columns would change in the 3rd decimal. The device array is therefore kept for that one call
-+            # (see process_output) so that every written number stays bitwise identical to stock.
 +            dev_final_atom_positions = prediction_result['structure_module']['final_atom_positions']
++            # Copy all outputs to the host in one transfer. Except in `fast` and `big`, the RMSDs
++            # use the GPU copy of the positions to match upstream's precision.
 +            prediction_result = jax.device_get(prediction_result)
 +            prediction_result['structure_module']['final_atom_positions_device'] = dev_final_atom_positions
 +        t_model = time.time()
 +
 +        print(f'Tag: {feat_holder.tag} finished AF2 prediction in {timer() - start} seconds')
-+
 +        # Process outputs
 +        self.process_output(feat_holder, feature_dict, prediction_result)
 +        t_out = time.time()
@@ -553,10 +525,7 @@
 +
 +
 +class StructManager():
-+    '''
-+    This class handles all of the input and output for the AF2 model: a directory of PDB files in,
-+    PDB files + score file out, with predict.py's checkpointing.
-+    '''
++    """This class handles all of the input and output for the AF2 model, with predict.py's checkpointing."""
 +
 +    def __init__(self, args):
 +        self.args = args
@@ -635,9 +604,7 @@
 +        af2_util.add2scorefile(tag, self.score_fn, write_header, score_dict, string_dict)
 +
 +    def dump_structure(self, feat_holder, this_protein, confidences):
-+        '''
-+        Write the predicted structure as a PDB file (binder = chain A, target = chain B, pLDDT as B-factor)
-+        '''
++        """Write the predicted structure as a PDB file, with pLDDT as B-factor."""
 +        if not os.path.exists(self.outpdbdir):
 +            os.makedirs(self.outpdbdir, exist_ok=True)
 +
@@ -647,9 +614,7 @@
 +
 +
 +    def load_structure(self, fn):
-+        '''
-+        Load a structure from a PDB file. Chain 1 is the binder, every following chain is target.
-+        '''
++        """Load a PDB file. The first chain is the binder, later chains the target."""
 +        usetag = '.'.join(os.path.basename(fn).split('.')[:-1])
 +
 +        seq, chain_lengths, all_atom_positions, all_atom_masks = read_pdb_structure(fn)
@@ -680,12 +645,7 @@
 +            else:
 +                monomer   = False
 +                binderlen = chain_lengths[0]
-+
 +        return seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag
-+
-+####################
-+####### Main #######
-+####################
 +
 +device = jax.default_backend()
 +if device == 'gpu':
@@ -714,13 +674,10 @@
 +timers.emit('runner_ready', dt=time.time() - t, t_since_proc0=time.time() - T_PROC0, n_inputs=len(struct_manager.struct_iterator))
 +
 +def precompile_shapes(paths, num_threads):
-+    '''
-+    L7: XLA compiles one program per host thread; stock compiles each new input length lazily inside the loop
-+    (~130-165 s each on H100 for this model). Featurize one representative input per distinct compiled length and
-+    call the jitted apply once per length from a thread pool so the compilations overlap. jax caches executables
-+    in-process keyed on the input signature, so the prediction loop then hits warm caches. Results of these
-+    warm-up calls are discarded.
-+    '''
++    """Compile one model program per distinct input length in the background.
++
++    The featurized inputs are kept for the main loop.
++    """
 +    import concurrent.futures
 +    t0 = time.time()
 +    reps = {}
@@ -780,5 +737,4 @@
 +for pdb in struct_manager.iterate():
 +    _run_one(pdb)
 +    n_done += 1
-+
 +timers.emit('proc_end', n_done=n_done, t_since_proc0=time.time() - T_PROC0)

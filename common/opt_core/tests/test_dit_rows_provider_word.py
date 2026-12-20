@@ -1,5 +1,5 @@
-"""of3_sampler.dit_rows: the provider word door (set_apb_word / apb_word / ProviderCore / resolve_apb_core). CPU-only: the words, the
-resolution and the calling-convention refusals; the rows themselves are the provider's tests (test_apb_provider_cells)."""
+"""CPU tests for choosing the pair-bias attention kernel in `dit_rows` and rejecting unsupported calls."""
+
 import pytest
 
 from opt_core.of3_sampler import dit_rows as DR
@@ -27,7 +27,7 @@ def test_words():
 def test_resolve():
     assert DR.resolve_apb_core("dtk") == (None, "pinned:dtk")
     core, why = DR.resolve_apb_core("auto")
-    assert not isinstance(core, DR.ProviderCore)                       # nothing bound: the direct entry (or None when its kernel is not importable here)
+    assert not isinstance(core, DR.ProviderCore)
     DR.set_apb_word("fast", source="test")
     core, why = DR.resolve_apb_core("auto")
     assert isinstance(core, DR.ProviderCore) and why == "" and core.word == "fast" and core.kernel() is P
@@ -41,8 +41,10 @@ def test_calling_convention_refusals_cpu():
     torch = pytest.importorskip("torch")
     core = DR.ProviderCore("fast")
     S, H, D, N = 2, 16, 24, 8
-    q = torch.zeros(S, H, N, D); pb = torch.zeros(H, N, N); km = torch.ones(1, N)
-    with pytest.raises(core.Unsupported) as ei:                        # CPU tensors: refused by name (the rows serve CUDA tensors), the caller's stock path
+    q = torch.zeros(S, H, N, D)
+    pb = torch.zeros(H, N, N)
+    km = torch.ones(1, N)
+    with pytest.raises(core.Unsupported) as ei:  # CPU tensors are rejected.
         core.pair_bias_attention(q, q, q, pb, km, num_samples=S, num_heads=H, layout="shnd")
     assert ei.value.event == "device"
     with pytest.raises(core.Unsupported) as ei:

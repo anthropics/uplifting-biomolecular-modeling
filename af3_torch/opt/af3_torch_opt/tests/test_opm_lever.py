@@ -1,8 +1,9 @@
-"""Lever `opm` (fast / big): the MSA module's OuterProductMean on the kit's af3t_opm kernels (opt/forward/af3t/kernels/af3t_msa.py +
-third_party/af3t_opm.py). CPU, no torch: the mode table carries it in fast / big and never in exact, the ablation switch drops it by name,
-the registry's records are complete, the adapter's kernel-error route re-raises an out-of-memory error first, and its Evoformer block forward
-RESTATES xfold's EvoformerBlock.forward statement for statement except the first (`pair += self.outer_product_mean(msa, msa_mask)`,
-served by the kernels' residual epilogue) — compared against the kit's source live, never a stored hash."""
+"""Tests for the `opm` optimization, fused OuterProductMean kernels in `fast` and `big`.
+
+Also checks the adapter in af3t_msa.py: its Evoformer block forward RESTATES xfold's
+EvoformerBlock.forward statement for statement except the first.
+"""
+
 import ast
 import os
 import textwrap
@@ -20,7 +21,8 @@ API = os.path.join(HOME, "opt", "forward", "af3t", "af3_torch", "af3_torch_api.p
 
 
 def _func(path, qual):
-    src = open(path, encoding="utf-8").read(); tree = ast.parse(src)
+    src = open(path, encoding="utf-8").read()
+    tree = ast.parse(src)
     node = tree
     for part in qual.split("."):
         node = next(n for n in node.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == part)
@@ -28,7 +30,15 @@ def _func(path, qual):
 
 
 def _stmts(node):
-    body = node.body[1:] if (node.body and isinstance(node.body[0], ast.Expr) and isinstance(getattr(node.body[0], "value", None), ast.Constant)) else node.body
+    body = (
+        node.body[1:]
+        if (
+            node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(getattr(node.body[0], "value", None), ast.Constant)
+        )
+        else node.body
+    )
     return [ast.unparse(s) for s in body]
 
 
@@ -53,10 +63,14 @@ def test_ablation_switch_drops_opm_by_name(mode, monkeypatch):
 
 def test_registry_records():
     row = registry.LEVERS["opm"]
-    assert row["kind"] == "kernel" and row["family"] == "F5" and "tier 2" in row["numerics"]
-    assert registry.EVIDENCE["opm"] == "census" and registry.IMPL["opm"] == ("af3t_opm", "kit") and registry.STRATEGY["opm"] == "F5.fpf_msa_kernels"
+    assert row["kind"] == "kernel" and row["family"] == "F5"
+    assert (
+        registry.EVIDENCE["opm"] == "census"
+        and registry.IMPL["opm"] == ("af3t_opm", "kit")
+        and registry.STRATEGY["opm"] == "F5.fpf_msa_kernels"
+    )
     assert all(os.path.isfile(os.path.join(HOME, "opt", "forward", p)) for p in row["touches"]), row["touches"]
-    assert not any("opm" in r["levers"] for r in registry.KERNEL_ROUTES.values())          # the kernels are the kit's own (no core route)
+    assert not any("opm" in r["levers"] for r in registry.KERNEL_ROUTES.values())
 
 
 def test_api_enables_the_adapter():
@@ -65,8 +79,8 @@ def test_api_enables_the_adapter():
 
 
 def test_kernel_error_route_reraises_oom_first():
-    """The adapter's one broad handler around the kernels starts with `if is_oom(e) or _capturing(): raise` (the core's recogniser, imported once)."""
-    src = open(ADAPTER, encoding="utf-8").read(); tree = ast.parse(src)
+    src = open(ADAPTER, encoding="utf-8").read()
+    tree = ast.parse(src)
     assert "from opt_core.oom import is_oom" in src
     handlers = [h for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler) and "_kernel_error" in ast.unparse(h)]
     assert len(handlers) == 1
@@ -76,7 +90,7 @@ def test_kernel_error_route_reraises_oom_first():
 
 
 def test_evoformer_forward_restates_the_stock_block():
-    """_evoformer_forward == xfold EvoformerBlock.forward but its first statement (the OPM residual served by the kernels) — same statements, same order."""
+    """Check that `_evoformer_forward` matches xfold EvoformerBlock.forward except the fused OPM residual."""
     stock = _stmts(_func(PAIRFORMER, "EvoformerBlock.forward"))
     mine = _stmts(_func(ADAPTER, "_evoformer_forward"))
     assert stock[0] == "pair += self.outer_product_mean(msa, msa_mask)"
@@ -85,7 +99,6 @@ def test_evoformer_forward_restates_the_stock_block():
 
 
 def test_opm_forward_serves_the_stock_statement_outside_the_cell():
-    """Outside the served cell (and once dead) the adapter calls the saved stock forward and does the block's add itself: `residual += upd`."""
     src = ast.unparse(_func(ADAPTER, "_opm_forward"))
     assert '_ORIG["opm"](self, msa, mask)' in src.replace("'", '"') and "residual += upd" in src
     ksrc = open(KERNELS, encoding="utf-8").read()

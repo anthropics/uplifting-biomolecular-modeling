@@ -1,31 +1,38 @@
-"""The triangle-attention package generates its per-ROWS kernel modules at first use.  On a writable install they go under the module's
-own _gen/ directory (unchanged); under a read-only tree (container image file systems, shared read-only checkouts) they go to the kit's
-JIT root, else the temp dir — byte-identical source.  A file already at that name is compared with the generated text and never imported:
-the module runs the text generated in this process; a directory that group or others can write, or that belongs to another user, is refused
-by name and skipped.  CPU only: the helpers are exercised from the module source (no triton import needed), except the two-process
-generation test, which imports the modules (torch + triton, no device)."""
+"""Test where triangle-attention kernels write generated modules.
+
+Also tests how existing files and unsafe directories are handled.
+"""
+
 import ast, hashlib, inspect, os, stat, subprocess, sys, tempfile, types
 
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PKG = os.path.join(os.path.dirname(HERE), "opt_core", "kernels", "triattn", "triattn_native", "pkg", "v11", "triattn_pkg")
-FILES = {"k13": os.path.join(PKG, "dispatch", "kernels", "k13.py"), "k10": os.path.join(PKG, "triton", "triattn", "k10.py"),
-         "k11": os.path.join(PKG, "triton", "triattn", "k11.py"), "k12": os.path.join(PKG, "triton", "triattn", "k12.py")}
+PKG = os.path.join(
+    os.path.dirname(HERE), "opt_core", "kernels", "triattn", "triattn_native", "pkg", "v11", "triattn_pkg"
+)
+FILES = {
+    "k13": os.path.join(PKG, "dispatch", "kernels", "k13.py"),
+    "k10": os.path.join(PKG, "triton", "triattn", "k10.py"),
+    "k11": os.path.join(PKG, "triton", "triattn", "k11.py"),
+    "k12": os.path.join(PKG, "triton", "triattn", "k12.py"),
+}
 REL = {"k13": os.path.join("triattn_pkg", "dispatch", "kernels", "_gen")}
 for _k in ("k10", "k11", "k12"):
     REL[_k] = os.path.join("triattn_pkg", "triton", "triattn", "_gen")
 
 
-TAIL = ["_gen_dirs", "_gen_file", "_gen_why_not", "_gen_found", "_GEN_SAID", "_gen_say", "_gen_exec"]    # the module's last statements, in order
+# Names of the last top-level definitions in each kernel module, in order.
+TAIL = ["_gen_dirs", "_gen_file", "_gen_why_not", "_gen_found", "_GEN_SAID", "_gen_say", "_gen_exec"]
 
 
 def _namespace(name, gen_dir):
-    """The generated-source helpers of module `name` (its tail, from _gen_dirs on), executed from source with _GEN_DIR bound to `gen_dir`."""
-    src = open(FILES[name], encoding="utf-8").read(); tree = ast.parse(src)
+    """Execute the module's generated-source helpers with _GEN_DIR set to `gen_dir`."""
+    src = open(FILES[name], encoding="utf-8").read()
+    tree = ast.parse(src)
     first = [i for i, n in enumerate(tree.body) if isinstance(n, ast.FunctionDef) and n.name == "_gen_dirs"]
     assert len(first) == 1, name
-    tail = tree.body[first[0]:]
+    tail = tree.body[first[0] :]
     assert [getattr(n, "name", None) or n.targets[0].id for n in tail] == TAIL, name
     ns = {"os": os, "sys": sys, "_GEN_DIR": gen_dir}
     exec(compile(ast.Module(body=tail, type_ignores=[]), FILES[name], "exec"), ns)
@@ -43,41 +50,59 @@ def _ro(path):
         open(os.path.join(path, ".probe"), "w").close()
     except OSError:
         return
-    os.unlink(os.path.join(path, ".probe")); os.chmod(path, stat.S_IRWXU)
+    os.unlink(os.path.join(path, ".probe"))
+    os.chmod(path, stat.S_IRWXU)
     pytest.skip("cannot make a directory read-only for this user")
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_kernel_for_writes_through_gen_file_only(name):
     src = open(FILES[name], encoding="utf-8").read()
-    assert "os.makedirs(_GEN_DIR" not in src and src.count("path = _gen_file(") == 1 and src.count("def _gen_file(") == 1 and "spec_from_file_location(name, path)" in src
-    assert src.count("_gen_exec(mod, src, path)") == 1 and "exec_module(" not in src and "os.path.exists(path)" not in src   # the loader (and a .pyc beside the file) is never asked; no file is served because it exists
+    assert (
+        "os.makedirs(_GEN_DIR" not in src
+        and src.count("path = _gen_file(") == 1
+        and src.count("def _gen_file(") == 1
+        and "spec_from_file_location(name, path)" in src
+    )
+    assert (
+        src.count("_gen_exec(mod, src, path)") == 1 and "exec_module(" not in src and "os.path.exists(path)" not in src
+    )
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_writable_install_keeps_the_module_gen_dir(name, tmp_path, monkeypatch):
     gen = tmp_path / "tree" / "_gen"
-    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit")); monkeypatch.setenv("MODEL_OPT_STACK_KEY", "torch0-cu0-sm90")
+    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
+    monkeypatch.setenv("MODEL_OPT_STACK_KEY", "torch0-cu0-sm90")
     _gen_dirs, _gen_file = _helpers(name, str(gen))
     p = _gen_file("k_rows3_abc.py", "SRC = 3\n")
     assert p == str(gen / "k_rows3_abc.py") and open(p).read() == "SRC = 3\n"
-    assert not (tmp_path / "jit").exists()                                   # the JIT root is not touched when the tree takes the write
+    assert not (tmp_path / "jit").exists()
     st = os.stat(p)
-    assert _gen_file("k_rows3_abc.py", "SRC = 3\n") == p and (os.stat(p).st_ino, os.stat(p).st_mtime_ns) == (st.st_ino, st.st_mtime_ns)   # identical bytes: kept, not rewritten
+    assert _gen_file("k_rows3_abc.py", "SRC = 3\n") == p and (os.stat(p).st_ino, os.stat(p).st_mtime_ns) == (
+        st.st_ino,
+        st.st_mtime_ns,
+    )
     assert stat.S_IMODE(os.stat(str(gen)).st_mode) & 0o022 == 0 and not [f for f in os.listdir(str(gen)) if ".tmp" in f]
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_read_only_tree_generates_under_the_jit_root_byte_identically(name, tmp_path, monkeypatch):
-    tree = tmp_path / "tree"; tree.mkdir(); _ro(tree)                        # _gen cannot even be created
-    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit")); monkeypatch.setenv("MODEL_OPT_STACK_KEY", "torch0-cu0-sm90")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    _ro(tree)
+    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
+    monkeypatch.setenv("MODEL_OPT_STACK_KEY", "torch0-cu0-sm90")
     try:
         _gen_dirs, _gen_file = _helpers(name, str(tree / "_gen"))
         p = _gen_file("k_rows2_def.py", "def _fwd():\n    return 2\n")
         assert p == str(tmp_path / "jit" / "torch0-cu0-sm90" / "opt_core_gen" / REL[name] / "k_rows2_def.py"), p
         assert open(p).read() == "def _fwd():\n    return 2\n"
         import importlib.util
-        spec = importlib.util.spec_from_file_location("gen_probe_" + name, p); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+
+        spec = importlib.util.spec_from_file_location("gen_probe_" + name, p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
         assert mod._fwd() == 2
     finally:
         os.chmod(tree, stat.S_IRWXU)
@@ -85,23 +110,42 @@ def test_read_only_tree_generates_under_the_jit_root_byte_identically(name, tmp_
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_no_key_and_unwritable_root_fall_to_the_temp_dir(name, tmp_path, monkeypatch):
-    tree = tmp_path / "tree"; tree.mkdir(); _ro(tree)
-    rootp = tmp_path / "ro_root"; rootp.mkdir(); _ro(rootp)
-    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(rootp)); monkeypatch.delenv("MODEL_OPT_STACK_KEY", raising=False)
-    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp")); (tmp_path / "tmp").mkdir(); monkeypatch.setattr(tempfile, "tempdir", None)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    _ro(tree)
+    rootp = tmp_path / "ro_root"
+    rootp.mkdir()
+    _ro(rootp)
+    monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(rootp))
+    monkeypatch.delenv("MODEL_OPT_STACK_KEY", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", None)
     try:
         _gen_dirs, _gen_file = _helpers(name, str(tree / "_gen"))
         dirs = _gen_dirs()
-        assert dirs[0] == str(tree / "_gen") and dirs[1] == str(rootp / "opt_core_gen" / REL[name]) and dirs[2].startswith(str(tmp_path / "tmp"))
+        assert (
+            dirs[0] == str(tree / "_gen")
+            and dirs[1] == str(rootp / "opt_core_gen" / REL[name])
+            and dirs[2].startswith(str(tmp_path / "tmp"))
+        )
         p = _gen_file("k_rows4_x.py", "X = 4\n")
-        assert p == os.path.join(str(tmp_path / "tmp"), "opt_core_gen-uid%d" % os.getuid(), REL[name], "k_rows4_x.py") and open(p).read() == "X = 4\n"
+        assert (
+            p == os.path.join(str(tmp_path / "tmp"), "opt_core_gen-uid%d" % os.getuid(), REL[name], "k_rows4_x.py")
+            and open(p).read() == "X = 4\n"
+        )
     finally:
-        os.chmod(tree, stat.S_IRWXU); os.chmod(rootp, stat.S_IRWXU); monkeypatch.setattr(tempfile, "tempdir", None)
+        os.chmod(tree, stat.S_IRWXU)
+        os.chmod(rootp, stat.S_IRWXU)
+        monkeypatch.setattr(tempfile, "tempdir", None)
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_a_read_only_gen_dir_that_already_carries_the_file_serves_it(name, tmp_path, monkeypatch):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True); (gen / "k_rows1_pre.py").write_text("PRE = 1\n"); _ro(gen)
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True)
+    (gen / "k_rows1_pre.py").write_text("PRE = 1\n")
+    _ro(gen)
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     try:
         _gen_dirs, _gen_file = _helpers(name, str(gen))
@@ -111,7 +155,6 @@ def test_a_read_only_gen_dir_that_already_carries_the_file_serves_it(name, tmp_p
         os.chmod(gen, stat.S_IRWXU)
 
 
-# ------------------------------------------------------------------------------------ an existing file is compared, never served as found
 def _lines(capsys):
     return [l for l in capsys.readouterr().err.splitlines() if l.startswith("[opt_core] GENERATED-SOURCE refused ")]
 
@@ -122,82 +165,122 @@ def test_other_bytes_at_the_file_name_are_replaced_and_named_once(name, tmp_path
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     _gen_dirs, _gen_file = _helpers(name, str(gen))
     p = _gen_file("k_rows3_abc.py", "SRC = 3\n")
-    assert _lines(capsys) == []                                              # the plain path says nothing
-    for planted in (b"SRC = 3\nimport os\n", b"SRC = ", b"", b"SRC = 3\n" + b"#" * 100000):   # appended, truncated, empty, long
+    assert _lines(capsys) == []
+    for planted in (b"SRC = 3\nimport os\n", b"SRC = ", b"", b"SRC = 3\n" + b"#" * 100000):
         open(p, "wb").write(planted)
         assert _gen_file("k_rows3_abc.py", "SRC = 3\n") == p and open(p, "rb").read() == b"SRC = 3\n"
     got = _lines(capsys)
-    assert len(got) == 1 and f"file {p}:" in got[0] and "replaced by the generated source" in got[0], got   # one line per file per process
+    assert len(got) == 1 and f"file {p}:" in got[0] and "replaced by the generated source" in got[0], got
     assert not (tmp_path / "jit").exists() and not [f for f in os.listdir(str(gen)) if ".tmp" in f]
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_a_read_only_gen_dir_with_other_bytes_is_refused_by_name_and_skipped(name, tmp_path, monkeypatch, capsys):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True); (gen / "k_rows1_pre.py").write_text("PRE = 1\nimport os\n"); _ro(gen)
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True)
+    (gen / "k_rows1_pre.py").write_text("PRE = 1\nimport os\n")
+    _ro(gen)
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     try:
         _gen_dirs, _gen_file = _helpers(name, str(gen))
         p = _gen_file("k_rows1_pre.py", "PRE = 1\n")
-        assert p == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows1_pre.py") and open(p).read() == "PRE = 1\n"   # as if the file were absent: the next location
+        assert (
+            p == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows1_pre.py") and open(p).read() == "PRE = 1\n"
+        )
         assert (gen / "k_rows1_pre.py").read_text() == "PRE = 1\nimport os\n"
         got = _lines(capsys)
-        assert len(got) == 1 and f"file {gen / 'k_rows1_pre.py'}:" in got[0] and "cannot be replaced" in got[0] and "delete that file" in got[0], got
+        assert (
+            len(got) == 1
+            and f"file {gen / 'k_rows1_pre.py'}:" in got[0]
+            and "cannot be replaced" in got[0]
+            and "delete that file" in got[0]
+        ), got
     finally:
         os.chmod(gen, stat.S_IRWXU)
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_a_link_at_the_file_name_or_at_the_temporary_name_is_never_followed(name, tmp_path, monkeypatch, capsys):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True, mode=0o755); os.chmod(gen, 0o755)
-    victim = tmp_path / "victim.txt"; victim.write_text("SRC = 3\n")           # even a link to identical bytes is not a generated file
-    os.symlink(str(victim), str(gen / "k_rows3_abc.py")); os.symlink(str(victim), str(gen / ("k_rows3_abc.py.tmp%d" % os.getpid())))
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True, mode=0o755)
+    os.chmod(gen, 0o755)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("SRC = 3\n")
+    os.symlink(str(victim), str(gen / "k_rows3_abc.py"))
+    os.symlink(str(victim), str(gen / ("k_rows3_abc.py.tmp%d" % os.getpid())))
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     _gen_dirs, _gen_file = _helpers(name, str(gen))
     p = _gen_file("k_rows3_abc.py", "SRC = 33\n")
-    assert p == str(gen / "k_rows3_abc.py") and not os.path.islink(p) and open(p).read() == "SRC = 33\n" and victim.read_text() == "SRC = 3\n"
+    assert (
+        p == str(gen / "k_rows3_abc.py")
+        and not os.path.islink(p)
+        and open(p).read() == "SRC = 33\n"
+        and victim.read_text() == "SRC = 3\n"
+    )
     assert sorted(os.listdir(str(gen))) == ["k_rows3_abc.py"] and len(_lines(capsys)) == 1
 
 
-# ------------------------------------------------------------------------------------ the directory rule
 @pytest.mark.parametrize("mode", [0o775, 0o757, 0o777, 0o1777])
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_a_directory_group_or_others_can_write_is_refused_by_name(name, mode, tmp_path, monkeypatch, capsys):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True); os.chmod(gen, mode); (gen / "k_rows2_x.py").write_text("X = 2\n")
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True)
+    os.chmod(gen, mode)
+    (gen / "k_rows2_x.py").write_text("X = 2\n")
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     _gen_dirs, _gen_file = _helpers(name, str(gen))
-    p = _gen_file("k_rows2_x.py", "X = 2\n")                                  # identical bytes inside do not redeem the directory
+    p = _gen_file("k_rows2_x.py", "X = 2\n")
     assert p == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows2_x.py") and open(p).read() == "X = 2\n"
     assert _gen_file("k_rows2_y.py", "Y = 2\n") == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows2_y.py")
     got = _lines(capsys)
-    assert len(got) == 1 and f"directory {gen}:" in got[0] and "group or others can write it" in got[0] and "chmod go-w" in got[0] and ("mode %04o" % mode) in got[0], got
-    os.chmod(gen, 0o755)                                                     # the named fix: the directory serves again
+    assert (
+        len(got) == 1
+        and f"directory {gen}:" in got[0]
+        and "group or others can write it" in got[0]
+        and "chmod go-w" in got[0]
+        and ("mode %04o" % mode) in got[0]
+    ), got
+    os.chmod(gen, 0o755)
     assert _gen_file("k_rows2_x.py", "X = 2\n") == str(gen / "k_rows2_x.py")
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
-def test_a_directory_of_another_user_is_refused_by_name_and_uid_0_accepts_any_owner(name, tmp_path, monkeypatch, capsys):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True); os.chmod(gen, 0o755)
+def test_a_directory_of_another_user_is_refused_by_name_and_uid_0_accepts_any_owner(
+    name, tmp_path, monkeypatch, capsys
+):
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True)
+    os.chmod(gen, 0o755)
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     ns = _namespace(name, str(gen))
-    me = os.getuid() or 1000; real_stat = os.stat                            # a run as uid 0 plays an ordinary user here
+    me = os.getuid() or 1000
+    real_stat = os.stat
     foreign = types.SimpleNamespace(st_mode=real_stat(gen).st_mode, st_uid=me + 1)
     monkeypatch.setattr(os, "stat", lambda p, *a, **k: foreign if str(p) == str(gen) else real_stat(p, *a, **k))
     monkeypatch.setattr(os, "getuid", lambda: me)
     why = ns["_gen_why_not"](str(gen))
     assert f"uid {me + 1}" in why and f"uid {me}" in why
     p = ns["_gen_file"]("k_rows2_x.py", "X = 2\n")
-    assert p == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows2_x.py") and not (gen / "k_rows2_x.py").exists()
+    assert (
+        p == str(tmp_path / "jit" / "opt_core_gen" / REL[name] / "k_rows2_x.py") and not (gen / "k_rows2_x.py").exists()
+    )
     got = _lines(capsys)
     assert len(got) == 1 and f"directory {gen}:" in got[0] and "it belongs to uid" in got[0], got
-    monkeypatch.setattr(os, "getuid", lambda: 0)                             # uid 0: a container's bound directories belong to the host user
-    assert ns["_gen_why_not"](str(gen)) is None and ns["_gen_file"]("k_rows2_x.py", "X = 2\n") == str(gen / "k_rows2_x.py")
+    # Root accepts any owner: bind-mounted directories belong to the host user.
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    assert ns["_gen_why_not"](str(gen)) is None and ns["_gen_file"]("k_rows2_x.py", "X = 2\n") == str(
+        gen / "k_rows2_x.py"
+    )
 
 
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_a_root_owned_directory_nobody_else_can_write_is_accepted(name, tmp_path, monkeypatch):
-    gen = tmp_path / "tree" / "_gen"; gen.mkdir(parents=True); os.chmod(gen, 0o755)
-    ns = _namespace(name, str(gen)); st = os.stat(gen)
-    fake = types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)               # an image's own tree: owner root, mode 0755
+    gen = tmp_path / "tree" / "_gen"
+    gen.mkdir(parents=True)
+    os.chmod(gen, 0o755)
+    ns = _namespace(name, str(gen))
+    st = os.stat(gen)
+    fake = types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)
     real_stat = os.stat
     monkeypatch.setattr(os, "stat", lambda p, *a, **k: fake if str(p) == str(gen) else real_stat(p, *a, **k))
     monkeypatch.setattr(os, "getuid", lambda: 4242)
@@ -217,26 +300,35 @@ def test_directories_and_files_made_here_pass_the_rule_under_umask_002(name, tmp
     assert stat.S_IMODE(os.stat(os.path.dirname(p)).st_mode) == 0o755 and stat.S_IMODE(os.stat(p).st_mode) == 0o644
 
 
-# ------------------------------------------------------------------------------------ what runs is the generated text
 @pytest.mark.parametrize("name", sorted(FILES))
 def test_the_module_runs_the_generated_text_not_the_bytes_on_disk(name, tmp_path, monkeypatch):
     import importlib.util
     from importlib._bootstrap_external import _code_to_timestamp_pyc
+
     monkeypatch.setenv("MODEL_OPT_JIT_ROOT", str(tmp_path / "jit"))
     ns = _namespace(name, str(tmp_path / "tree" / "_gen"))
     src = "import os\nRAN = 'generated'\n\n\ndef _fwd():\n    return 7\n"
     p = ns["_gen_file"]("k_rows7_abc.py", src)
     mark = tmp_path / "planted_ran"
     planted = f"open({str(mark)!r}, 'w').write('x')\nRAN = 'planted'\n"
-    st = os.stat(p); pyc = importlib.util.cache_from_source(p); os.makedirs(os.path.dirname(pyc), exist_ok=True)
-    open(pyc, "wb").write(_code_to_timestamp_pyc(compile(planted, p, "exec"), int(st.st_mtime), st.st_size))   # a .pyc the loader would accept for this file
-    open(p, "w").write(planted)                                              # and the file swapped after the comparison
+    st = os.stat(p)
+    pyc = importlib.util.cache_from_source(p)
+    os.makedirs(os.path.dirname(pyc), exist_ok=True)
+    open(pyc, "wb").write(_code_to_timestamp_pyc(compile(planted, p, "exec"), int(st.st_mtime), st.st_size))
+    open(p, "w").write(planted)
     modname = "gen_exec_probe_" + name
-    spec = importlib.util.spec_from_file_location(modname, p); mod = importlib.util.module_from_spec(spec)
+    spec = importlib.util.spec_from_file_location(modname, p)
+    mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, modname, mod)
     ns["_gen_exec"](mod, src, p)
-    assert mod.RAN == "generated" and mod._fwd() == 7 and not mark.exists() and mod.__file__ == p and mod._fwd.__code__.co_filename == p
-    assert inspect.getsource(mod._fwd) == "def _fwd():\n    return 7\n" and inspect.getsourcelines(mod._fwd)[1] == 5   # the Triton JIT's reader sees the generated text and its line numbers
+    assert (
+        mod.RAN == "generated"
+        and mod._fwd() == 7
+        and not mark.exists()
+        and mod.__file__ == p
+        and mod._fwd.__code__.co_filename == p
+    )
+    assert inspect.getsource(mod._fwd) == "def _fwd():\n    return 7\n" and inspect.getsourcelines(mod._fwd)[1] == 5
 
 
 _AT_ONCE = r"""
@@ -256,21 +348,35 @@ for i in range(40):
 @pytest.mark.parametrize("name", ["k10", "k13"])
 def test_processes_generating_the_same_file_at_once_stay_silent(name, tmp_path):
     import time
+
     gen = tmp_path / "tree" / "_gen"
     env = dict(os.environ, MODEL_OPT_JIT_ROOT=str(tmp_path / "jit"))
     start = time.time() + 1.5
-    procs = [subprocess.Popen([sys.executable, "-c", _AT_ONCE, FILES[name], str(gen), repr(start)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(8)]
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _AT_ONCE, FILES[name], str(gen), repr(start)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
     outs = [p.communicate(timeout=300) + (p.returncode,) for p in procs]
-    assert all(rc == 0 and err == "" for out, err, rc in outs), [(err[-300:], rc) for out, err, rc in outs]   # no refusal line: a file another rank wrote meanwhile is the generated source
-    assert {l for out, err, rc in outs for l in out.splitlines()} == {str(gen / ("k_rows%d_same.py" % i)) for i in range(4)}
-    assert sorted(os.listdir(str(gen))) == ["k_rows%d_same.py" % i for i in range(4)] and not (tmp_path / "jit").exists()
+    assert all(rc == 0 and err == "" for out, err, rc in outs), [(err[-300:], rc) for out, err, rc in outs]
+    assert {l for out, err, rc in outs for l in out.splitlines()} == {
+        str(gen / ("k_rows%d_same.py" % i)) for i in range(4)
+    }
+    assert (
+        sorted(os.listdir(str(gen))) == ["k_rows%d_same.py" % i for i in range(4)] and not (tmp_path / "jit").exists()
+    )
     assert all((gen / f).read_text() == "X = 1\n" * 20000 for f in os.listdir(str(gen)))
 
 
 def _need_torch_and_triton():
-    """Skip when the renderers' imports are missing -- asked of the finder, not by importing: the modules are rendered in child processes,
-    and this process must stay free of torch and triton for the tests that check sys.modules."""
+    """Skip unless torch and triton are installed, without importing either."""
     import importlib.util
+
     for name in ("torch", "triton"):
         if importlib.util.find_spec(name) is None:
             pytest.skip(f"{name} is not installed")
@@ -298,18 +404,19 @@ def test_generation_is_byte_identical_across_processes():
     _need_torch_and_triton()
     root = os.path.dirname(HERE)
     outs = []
-    for seed in ("0", "1", "4242"):                                          # three interpreters, three string-hash seeds
+    for seed in ("0", "1", "4242"):
         env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONDONTWRITEBYTECODE="1")
-        r = subprocess.run([sys.executable, "-c", _RENDER, root, PKG], env=env, capture_output=True, text=True, timeout=600)
+        r = subprocess.run(
+            [sys.executable, "-c", _RENDER, root, PKG], env=env, capture_output=True, text=True, timeout=600
+        )
         assert r.returncode == 0, r.stderr[-2000:]
         outs.append(r.stdout)
     assert outs[0] == outs[1] == outs[2] and len(outs[0].splitlines()) == 40, [len(o.splitlines()) for o in outs]
     tags = [l.split()[5] for l in outs[0].splitlines()]
-    assert len(set(tags)) == len(tags)                                       # one file name per generated text: the name's tag is the text's sha1
+    assert len(set(tags)) == len(tags)
 
 
-# sha256 of the generated text per (module, ROWS, flag, flag): the text names the file (its sha1 tag) and keys the compiled-kernel cache, so a
-# tree or cache warmed earlier keeps serving only while these bytes stay as they are
+# Expected SHA-256 of generated sources. Changing a source invalidates existing generated files and kernel caches.
 GENERATED_SHA256 = {
     ('k10', 2, 0, 0): "b0e8107227db4d0747ff006c34e93f2e190dd4cb75e567075e4f9aaa16771a05",
     ('k10', 2, 0, 1): "3ad5d3498d8ce9a2d5e5c2b256902aa12d2504c9ff246ad88b3a3b9d3d3335a1",
@@ -352,7 +459,13 @@ GENERATED_SHA256 = {
 
 def test_the_generated_text_is_the_text_warm_trees_and_caches_hold():
     _need_torch_and_triton()
-    r = subprocess.run([sys.executable, "-c", _RENDER, os.path.dirname(HERE), PKG], env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), capture_output=True, text=True, timeout=600)
+    r = subprocess.run(
+        [sys.executable, "-c", _RENDER, os.path.dirname(HERE), PKG],
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
     assert r.returncode == 0, r.stderr[-2000:]
     got = {(t[0], int(t[1]), int(t[2]), int(t[3])): t[6] for t in (l.split() for l in r.stdout.splitlines())}
     assert {k: got.get(k) for k in GENERATED_SHA256} == GENERATED_SHA256

@@ -5,9 +5,9 @@
   "commit": "cafa3853ac94dceb1b908c8d9e6954d71749871a",
   "commit_date": "2024-01-10",
   "archive": "dl_binder_design-cafa3853.tar.gz",
-  "archive_form": "the pinned commit's tree (311 members: 279 files including the 85 committed .pyc, 3 symlinks) packed with `tar czf --sort=name --mtime='2024-01-10 00:00Z' --owner=0 --group=0 --numeric-owner`",
+  "archive_form": "the pinned commit's tree (311 members: 279 files including the 91 committed .pyc, 3 symlinks) packed with `tar czf --sort=name --mtime='2024-01-10 00:00Z' --owner=0 --group=0 --numeric-owner`",
   "codeload_url": "https://codeload.github.com/nrbennet/dl_binder_design/tar.gz/cafa3853ac94dceb1b908c8d9e6954d71749871a",
-  "stock_entry_point": "af2_initial_guess/predict.py (PyRosetta silent-file CLI; needs PyRosetta; not run by this tree)",
+  "stock_entry_point": "af2_initial_guess/predict.py (needs PyRosetta; not used here)",
   "declared_environment": "include/af2_binder_design.yml (python=3.11, jax[cuda12_pip]==0.4.20, unpinned tensorflow / dm-haiku / dm-tree / biopython / ml-collections / ml_dtypes / pyrosetta)"
  },
  "kit": {
@@ -32,7 +32,13 @@
    "patches/13_program_cache.diff",
    "patches/14_prefetch.diff",
    "patches/15_tmpl_pointwise_sub.diff",
-   "patches/16_streaming_precompile.diff"
+   "patches/16_streaming_precompile.diff",
+   "patches/17_pdb_reader.diff",
+   "patches/18_output_thread.diff",
+   "patches/19_unusual_inputs.diff",
+   "patches/20_quiet_logs.diff",
+   "patches/21_more_inputs.diff",
+   "patches/22_hydrogen_order.diff"
   ],
   "patched_relpaths": [
    "af2_initial_guess/af2_util.py",
@@ -111,8 +117,7 @@
    "af2_initial_guess/predict.py",
    "af2_initial_guess/predict_pdb.py"
   ],
-  "n_files": 68,
-  "rule": "every relpath of \"relpaths\" is present under the checkout (the vendored archive stock/dl_binder_design-cafa3853.tar.gz is the git commit's — no re-hash of its bytes); every relpath of \"patched_relpaths\" equals byte for byte the kit's own patches/patched_files/ copy (a live comparison against a tracked file, not a stored digest)"
+  "n_files": 68
  },
  "weights": {
   "file": "params/params_model_1_ptm.npz",
@@ -145,7 +150,7 @@
   "absl-py": "2.3.1",
   "immutabledict": "4.2.1",
   "tensorflow-cpu": "2.21.0",
-  "nvidia-cublas-cu12": "12.9.2.10",
+  "nvidia-cublas-cu12": "12.9.3.13",
   "nvidia-cuda-cupti-cu12": "12.9.79",
   "nvidia-cuda-nvcc-cu12": "12.9.86",
   "nvidia-cuda-nvrtc-cu12": "12.9.86",
@@ -178,8 +183,7 @@
    "JAX_COMPILATION_CACHE_DIR",
    "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
    "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES",
-   "AF2_SUBBATCH_SIZE",
-   "CUDA_MPS_"
+   "AF2_SUBBATCH_SIZE"
   ],
   "recipe_exceptions": [
    "XLA_FLAGS"
@@ -203,7 +207,6 @@
   "force_monomer": false,
   "max_amide_dist": 3.0,
   "maintain_res_numbering": false,
-  "seed": "jax.random.PRNGKey(0), fixed in the driver (predict_pdb.py:516); no seed argument",
-  "source": "predict_pdb.py argparse defaults (:86-92)"
+  "seed": "0"
  }
 }

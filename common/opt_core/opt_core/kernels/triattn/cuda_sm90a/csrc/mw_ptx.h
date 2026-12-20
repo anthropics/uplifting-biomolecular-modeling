@@ -1,5 +1,4 @@
-// Device-side PTX wrappers (mma.sync, ldmatrix, mbarrier, TMA bulk-tensor loads) and the host-side tensor-map encoder used by
-// triattn_mw.cu.  sm_90a.  No CUTLASS dependency.
+// PTX wrappers and a host-side TMA tensor-map encoder for sm_90a.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -24,36 +23,36 @@ MW_DEVI void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-MW_DEVI void mma16816_z(float* d, const uint32_t* a, const uint32_t* b) {   // D = A B (zero C)
+MW_DEVI void mma16816_z(float* d, const uint32_t* a, const uint32_t* b) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
       : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.f));
 }
 MW_DEVI float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
 MW_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 
-// ---- mbarrier ----
 MW_DEVI void mbar_init(uint64_t* bar, uint32_t count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(bar)), "r"(count) : "memory");
 }
 MW_DEVI void mbar_inval(uint64_t* bar) { asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(smem_u32(bar)) : "memory"); }
-MW_DEVI uint32_t atom_add_shared(uint32_t* p, uint32_t v) {   // atom.shared (a generic-pointer atomicAdd compiles to a global-scope ATOM)
+// Use atom.shared, since atomicAdd on a generic pointer compiles to a global-scope atomic.
+MW_DEVI uint32_t atom_add_shared(uint32_t* p, uint32_t v) {
   uint32_t old;
   asm volatile("atom.shared::cta.add.u32 %0, [%1], %2;\n" : "=r"(old) : "r"(smem_u32(p)), "r"(v) : "memory");
   return old;
 }
-MW_DEVI uint32_t atom_add_shared_lane0(uint32_t* p, uint32_t v, int lane) {   // predicated on lane == 0, no branch; other lanes return 0xffffffff
+MW_DEVI uint32_t atom_add_shared_lane0(uint32_t* p, uint32_t v, int lane) {
   uint32_t old = 0xffffffffu;
   asm volatile("{\n .reg .pred q;\n setp.eq.s32 q, %3, 0;\n @q atom.shared::cta.add.u32 %0, [%1], %2;\n}\n" : "+r"(old) : "r"(smem_u32(p)), "r"(v), "r"(lane) : "memory");
   return old;
 }
-MW_DEVI void st_shared_u32_if(uint32_t* p, uint32_t v, bool c) {            // predicated store, no branch
+MW_DEVI void st_shared_u32_if(uint32_t* p, uint32_t v, bool c) {
   asm volatile("{\n .reg .pred q;\n setp.ne.s32 q, %2, 0;\n @q st.shared::cta.u32 [%0], %1;\n}\n" :: "r"(smem_u32(p)), "r"(v), "r"((int)c) : "memory");
 }
 MW_DEVI void st_shared_u32(uint32_t* p, uint32_t v) { asm volatile("st.shared::cta.u32 [%0], %1;\n" :: "r"(smem_u32(p)), "r"(v) : "memory"); }
 MW_DEVI void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" :: "l"(p)); }
-// Warp release of a ring slot on an 'empty' barrier initialised with count WARPS + 1: lane 0 arrives without completing and reads
-// the arrivals still pending before its own (WARPS + 1 for the first warp to release, 2 for the last); the last one adds the
-// completing arrival.  Returns that pending count on lane 0 (0 on other lanes) -- no atomics, no branches.
+// Arrive on `bar` for this warp and return the previous pending count on lane 0.
+//
+// The last warp arrives twice, so initialize `bar` with count `WARPS + 1`.
 MW_DEVI uint32_t mbar_release_elect(uint64_t* bar, int lane) {
   uint32_t n = 0;
   asm volatile("{\n .reg .pred p, q;\n .reg .b64 st;\n"
@@ -65,13 +64,15 @@ MW_DEVI uint32_t mbar_release_elect(uint64_t* bar, int lane) {
                "}\n" : "+r"(n) : "r"(smem_u32(bar)), "r"(lane) : "memory");
   return n;
 }
-MW_DEVI uint32_t atom_ticket_lane0(uint32_t* p, int lane, uint32_t zero_per_lane) {   // lane 0: old value of (*p)++, others: ~0
+MW_DEVI uint32_t atom_ticket_lane0(uint32_t* p, int lane, uint32_t zero_per_lane) {
   uint32_t old = 0xffffffffu;
-  const uint32_t addr = smem_u32(p) + zero_per_lane;             // zero_per_lane == 0, but not provably (defeats atomic aggregation)
+  // Add a zero the compiler can't fold away, to prevent atomic aggregation.
+  const uint32_t addr = smem_u32(p) + zero_per_lane;
   asm volatile("{\n .reg .pred q;\n setp.eq.s32 q, %2, 0;\n @q atom.shared::cta.add.u32 %0, [%1], 1;\n}\n" : "+r"(old) : "r"(addr), "r"(lane) : "memory");
   return old;
 }
-template <typename T> MW_DEVI T opaque(T x) { asm volatile("" : "+r"(x)); return x; }   // value the compiler must keep (no rematerialisation)
+// Hide the value from the compiler so it is not rematerialized.
+template <typename T> MW_DEVI T opaque(T x) { asm volatile("" : "+r"(x)); return x; }
 MW_DEVI void fence_barrier_init() { asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory"); }
 MW_DEVI void fence_proxy_async() { asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); }
 MW_DEVI void mbar_arrive(uint64_t* bar) {
@@ -80,7 +81,7 @@ MW_DEVI void mbar_arrive(uint64_t* bar) {
 MW_DEVI void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
   asm volatile("{\n .reg .b64 st;\n mbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n}\n" :: "r"(smem_u32(bar)), "r"(bytes) : "memory");
 }
-MW_DEVI bool mbar_try_wait(uint64_t* bar, uint32_t phase) {   // with a suspendTimeHint: a not-yet-ready wait parks the warp instead of spinning
+MW_DEVI bool mbar_try_wait(uint64_t* bar, uint32_t phase) {
   uint32_t ok;
 #ifdef MW_SUSPEND_HINT
   asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, %3;\n selp.u32 %0, 1, 0, p;\n}\n"
@@ -91,7 +92,7 @@ MW_DEVI bool mbar_try_wait(uint64_t* bar, uint32_t phase) {   // with a suspendT
 #endif
   return ok != 0;
 }
-MW_DEVI bool mbar_test(uint64_t* bar, uint32_t phase) {       // non-blocking probe (acquire on success)
+MW_DEVI bool mbar_test(uint64_t* bar, uint32_t phase) {
   uint32_t ok;
   asm volatile("{\n .reg .pred p;\n mbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
                : "=r"(ok) : "r"(smem_u32(bar)), "r"(phase) : "memory");
@@ -99,7 +100,6 @@ MW_DEVI bool mbar_test(uint64_t* bar, uint32_t phase) {       // non-blocking pr
 }
 MW_DEVI void mbar_wait(uint64_t* bar, uint32_t phase) { while (!mbar_try_wait(bar, phase)) { } }
 
-// ---- TMA bulk tensor loads (global -> shared::cta, completion on an mbarrier) ----
 MW_DEVI void tma_load_4d(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1, int c2, int c3) {
   asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5, %6}], [%2];\n"
                :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "r"(c2), "r"(c3) : "memory");
@@ -112,7 +112,6 @@ MW_DEVI void tma_prefetch_desc(const CUtensorMap* map) { asm volatile("prefetch.
 
 }  // namespace mw
 
-// ---------------------------------------------------------------- host ----------------------------------------------------------------
 #include <stdexcept>
 #include <string>
 namespace mw {
@@ -129,7 +128,9 @@ inline EncodeTiledFn encode_fn() {
   }
   return fn;
 }
-// rank-R tiled map; dims/strides fastest-first; strides in BYTES for dims 1..R-1 (dim 0 is contiguous)
+// Encode a tiled TMA tensor map, with dims and strides listed fastest-first.
+//
+// Pass `rank - 1` byte strides, for dims 1 and up, since dim 0 is contiguous.
 inline CUtensorMap make_map(CUtensorMapDataType dt, int rank, void* base, const uint64_t* dims, const uint64_t* strides_bytes,
                            const uint32_t* box, CUtensorMapSwizzle swz) {
   CUtensorMap m; uint32_t estr[5] = {1, 1, 1, 1, 1};

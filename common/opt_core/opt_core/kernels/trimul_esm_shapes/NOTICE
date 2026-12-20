@@ -8,5 +8,5 @@ carried at kernels/fpf_trimul_v4 (NOTICE there; Apache-2.0 lineage text at
 kernels/fpf_flashpairformer.PROTENIX_LICENSE).  With one channel chunk, bf16 activations and a descriptor K1 cell the kernels here
 produce the same bytes as that carried copy.  The changes made here: channel-chunked reductions (pair widths 64..512 including 384
 without padding), bf16-or-fp32 activations, pointer-load and tensor-descriptor K1 as two kernels over shared helpers, the no-residual
-epilogue, an fp32 contraction-output option, and the measured launch-cell table TILE_TABLES.json.  No other third-party source is
-copied into this directory.  Dependencies: torch, triton (MIT), cuBLAS through torch.
+epilogue, an fp32 contraction-output option, and the measured launch-cell table TILE_TABLES.json.
+Dependencies: torch, triton (MIT), cuBLAS through torch.

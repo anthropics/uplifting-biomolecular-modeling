@@ -1,11 +1,5 @@
-"""The deterministic-recipe shape: what a ``--det <level>`` means, applied and described the same way everywhere in the kit.
+"""Environment settings for deterministic runs, selected by `--det <level>`. Level 0 changes nothing."""
 
-Contract. A kit's recipe table is its own (``det.LEVELS`` in the kit: level -> :class:`Recipe`); the core carries the shape and two
-rules. :func:`apply_env` exports the recipe's variables (and unsets its ``unset`` names) and returns the previous values;
-:func:`stock_exception` is the ONE named carve-out the stock proof allows under the recipe — exactly the recipe's variables with their
-values and exactly its PYTHONPATH entries, nothing beyond (stock_proof.env_proof ``det_exception``). Level 0 is production numerics:
-an empty recipe.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -32,7 +26,7 @@ PRODUCTION = Recipe(level=0, note="production numerics")
 
 
 def apply_env(recipe: Recipe, environ: Optional[MutableMapping[str, str]] = None) -> dict:
-    """Export the recipe (module contract). Returns ``{name: previous value or None}`` for every name touched."""
+    """Apply the recipe to the environment and return the previous values."""
     environ = os.environ if environ is None else environ
     before: dict = {}
     for name in recipe.unset:
@@ -49,7 +43,6 @@ def apply_env(recipe: Recipe, environ: Optional[MutableMapping[str, str]] = None
 
 
 def describe(recipe: Recipe) -> str:
-    """One line: ``det=<level> env=<names> unset=<names> pythonpath=<n entries>`` (+ the note)."""
     names = ",".join(recipe.env) or "none"
     unset = ",".join(recipe.unset) or "none"
     line = f"det={recipe.level} env={names} unset={unset} pythonpath={len(recipe.pythonpath)}"
@@ -57,7 +50,7 @@ def describe(recipe: Recipe) -> str:
 
 
 def stock_exception(recipe: Recipe) -> Optional[dict]:
-    """``{"env": {...}, "pythonpath": [...]}`` for the stock proof, or None at level 0 / an empty recipe."""
+    """Return the recipe's env and PYTHONPATH entries, or None if both are empty."""
     if not recipe.env and not recipe.pythonpath:
         return None
     return {"env": dict(recipe.env), "pythonpath": list(recipe.pythonpath)}

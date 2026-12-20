@@ -1,20 +1,16 @@
-"""Python entry point for the M1 kernel (csrc/m1/, contract in README.md): three consumer warpgroups (one pair row each), 64x32 S
-chunks streamed max-free, pair bias / scale staged once per call in fp32 MMA-fragment order and loaded into the accumulators from
-shared memory.
+"""Python entry point for the M1 fused triangle attention kernel on sm_90a.
 
     out = triangle_attention_m1(q, k, v, bias, mask=None, scale=None, *, flags=0)
 
-q, k, v: [B, N, H, S, 32] bf16 (stride(-1) == 1, other strides multiples of 8 elements); bias [B, 1, H, S, S] fp32 | bf16 | fp16;
-any S; mask [B, N, 1, 1, S] bool or None. Keys masked in every row of a batch element are folded into -inf bias columns; a CTA streams
-the union of its rows' live key-column ranges and each row consumes only the tiles of its own range (K/V loads, QK/PV work), applying its
-mask words only on the tiles that can hold a boundary of its range (a ragged row: on all); fully-masked rows return the uniform mean of v. CTA tiles the max-free hot pass cannot finish (sum/output outside the representable window, or a row
-with no finite logit in its first chunk) are recomputed by the exact SAFE instantiation via a fix list: census FALLBACKS["fix_tiles"].
-flags: 16 = clock trace, others = ablations (see the kernel header).
+q, k, v are [B, N, H, S, 32] bf16, bias is [B, 1, H, S, S] and mask is [B, N, 1, 1, S] bool or None.
+Fully masked rows return the mean of v.
 """
+
 from __future__ import annotations
 
 import math
 import os
+import tempfile
 from typing import Optional
 
 import torch
@@ -25,10 +21,10 @@ FLAGS = [0]
 
 
 def _all_flags():
-    env = os.environ.get("TRIATTN_M1_FLAGS")           # dev override: "0;16;2"
+    env = os.environ.get("TRIATTN_M1_FLAGS")
     hot = [int(x) for x in env.split(";")] if env else list(FLAGS)
     base = {f & ~1024 for f in hot}
-    return sorted(base | {(f & ~256) | 1024 for f in base})    # every hot instantiation gets its SAFE (fix-list) partner (never clustered)
+    return sorted(base | {(f & ~256) | 1024 for f in base})  # Add the fallback variant (flag 1024) of each kernel.
 
 
 def _generate_sources(build_dir: str):
@@ -36,34 +32,43 @@ def _generate_sources(build_dir: str):
     os.makedirs(inst, exist_ok=True)
     srcs, decls, rows = [], [], []
     for fl in _all_flags():
-        body = (f'#include "launch_m1.cuh"\nnamespace triattn_m1 {{\n'
-                f"void run_m1_{fl}(Args const& a) {{ launch_m1<Traits<{fl}>>(a); }}\n"
-                f"int64_t smem_m1_{fl}() {{ return smem_bytes_m1<Traits<{fl}>>(); }}\n}}\n")
+        body = (
+            f'#include "launch_m1.cuh"\nnamespace triattn_m1 {{\n'
+            f"void run_m1_{fl}(Args const& a) {{ launch_m1<Traits<{fl}>>(a); }}\n"
+            f"int64_t smem_m1_{fl}() {{ return smem_bytes_m1<Traits<{fl}>>(); }}\n}}\n"
+        )
         path = os.path.join(inst, f"m1_{fl}.cu")
         if not os.path.exists(path) or open(path).read() != body:
             open(path, "w").write(body)
         srcs.append(path)
         decls.append(f"void run_m1_{fl}(Args const&); int64_t smem_m1_{fl}();")
         rows.append(f"    t[{fl}] = Entry{{&run_m1_{fl}, smem_m1_{fl}()}};")
-    table = "\n".join(decls) + "\nstatic std::map<int, Entry> make_table() {\n    std::map<int, Entry> t;\n" + "\n".join(rows) + "\n    return t;\n}\n"
+    table = (
+        "\n".join(decls)
+        + "\nstatic std::map<int, Entry> make_table() {\n    std::map<int, Entry> t;\n"
+        + "\n".join(rows)
+        + "\n    return t;\n}\n"
+    )
     tpath = os.path.join(inst, "table_m1.inc")
     if not os.path.exists(tpath) or open(tpath).read() != table:
         open(tpath, "w").write(table)
     return srcs, inst
 
 
-PTXAS_134 = "/usr/local/cuda-13.4/bin/ptxas"   # assembler of record when present (identical output bytes, faster SASS at large S); TRIATTN_PTXAS=image disables
+# Preferred ptxas when installed. Set TRIATTN_PTXAS=image to use the toolkit's own.
+PTXAS_134 = "/usr/local/cuda-13.4/bin/ptxas"
 
 
 def _toolkit_with_ptxas(ptxas: str) -> str:
-    """A CUDA_HOME shim: the image toolkit (nvcc, cicc, headers, cudart) with only bin/ptxas replaced by `ptxas`."""
+    """Return a CUDA_HOME that mirrors the toolkit but uses the given `ptxas`."""
     import torch.utils.cpp_extension as ce
+
     home = ce.CUDA_HOME or "/usr/local/cuda"
     assert not os.path.basename(home).startswith("cuda_home_"), "CUDA_HOME already points at a ptxas shim"
-    shim = os.path.join("/tmp", "cuda_home_" + os.path.basename(os.path.dirname(os.path.dirname(ptxas))))
+    shim = tempfile.mkdtemp(prefix="cuda_home_")
     bindir = os.path.join(shim, "bin")
     os.makedirs(bindir, exist_ok=True)
-    for entry in os.listdir(home):                              # everything but bin/ -> symlink to the image toolkit
+    for entry in os.listdir(home):
         dst = os.path.join(shim, entry)
         if entry != "bin" and not os.path.lexists(dst):
             os.symlink(os.path.join(home, entry), dst)
@@ -75,9 +80,8 @@ def _toolkit_with_ptxas(ptxas: str) -> str:
 
 
 class _ScopedToolkit:
-    """Points torch's JIT extension builder at a CUDA_HOME shim for the duration of ONE load() and restores the process state afterwards
-    (torch.utils.cpp_extension.CUDA_HOME and the CUDA_HOME / CUDA_PATH environment variables), so kernels built later in the same process
-    keep the image toolkit."""
+    """Temporarily point torch's extension builder at another CUDA_HOME."""
+
     _UNSET = object()
 
     def __init__(self, home):
@@ -85,6 +89,7 @@ class _ScopedToolkit:
 
     def __enter__(self):
         import torch.utils.cpp_extension as ce
+
         self.ce = ce
         self.saved_module = ce.CUDA_HOME
         self.saved_env = {k: os.environ.get(k, self._UNSET) for k in ("CUDA_HOME", "CUDA_PATH")}
@@ -109,6 +114,7 @@ def _build(verbose: bool = False):
         return _EXT
     import torch.utils.cpp_extension as ce
     from torch.utils.cpp_extension import load, _get_build_directory
+
     name = "triattn_m1_ext"
     use_134 = os.environ.get("TRIATTN_PTXAS", "") != "image" and os.path.exists(PTXAS_134)
     home = _toolkit_with_ptxas(PTXAS_134) if use_134 else None
@@ -124,9 +130,14 @@ def _build(verbose: bool = False):
              "-Xcompiler", "-Wno-psabi", "-diag-suppress", "177,550", "-Xptxas", "-v"]
     csrc = os.path.join(_HERE, "csrc", "m1")
     with _ScopedToolkit(home):
-        _EXT = load(name=name, sources=[os.path.join(csrc, "m1_binding.cu")] + srcs,
-                    extra_include_paths=[csrc, os.path.join(_HERE, "csrc"), inst, os.path.join(cutlass, "include")],
-                    extra_cuda_cflags=flags, extra_cflags=["-O3", "-std=c++17"], verbose=verbose)
+        _EXT = load(
+            name=name,
+            sources=[os.path.join(csrc, "m1_binding.cu")] + srcs,
+            extra_include_paths=[csrc, os.path.join(_HERE, "csrc"), inst, os.path.join(cutlass, "include")],
+            extra_cuda_cflags=flags,
+            extra_cflags=["-O3", "-std=c++17"],
+            verbose=verbose,
+        )
     return _EXT
 
 
@@ -135,20 +146,20 @@ def _tma_ok(t: torch.Tensor) -> bool:
 
 
 class Unsupported(NotImplementedError):
-    """Inputs this kernel refuses by name (the caller routes them elsewhere)."""
+    """Raised for inputs this kernel does not support."""
 
 
 class _Fallbacks(dict):
-    """Census of named fallback paths. fix_tiles = CTA tiles recomputed by the exact (SAFE) pass, accumulated on the device and read
-    back (synchronising) only when this entry is accessed."""
+    """Fallback counters. Reading `fix_tiles` synchronizes with the GPU."""
+
     def __getitem__(self, key):
         if key == "fix_tiles":
             return int(_FIX_TOTAL[0].item()) if _FIX_TOTAL is not None else 0
         return dict.__getitem__(self, key)
 
 
-_FIX_TOTAL = None      # device int32[2]: [CTA tiles recomputed by the SAFE pass, debug counter]
-_MASK_COUNTS = None    # device int32[2]: irregular rows (per-row mask words in the hot pass), fully-masked rows (uniform mean of v)
+_FIX_TOTAL = None
+_MASK_COUNTS = None
 FALLBACKS = _Fallbacks(qkv_copy=0, mask_copy=0, fix_tiles=0)
 
 
@@ -157,14 +168,23 @@ def debug_counter():
 
 
 def mask_census():
-    """(irregular_rows, uniform_rows) accumulated over all calls (synchronises)."""
+    """Return running counts of irregularly masked and fully masked rows."""
     return (0, 0) if _MASK_COUNTS is None else tuple(int(x) for x in _MASK_COUNTS.tolist())
 
 
-def triangle_attention_m1(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor, mask: Optional[torch.Tensor] = None,
-                           scale: Optional[float] = None, *, flags: int = 0, trace: Optional[torch.Tensor] = None) -> torch.Tensor:
+def triangle_attention_m1(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    *,
+    flags: int = 0,
+    trace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     global _FIX_TOTAL, _MASK_COUNTS
-    if q.dim() == 4:                                   # [N, H, S, D] operands (no batch dim): unsqueeze, no copy
+    if q.dim() == 4:
         q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
         if mask is not None and mask.dim() == 4:
             mask = mask.unsqueeze(0)
@@ -189,11 +209,16 @@ def triangle_attention_m1(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bia
             qkv.append(t.contiguous())
     bias5 = bias if bias.dim() == 5 else bias.unsqueeze(0)
     if tuple(bias5.shape) != (B, 1, H, S, S):
-        raise Unsupported(f"M1: bias shape {tuple(bias.shape)} (need [B, 1, H, S, S]; per-row bias is not triangle attention)")
+        raise Unsupported(
+            f"M1: bias shape {tuple(bias.shape)} (need [B, 1, H, S, S]; per-row bias is not triangle attention)"
+        )
     maskw = rowkind = kcend = kcstart = keyany = rowkc0 = rowkc1 = None
     if mask is not None:
         if tuple(mask.shape) != (B, N, 1, 1, S):
-            raise Unsupported(f"M1: mask shape {tuple(mask.shape)} (need [B, N, 1, 1, S]: one key mask per pair row; per-query / per-head masks are not triangle attention)")
+            raise Unsupported(
+                f"M1: mask shape {tuple(mask.shape)} (need [B, N, 1, 1, S]: one key mask per pair row; per-query / "
+                "per-head masks are not triangle attention)"
+            )
         if mask.dtype != torch.bool:
             FALLBACKS["mask_copy"] += 1
             mask = mask != 0
@@ -201,10 +226,14 @@ def triangle_attention_m1(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bia
             _MASK_COUNTS = torch.zeros(2, dtype=torch.int32, device=q.device)
         maskw, keyany, rowkind, kcend, kcstart, rowkc0, rowkc1 = ext.stage_mask(mask, _MASK_COUNTS)
     n_ctas = ((S + 127) // 128) * ((N + 2) // 3 + 1) * B * H
-    fix = torch.empty(1 + 3 * n_ctas, dtype=torch.int32, device=q.device)   # fix list: [0] = count (zeroed by stage_bias), then CTA-tile triples
+    # Tiles to recompute: a count (zeroed by `stage_bias`), then one index triple per tile.
+    fix = torch.empty(1 + 3 * n_ctas, dtype=torch.int32, device=q.device)
     bias_staged = ext.stage_bias(bias5, float(scale), keyany, fix)
     out = torch.empty(B, N, H, S, D, dtype=q.dtype, device=q.device)
     if _FIX_TOTAL is None or _FIX_TOTAL.device != q.device:
-        _FIX_TOTAL = torch.zeros(2, dtype=torch.int32, device=q.device)   # [fix tiles, debug counter]
-    ext.fwd(qkv[0], qkv[1], qkv[2], bias_staged, float(scale), out, fix, _FIX_TOTAL, maskw, rowkind, kcend, kcstart, rowkc0, rowkc1, int(flags), trace)   # hot -> SAFE; the SAFE pass adds this call's fix count to _FIX_TOTAL
+        _FIX_TOTAL = torch.zeros(2, dtype=torch.int32, device=q.device)
+    ext.fwd(
+        qkv[0], qkv[1], qkv[2], bias_staged, float(scale), out, fix, _FIX_TOTAL, maskw, rowkind, kcend, kcstart, rowkc0,
+        rowkc1, int(flags), trace,
+    )
     return out

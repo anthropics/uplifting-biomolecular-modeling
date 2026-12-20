@@ -1,4 +1,5 @@
-"""CPU tests of opt_core.host.memo: canonical digests, refusals by name, LRU bound, bypass census, check fail-closed, disk mirror."""
+"""CPU tests for the memo cache in opt_core.host.memo."""
+
 from __future__ import annotations
 
 import json
@@ -12,8 +13,8 @@ from opt_core.host.memo import Memo, MemoMismatch, digest, file_digest
 
 
 def test_digest_is_canonical_and_typed():
-    assert digest({"a": 1, "b": [1, 2]}) == digest({"b": [1, 2], "a": 1})          # mapping order-free
-    assert digest([1, 2]) != digest((1, 2))                                        # list vs tuple
+    assert digest({"a": 1, "b": [1, 2]}) == digest({"b": [1, 2], "a": 1})
+    assert digest([1, 2]) != digest((1, 2))
     assert digest(1) != digest("1") != digest(1.0)
     assert digest(b"x") != digest("x")
     assert digest(True) != digest(1)
@@ -23,6 +24,7 @@ def test_digest_is_canonical_and_typed():
 def test_digest_refuses_identity_objects_by_name():
     class Opaque:
         pass
+
     with pytest.raises(HostRefused) as ei:
         digest({"x": Opaque()})
     assert ei.value.event.reason == "undigestible:Opaque"
@@ -40,6 +42,7 @@ def test_custom_digest_hook():
 
         def __opt_core_digest__(self):
             return {"v": self.v}
+
     assert digest(Named(3)) == digest(Named(3)) != digest(Named(4))
 
 
@@ -57,20 +60,27 @@ def test_get_or_build_hits_misses_and_lru():
         def build():
             calls.append(x)
             return {"feat": x * 2}
+
         return build
 
     assert m.get_or_build({"x": 1, "seed": 0}, build_for(1)) == {"feat": 2}
-    assert m.get_or_build({"seed": 0, "x": 1}, build_for(1)) == {"feat": 2}       # same key, other order: hit
+    assert m.get_or_build({"seed": 0, "x": 1}, build_for(1)) == {"feat": 2}
     m.get_or_build({"x": 2, "seed": 0}, build_for(2))
-    m.get_or_build({"x": 3, "seed": 0}, build_for(3))                              # evicts x=1
-    m.get_or_build({"x": 1, "seed": 0}, build_for(1))                              # rebuilt
+    m.get_or_build({"x": 3, "seed": 0}, build_for(3))
+    m.get_or_build({"x": 1, "seed": 0}, build_for(1))
     t = m.tally()
     assert calls == [1, 2, 3, 1]
     assert (t["hits"], t["misses"], t["builds"], t["evictions"], t["entries"]) == (1, 4, 4, 2, 2)
     line = m.tally_line("kit")
     assert line.startswith("[kit] HOST host.memo TALLY name=feat hits=1 misses=4 builds=4 bypass=none evictions=2")
-    assert m.active_line("kit") == "[kit] LEVER name=F6.feature_cache state=on impl=host.memo origin=core memo=feat max_entries=2 disk=none verify_every=0"
-    assert m.active_line("kit", "F6.plm_memo").startswith("[kit] LEVER name=F6.plm_memo state=on impl=host.memo origin=core ")
+    assert (
+        m.active_line("kit")
+        == "[kit] LEVER name=F6.feature_cache state=on impl=host.memo origin=core memo=feat max_entries=2 "
+        "disk=none verify_every=0"
+    )
+    assert m.active_line("kit", "F6.plm_memo").startswith(
+        "[kit] LEVER name=F6.plm_memo state=on impl=host.memo origin=core "
+    )
 
 
 def test_empty_or_non_mapping_parts_refused():
@@ -78,7 +88,7 @@ def test_empty_or_non_mapping_parts_refused():
     with pytest.raises(HostRefused):
         m.get_or_build({}, lambda: 1)
     with pytest.raises(HostRefused):
-        m.get_or_build(["x"], lambda: 1)                # type: ignore[arg-type]
+        m.get_or_build(["x"], lambda: 1)  # type: ignore[arg-type]
 
 
 def test_bypass_is_counted_by_reason_never_cached():
@@ -93,19 +103,19 @@ def test_bypass_is_counted_by_reason_never_cached():
     assert m.get_or_build({"x": 1}, build, bypass="smiles_ligand") == 7
     assert n["builds"] == 2 and len(m) == 0
     assert m.tally()["bypass"] == {"smiles_ligand": 2}
-    assert [e.event for e in m.events] == ["BYPASS"]                               # one event record per reason
+    assert [e.event for e in m.events] == ["BYPASS"]
     assert "bypass=smiles_ligand:2" in m.tally_line("kit")
 
 
 def test_verify_every_fails_closed_on_mismatch():
     state = {"v": 1}
     m = Memo("feat", verify_every=2)
-    build = lambda: {"value": state["v"]}                                          # noqa: E731
-    m.get_or_build({"x": 1}, build)                                                # miss
-    m.get_or_build({"x": 1}, build)                                                # hit 1: no check
-    state["v"] = 2                                                                 # the build now disagrees with the cache: a wrong key
+    build = lambda: {"value": state["v"]}  # noqa: E731
+    m.get_or_build({"x": 1}, build)
+    m.get_or_build({"x": 1}, build)
+    state["v"] = 2  # Make the build disagree with the cached value.
     with pytest.raises(MemoMismatch) as ei:
-        m.get_or_build({"x": 1}, build)                                            # hit 2: check → mismatch
+        m.get_or_build({"x": 1}, build)
     assert ei.value.event.event == "MISMATCH"
     t = m.tally()
     assert t["verified"] == 1 and t["mismatches"] == 1
@@ -116,15 +126,15 @@ def test_disk_mirror_roundtrip_and_corruption_named(tmp_path):
     m1 = Memo("msa", disk_dir=d)
     assert m1.get_or_build({"f": "abc"}, lambda: [1, 2, 3]) == [1, 2, 3]
     assert m1.tally()["disk_writes"] == 1
-    m2 = Memo("msa", disk_dir=d)                                                   # a new process: served from disk, no build
+    m2 = Memo("msa", disk_dir=d)  # A fresh Memo on the same directory reads from disk.
     built = []
     assert m2.get_or_build({"f": "abc"}, lambda: built.append(1) or [9]) == [1, 2, 3]
     assert built == [] and m2.tally()["disk_hits"] == 1
     key = m2.key({"f": "abc"})
-    with open(os.path.join(d, key + ".pkl"), "ab") as fh:                        # corrupt the value file
+    with open(os.path.join(d, key + ".pkl"), "ab") as fh:
         fh.write(b"junk")
     m3 = Memo("msa", disk_dir=d)
-    assert m3.get_or_build({"f": "abc"}, lambda: [4]) == [4]                       # rebuilt, corruption counted and named
+    assert m3.get_or_build({"f": "abc"}, lambda: [4]) == [4]
     assert m3.tally()["disk_corrupt"] == 1
     assert m3.events[0].reason == "disk_corrupt" and m3.events[0].event == "FALLBACK"
     m4 = Memo("msa", disk_dir=d, strict_disk=True)

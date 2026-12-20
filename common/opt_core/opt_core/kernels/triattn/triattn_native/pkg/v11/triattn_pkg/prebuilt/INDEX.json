@@ -1,13 +1,12 @@
 {
  "schema": "triattn_pkg_prebuilt/v2",
- "what": "Prebuilt torch C++/CUDA extensions of the CUDA routes, one directory per stack tag (torch<version>-<CPython SOABI>), four per stack: triattn_sm90_ext (cuda), triattn_mw_ext_g3x4 (cuda_c), triattn_m1_ext (cuda_b) -- sm_90a code -- and triattn_sm80_ext (cuda_80) -- sm_80 code. Each <ext>.json beside an <ext>.so is its build record: kernel directory, torch / CUDA / python / nvcc versions, the ptxas that assembled it, the CUTLASS tag where headers are used, the -gencode flags, and the digests so_sha256 / source_sha256 (every file under the directory's csrc/) / module_sha256 plus loadcheck = {test-vector id: sha256/16 of the output bytes on a device of the extension's architecture}. Every binary was built by tools/build_prebuilt.py inside the stack's own image (its nvcc / ptxas; CUTLASS 4.7.1 headers; TORCH_CUDA_ARCH_LIST scoped per extension) from exactly the sources in this package (tools/check_prebuilt.py re-verifies the digests); output bytes are identical across stacks (equal loadcheck digests).",
  "arch": {
   "triattn_sm90_ext": "sm_90a",
   "triattn_mw_ext_g3x4": "sm_90a",
   "triattn_m1_ext": "sm_90a",
   "triattn_sm80_ext": "sm_80 (routed on cc 8.0 only)"
  },
- "ptxas_policy": "triattn_m1_ext is assembled with /usr/local/cuda-13.4/bin/ptxas when that file exists in the build image (the family stack's record says so), else with the toolkit's ptxas; the other three always use the toolkit's ptxas. Output bytes do not depend on the choice (equal loadcheck digests).",
+ "note": "triattn_m1_ext was rebuilt after the runs under 'verified', as its records say.",
  "stacks": {
   "torch2.10.0+cu128-cpython-311-x86_64-linux-gnu": {
    "for": "torch 2.10.0+cu128, CPython 3.11",
@@ -20,17 +19,17 @@
      "module": "triattn_m1",
      "torch": "2.10.0+cu128",
      "torch_cuda": "12.8",
-     "python": "3.11.5",
+     "python": "3.11.15",
      "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
      "ptxas": "Build cuda_12.8.r12.8/compiler.35583870_0",
-     "so_bytes": 1538440,
-     "built_utc": "2026-09-12T02:18:54Z",
-     "sha256": "0a4c9a58e07261ddf60528bd237d3563c2afab1a0324053b00ab4d76c891a7fd",
+     "so_bytes": 1546568,
+     "built_utc": "2026-12-12T22:38:49Z",
+     "sha256": "94eb1b145b69bbaa749bf64933a5c45007e80b2f10cd692c87172b8eede4fa3e",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -102,17 +101,17 @@
      "module": "triattn_m1",
      "torch": "2.12.0+cu130",
      "torch_cuda": "13.0",
-     "python": "3.11.12",
-     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "ptxas": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "so_bytes": 1568680,
-     "built_utc": "2026-09-12T02:16:37Z",
-     "sha256": "b6206d366755c4651e097267708a3a5b5c80174a766ec5ad9908dfe30924d157",
+     "python": "3.11",
+     "nvcc": "13.0.88",
+     "ptxas": "13.0.88",
+     "so_bytes": 634800,
+     "built_utc": "2026-12-11T06:19:33Z",
+     "sha256": "cffca038726bc5be10c780501dc0aedee0ccb43526d86fd001bf6df20f722983",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -174,7 +173,7 @@
    }
   },
   "torch2.12.0+cu130-cpython-312-x86_64-linux-gnu": {
-   "for": "torch 2.12.0+cu130, CPython 3.12 (CUDA 13.0 toolkit; the bench stack of the cells and of the test vectors)",
+   "for": "torch 2.12.0+cu130, CPython 3.12",
    "extensions": {
     "triattn_m1_ext": {
      "route": "cuda_b",
@@ -184,17 +183,17 @@
      "module": "triattn_m1",
      "torch": "2.12.0+cu130",
      "torch_cuda": "13.0",
-     "python": "3.12.1",
-     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "ptxas": "Build cuda_13.4.r13.4/compiler.38657139_0",
-     "so_bytes": 1581672,
-     "built_utc": "2026-09-12T02:10:54Z",
-     "sha256": "f963f480c39138b9fcdd2118c6566cd864504ecae0f7f188722e8e49c22aa0cd",
+     "python": "3.12",
+     "nvcc": "13.0.88",
+     "ptxas": "13.0.88",
+     "so_bytes": 635528,
+     "built_utc": "2026-12-11T06:19:57Z",
+     "sha256": "beb7fd842563b0b28b3d61f8633688df6d798de359f236fa1a2168c04f766145",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -266,17 +265,17 @@
      "module": "triattn_m1",
      "torch": "2.13.0+cu130",
      "torch_cuda": "13.0",
-     "python": "3.11.5",
-     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "ptxas": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "so_bytes": 1594744,
-     "built_utc": "2026-09-12T02:12:10Z",
-     "sha256": "714e181b18ce73446ea20052c440cb46f181d556bbfb425ecbafcd1379aa77d2",
+     "python": "3.11",
+     "nvcc": "13.0.88",
+     "ptxas": "13.0.88",
+     "so_bytes": 652696,
+     "built_utc": "2026-12-11T06:16:47Z",
+     "sha256": "ae5db8bc79f589e2bcc5cdc2e471ab5c8b6e2b29ebdb2aeb90b9a0dff6102eb1",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -348,17 +347,17 @@
      "module": "triattn_m1",
      "torch": "2.13.0+cu130",
      "torch_cuda": "13.0",
-     "python": "3.12.1",
-     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "ptxas": "Build cuda_13.0.r13.0/compiler.36424714_0",
-     "so_bytes": 1575768,
-     "built_utc": "2026-09-12T02:12:46Z",
-     "sha256": "47fcac98ae07d3a700a92cf0ccee8db9924f41f5c341efb55e12ec6be8e01ae6",
+     "python": "3.12",
+     "nvcc": "13.0.88",
+     "ptxas": "13.0.88",
+     "so_bytes": 654000,
+     "built_utc": "2026-12-11T06:16:51Z",
+     "sha256": "ee6a23bb61cb0d313ee3ea5bf84e2a3779462bd783628fac8ae4a2af4b7c71c7",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -430,17 +429,17 @@
      "module": "triattn_m1",
      "torch": "2.7.1+cu126",
      "torch_cuda": "12.6",
-     "python": "3.11.5",
+     "python": "3.11.15",
      "nvcc": "Build cuda_12.6.r12.6/compiler.35059454_0",
      "ptxas": "Build cuda_12.6.r12.6/compiler.35059454_0",
-     "so_bytes": 1531056,
-     "built_utc": "2026-09-12T02:24:10Z",
-     "sha256": "d2d35e8ca4f56f9d64296cb7310dc9aa856d6961e7146c40dd67ebb8f08942ca",
+     "so_bytes": 1521272,
+     "built_utc": "2026-12-12T22:38:51Z",
+     "sha256": "fbfe23ccc33069ec9fae0b118b44bc437d539c5bf30ce48b8a1011336f220b96",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -512,17 +511,17 @@
      "module": "triattn_m1",
      "torch": "2.7.1+cu128",
      "torch_cuda": "12.8",
-     "python": "3.11.13",
-     "nvcc": "Build cuda_12.8.r12.8/compiler.35404655_0",
-     "ptxas": "Build cuda_12.8.r12.8/compiler.35404655_0",
-     "so_bytes": 1509120,
-     "built_utc": "2026-09-12T02:19:43Z",
-     "sha256": "c0c5352b1f6eca9c496376749daf6afe6876ca4b4b76fe96f029300e879e3283",
+     "python": "3.11.15",
+     "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
+     "ptxas": "Build cuda_12.8.r12.8/compiler.35583870_0",
+     "so_bytes": 1517240,
+     "built_utc": "2026-12-12T22:38:50Z",
+     "sha256": "a9387b8505df8c1e5be21456154eaf012459e4d95222dba15ef497a0a0d51725",
      "loadcheck": {
       "s1024_prefix": "94c8550906990e5c",
       "s512_prefixvar": "489a59714e79094d"
      },
-     "cutlass_tag": "v4.7.1"
+     "cutlass_tag": "v4.2.1"
     },
     "triattn_mw_ext_g3x4": {
      "route": "cuda_c",
@@ -586,33 +585,32 @@
  },
  "verified": {
   "torch2.12.0+cu130-cpython-312-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 17/17 bitwise with these binaries (all three sm_90a extensions built by this generation's builder from this tree's sources; outputs byte-identical to generation 10's binaries on all 17 vectors) == the same sources JIT-built == the live router; generation 10's own test_pkg 17/17 beside it",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always) == the same sources JIT-built == the live router; the a80 vectors were generated with this stack; loadcheck digests in the record"
+   "9.0": "H100 80GB HBM3: 17/17 test vectors match bitwise.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   },
   "torch2.10.0+cu128-cpython-311-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 17/17 bitwise with these binaries (TRIATTN_PKG_PREBUILT=always); loadcheck digests in the records equal the family stack's",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 17/17 test vectors match bitwise.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   },
   "torch2.12.0+cu130-cpython-311-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 17/17 bitwise with these binaries (TRIATTN_PKG_PREBUILT=always); loadcheck digests in the records equal the family stack's",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 17/17 test vectors match bitwise.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   },
   "torch2.13.0+cu130-cpython-311-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 17/17 bitwise with these binaries (TRIATTN_PKG_PREBUILT=always); loadcheck digests in the records equal the family stack's",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 17/17 test vectors match bitwise.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   },
   "torch2.13.0+cu130-cpython-312-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 17/17 bitwise with these binaries (TRIATTN_PKG_PREBUILT=always); loadcheck digests in the records equal the family stack's",
-   "8.0": "A100 80GB PCIe: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 17/17 test vectors match bitwise.",
+   "8.0": "A100 80GB PCIe: 22/22 test vectors match bitwise."
   },
   "torch2.7.1+cu126-cpython-311-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 13/13 of the vectors this stack can serve, bitwise, with these binaries; the 4 S <= 256 vectors route to k13, a Gluon kernel, and this stack's Triton 3.3 has no triton.experimental.gluon: the router raises Unsupported('needs_triton_gluon: ...') by name before any work; loadcheck digests equal the family stack's",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 13/13 test vectors match bitwise. The other 4 need Gluon, which Triton 3.3 lacks.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   },
   "torch2.7.1+cu128-cpython-311-x86_64-linux-gnu": {
-   "9.0": "H100 80GB HBM3: test_pkg 13/13 of the vectors this stack can serve, bitwise, with these binaries; the 4 S <= 256 vectors route to k13, a Gluon kernel, and this stack's Triton 3.3 has no triton.experimental.gluon: the router raises Unsupported('needs_triton_gluon: ...') by name before any work; loadcheck digests equal the family stack's",
-   "8.0": "A100-SXM4-80GB: test_pkg 22/22 bitwise with this stack's triattn_sm80_ext (TRIATTN_PKG_PREBUILT=always); loadcheck digests equal the family stack's"
+   "9.0": "H100 80GB HBM3: 13/13 test vectors match bitwise. The other 4 need Gluon, which Triton 3.3 lacks.",
+   "8.0": "A100-SXM4-80GB: 22/22 test vectors match bitwise."
   }
- },
- "other_stacks": "python tools/build_prebuilt.py --exts all inside the target interpreter (nvcc + ninja; CUTLASS >= 4 headers at $CUTLASS_PATH for cuda / cuda_b) writes prebuilt/<its tag>/ with the same records; test_pkg.py --record-loadcheck fills loadcheck on a device of each architecture."
+ }
 }

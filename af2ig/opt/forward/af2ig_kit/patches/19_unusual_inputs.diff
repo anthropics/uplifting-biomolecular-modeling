@@ -1,0 +1,131 @@
+# Patch: 19_unusual_inputs.diff
+# predict_pdb.py reads rarer modified residues, finds a chain break beside a missing N or C, and goes on after an empty or unreadable file. -overlap_output works without -prefetch.
+# Licence: MIT, same as upstream dl_binder_design
+#
+--- a/af2_initial_guess/predict_pdb.py
++++ b/af2_initial_guess/predict_pdb.py
+@@ -35,6 +35,7 @@
+ from timeit import default_timer as timer
+ 
+ import jax
++from Bio.Data import PDBData
+ 
+ from alphafold.common import residue_constants
+ from alphafold.common import protein
+@@ -198,7 +199,13 @@
+     with open(fn) as fh:
+         models = fh.read().split("\nEND")
+     for model in models:
+-        lines = [l for l in model.split("\n") if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in MODIFIED_RESIDUES)) and l[16] in (' ', 'A')]
++        lines = [l for l in model.split("\n") if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in AMINO_ACIDS)) and l[16] in (' ', 'A')]
++        # HETATM amino acids can be free ligands, so all but the common modified residues need a
++        # peptide bond to an ATOM residue.
++        if "HETATM" in model:
++            residues = [{l[12:16].strip(): l for l in residue} for _, residue in itertools.groupby(lines, lambda l: l[17:27])]
++            bonded = {r['CA'][17:27] for a, b in zip(residues, residues[1:]) if a.keys() & b.keys() >= {'N', 'CA', 'C'} and a['C'][:4] != b['N'][:4] and not apart(a['C'], b['N']) for r in (a, b)}
++            lines = [l for l in lines if l[:4] == "ATOM" or l[17:20] in COMMON_MODIFIED or l[17:27] in bonded]
+         runs = [list(run) for _, run in itertools.groupby(lines, lambda l: l[0] + l[21])]
+         lines = [l for before, run, after in zip([None] + runs, runs, runs[1:] + [None]) if run[0][:4] == "ATOM" or joined(before, run) or joined(run, after) for l in run]
+         chains = [chain for chain, _ in itertools.groupby(l[21] for l in lines if l[12:16] == ' CA ')]
+@@ -216,7 +223,11 @@
+             yield (*key, uses[key]), l
+ 
+ 
+-MODIFIED_RESIDUES = {name: aa for aa, names in dict(C='CAS CME CSD CSO CSS CSX OCS SMC YCM', E='CGU', H='HIC', K='ALY KCX LLP M3L MLY MLZ', M='FME MSE', P='HYP', Q='PCA', S='SEP', T='TPO', Y='PTR TYS').items() for name in names.split()}
++STANDARD_RESIDUES = {**residue_constants.restype_3to1, **dict.fromkeys(('HID', 'HIE', 'HIP', 'HSD', 'HSE', 'HSP'), 'H'), 'CYX': 'C', 'CYM': 'C', 'ASH': 'D', 'GLH': 'E', 'LYN': 'K'}
++MODIFIED_RESIDUES = {name: aa for name, aa in PDBData.protein_letters_3to1_extended.items() if name not in STANDARD_RESIDUES}
++# Common modified residues need no peptide bond, which a cropped file may lack.
++COMMON_MODIFIED = 'ALY CAS CGU CME CSD CSO CSS CSX FME HIC HYP KCX LLP M3L MLY MLZ MSE OCS PCA PTR SEP SMC TPO TYS YCM'.split()
++AMINO_ACIDS = STANDARD_RESIDUES | MODIFIED_RESIDUES
+ 
+ 
+ def read_pdb_structure(fn):
+@@ -234,13 +245,11 @@
+     all_positions = np.zeros([num_res, residue_constants.atom_type_num, 3])
+     all_positions_mask = np.zeros([num_res, residue_constants.atom_type_num], dtype=np.int64)
+ 
+-    other_names = {**dict.fromkeys(('HID', 'HIE', 'HIP', 'HSD', 'HSE', 'HSP'), 'H'), 'CYX': 'C', 'CYM': 'C', 'ASH': 'D', 'GLH': 'E', 'LYN': 'K', **MODIFIED_RESIDUES}
+-
+     seq = []
+     chain_lengths = collections.OrderedDict()
+     for idx, (key, (resname, atoms)) in enumerate(residues.items()):
+         chain_lengths[key[0]] = chain_lengths.get(key[0], 0) + 1
+-        seq.append(residue_constants.restype_3to1.get(resname) or other_names.get(resname, 'X'))
++        seq.append(AMINO_ACIDS.get(resname, 'X'))
+ 
+         # Stage in float32 before copying, as af2_util does.
+         pos = np.zeros([residue_constants.atom_type_num, 3], dtype=np.float32)
+@@ -269,6 +278,15 @@
+     with open(fn) as fh:
+         in_file = count(fh)
+     return in_file and in_file - count(l for _, l in atom_records(fn) if l[17:20] == 'MSE')
++
++
++def has_bad_atoms(positions, mask, binderlen):
++    """Return whether any residue lacks N, CA or C, or has misplaced atoms."""
++    distance = np.linalg.norm(positions - positions[:, 1:2], axis=-1)
++    unread = distance[:binderlen if binderlen >= 0 else None, 5:]
++    unread[unread < 1] = 1  # The model ignores binder side chains past CB, so don't flag them for overlapping the CA.
++    fine = (mask == 0) | (distance >= 1) & (distance <= 10)
++    return not (mask[:, :3].all() and np.delete(fine, 1, axis=1).all())
+ 
+ 
+ @functools.lru_cache(None)
+@@ -520,6 +538,11 @@
+                             feat_holder.initial_all_atom_masks,
+                             self.max_amide_dist
+                         )
++            # Also find breaks at residues missing N or C, using CA-CA distance. CA-CA is about 2.5
++            # A longer than C-N, hence the offset.
++            has, ca = feat_holder.initial_all_atom_masks[:, :3] > 0, feat_holder.initial_all_atom_positions[:, 1]
++            pairs = has[:-1] & has[1:]
++            breaks += list(1 + np.flatnonzero(pairs[:, 1] & ~pairs.all(1) & (np.linalg.norm(np.diff(ca, axis=0), axis=1) > self.max_amide_dist + 2.5)))
+ 
+         feature_dict['residue_index'] = af2_util.insert_truncations(feature_dict['residue_index'], breaks)
+ 
+@@ -736,6 +759,7 @@
+                     t_prefetch_wait=getattr(feat_holder, 't_prefetch_wait', None),
+                     t_main=(t_submit or t_out) - t_start, t_output_lag=(t_out0 - t_submit) if t_submit else None, output_overlapped=t_submit is not None,
+                     unknown_residues=feat_holder.seq.count('X'), residues_left_out=feat_holder.left_out,
++                    bad_atoms=has_bad_atoms(feat_holder.initial_all_atom_positions, feat_holder.initial_all_atom_masks, feat_holder.binderlen),
+                     pae_interaction=float(feat_holder.score_dict['pae_interaction']),
+                     plddt_total=float(feat_holder.score_dict['plddt_total']), peak_bytes_in_use=_peak_bytes_in_use())
+ 
+@@ -768,11 +792,11 @@
+ 
+         if args.sort_by_length:
+             def nres(fn):
+-                n = 0
+-                with open(fn) as fh:
+-                    for l in fh:
+-                        if l[:4] == 'ATOM' and l[12:16].strip() == 'CA': n += 1
+-                return n
++                try:
++                    with open(fn) as fh:
++                        return sum(l[:4] == 'ATOM' and l[12:16].strip() == 'CA' for l in fh)
++                except (OSError, UnicodeError):
++                    return 0
+             self.struct_iterator = sorted(self.struct_iterator, key=lambda fn: (nres(fn), fn))
+ 
+         # Setup checkpointing
+@@ -919,10 +943,10 @@
+     for pth in paths:
+         try:
+             seq, chl, _, _ = read_pdb_structure(pth)
++            L = len(seq) if (len(chl) > 1 and not args.force_monomer) else chl[0]
+         except Exception as e:
+             if is_oom(e): raise
+             print(f'precompile: skipping {pth}: {e!r}'); continue
+-        L = len(seq) if (len(chl) > 1 and not args.force_monomer) else chl[0]
+         if L not in reps: reps[L] = pth
+     todo = list(reps.items())  # Keep the input order so the first design's length compiles first.
+     print(f'precompile: {len(todo)} distinct compiled lengths over {len(paths)} inputs: {[l for l, _ in todo]} with {num_threads} threads')
+@@ -997,7 +1021,7 @@
+ if args.precompile > 0:
+     precompile_shapes(list(struct_manager.iterate()), args.precompile)
+ 
+-if PREFETCHLIB is not None:
++if args.prefetch > 0:
+     # Start prefetching after the precompile pass has featurized its inputs.
+     _todo = list(struct_manager.iterate())
+     try:

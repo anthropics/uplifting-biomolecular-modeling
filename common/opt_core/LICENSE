@@ -1,11 +1,11 @@
 Original code in this directory (the shared library opt_core: kernels, memory levers, adapters, build tools, and the prebuilt binaries built from this code) is
 licensed under the Apache License, Version 2.0; the full licence text follows below and is also in the LICENSE file at the top of the source tree. Copyright
-2026 Anthropic, PBC. Files that derive from third-party projects are identified in THIRD_PARTY_NOTICES.md and keep their upstream notices and licences; nothing
+2026 Anthropic, PBC. Files that derive from third-party projects (see THIRD_PARTY_NOTICES.md) keep their upstream licences; nothing
 in the Apache-2.0 grant overrides them.
-Third-party kernels, headers and code portions the library adapts or is compiled against are listed in THIRD_PARTY_NOTICES.md, with licence texts under
+For third-party kernels, headers and code portions the library adapts or is compiled against, see THIRD_PARTY_NOTICES.md and
 third_party_licenses/; licence files carried beside derived kernels remain in place, and nothing in the Apache-2.0 grant above applies to third-party files,
-wherever they sit in this directory; THIRD_PARTY_NOTICES.md identifies them.
-Model weights are not part of this library or of any image built from it.
+wherever they sit in this directory.
+Model weights are not part of this library.
 
 ------------------------------------------------------------------------------
 

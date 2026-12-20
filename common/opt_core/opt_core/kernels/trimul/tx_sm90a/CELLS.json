@@ -14,8 +14,7 @@
   "lever"
  ],
  "notes": [
-  "all rows: one H100 80GB HBM3 development GPU per table (medians of interleaved CUDA-graph replays); development-grade numbers, not acceptance records",
-  "served cells in code: cc 9.0 only; c_z = c_hidden = 256 only; any N >= 101 (fast) / N > 100 (exact); other cells take the stock forward per call",
+  "Rough median times of CUDA-graph replays on an H100 80GB.",
   "1.2 exact rows: op with both LayerNorms inside the kernels (stock summation order); ragged N (N % 8 != 0) is slower by two strided copies, e.g. 1.315 ms at N = 389"
  ],
  "rows": [
@@ -40,7 +39,7 @@
    },
    "ratio_vs_incumbent": 1.327,
    "ratio_vs_cuequivariance": 3.614,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -66,7 +65,7 @@
    },
    "ratio_vs_incumbent": 1.325,
    "ratio_vs_cuequivariance": 3.612,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -92,7 +91,7 @@
    },
    "ratio_vs_incumbent": 1.272,
    "ratio_vs_cuequivariance": 3.669,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -118,7 +117,7 @@
    },
    "ratio_vs_incumbent": 1.276,
    "ratio_vs_cuequivariance": 3.674,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -144,7 +143,7 @@
    },
    "ratio_vs_incumbent": 1.284,
    "ratio_vs_cuequivariance": 3.652,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -170,7 +169,7 @@
    },
    "ratio_vs_incumbent": 1.29,
    "ratio_vs_cuequivariance": 3.748,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -196,7 +195,7 @@
    },
    "ratio_vs_incumbent": 1.27,
    "ratio_vs_cuequivariance": 3.595,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -222,7 +221,7 @@
    },
    "ratio_vs_incumbent": 1.272,
    "ratio_vs_cuequivariance": 3.639,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -248,7 +247,7 @@
    },
    "ratio_vs_incumbent": 1.276,
    "ratio_vs_cuequivariance": 3.305,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -274,7 +273,7 @@
    },
    "ratio_vs_incumbent": 1.272,
    "ratio_vs_cuequivariance": 3.411,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -300,7 +299,7 @@
    },
    "ratio_vs_incumbent": 1.249,
    "ratio_vs_cuequivariance": 3.112,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -326,7 +325,7 @@
    },
    "ratio_vs_incumbent": 1.225,
    "ratio_vs_cuequivariance": 3.135,
-   "source": "OPTABLE v0 (package 1.0 kernels; 1.1 fast path is bitwise identical, timing re-checked within noise)",
+   "source": "package 1.0 kernels",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 20
@@ -353,7 +352,7 @@
    },
    "ratio_vs_incumbent": 1.49,
    "ratio_vs_cuequivariance": 3.501,
-   "source": "OPTABLE v2 (package 1.2: LayerNorms inside K1/K3 in the stock order)",
+   "source": "package 1.2: LayerNorms inside K1/K3 in the stock order",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 10
@@ -380,7 +379,7 @@
    },
    "ratio_vs_incumbent": 1.583,
    "ratio_vs_cuequivariance": 3.753,
-   "source": "OPTABLE v2 (package 1.2: LayerNorms inside K1/K3 in the stock order)",
+   "source": "package 1.2: LayerNorms inside K1/K3 in the stock order",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 10
@@ -407,7 +406,7 @@
    },
    "ratio_vs_incumbent": 1.458,
    "ratio_vs_cuequivariance": 3.275,
-   "source": "OPTABLE v2 (package 1.2: LayerNorms inside K1/K3 in the stock order)",
+   "source": "package 1.2: LayerNorms inside K1/K3 in the stock order",
    "device": "NVIDIA H100 80GB HBM3",
    "torch": "2.13.0+cu130",
    "reps": 10

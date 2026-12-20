@@ -5,7 +5,7 @@
  "so": "dit_attn_exact.so",
  "so_sha256": "f95aea477b48cd92c960b761c581b816c93a84cf24b6545706490cc25054c9ed",
  "source_sha256": {
-  "dit_attn_exact.cu": "27af200d33676ad05fa1615bf1b3aa18b28a5c0dd211ed6ea60636c98ab8bc7c"
+  "dit_attn_exact.cu": "8460b6cbd2864c126a922cc35dd32d6160230e7f0abbef6ed81bf3c004bd25a2"
  },
  "torch": "2.13.0+cu130",
  "cuda": "13.0",

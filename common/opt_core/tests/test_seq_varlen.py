@@ -1,4 +1,5 @@
-"""opt_core.seq.varlen: offsets are host arithmetic; device tensors as lengths are refused by type; dense unpad/pad are reshapes."""
+"""Tests for opt_core.seq.varlen."""
+
 from __future__ import annotations
 
 import pytest
@@ -33,8 +34,6 @@ def test_device_lengths_refused_by_type():
 
 
 class FakeArr:
-    """reshape-able stand-in: records the target shape (unpad/pad are pure reshapes)."""
-
     def __init__(self, shape):
         self.shape = tuple(shape)
 
@@ -88,7 +87,8 @@ def test_cu_tensors_cached_per_key():
     assert a is b and a.dtype == torch.int32 and a.tolist() == [0, 512, 1024, 1536, 2048]
     cu, mx = vl.cu_seqlens_from_lengths([3, 5, 2], "cpu")
     assert cu.tolist() == [0, 3, 8, 10] and mx == 5 and cu.dtype == torch.int32
-    assert vl.census()["cached"] == 1 and vl.census()["cu_lengths"] == 1          # dense cached, lengths built per call
+    # Dense offsets are cached, but offsets from lengths are built per call.
+    assert vl.census()["cached"] == 1 and vl.census()["cu_lengths"] == 1
     vl.MAX_DENSE_SHAPES = 1
     try:
         c = vl.dense_cu_seqlens(2, 8, "cpu")

@@ -1,59 +1,16 @@
-"""CUDA-graph capture and replay of a callable at static shapes: ONE discipline for every kit that graphs a diffusion step, a trunk
-stack, a recycle step or an encoder.
+"""Capture and replay a callable as CUDA graphs at static shapes.
 
-Contract. :class:`GraphCache` wraps one callable site (the kit adapter decides which: "the denoiser step", "the 48-block stack"). A call
-is keyed by the SIGNATURE of its arguments (shape, dtype, device and contiguity of every tensor leaf; the value of every non-tensor
-leaf; the adapter's ``extra_key``) — never by tensor values. WHEN a key is captured is the ``policy``'s answer
-(:mod:`opt_core.capture.pool`: fixed K-th sighting, break-even, pinned table, job plan; ``min_sightings`` is sugar for a fixed K — a shape
-seen once never pays a capture under K=2); sightings before that run EAGER by name; the admitting sighting ALWAYS returns the plain eager
-result computed before any warm-up (eager-first: a first replay handed back as the answer is where bit-exact test records were lost), i.e. it computes this call's result eagerly, then warms up on a side stream, captures the
-callable into a CUDA graph reading STATIC copies of the arguments, replays it once on the same inputs and holds the replay BIT-EXACT to
-the eager result (``verify>=1``; ``verify=2`` also holds the next call, on new inputs, before the graph is armed; ``verify_every=N`` re-holds every
-N-th replay); later calls copy their arguments into the static buffers (arguments wrapped in :class:`Held` are read by reference instead —
-roll-out constants the adapter refreshes in place, never copied per step), replay, and return the static outputs (cloned unless ``clone_outputs=False``). Replaying the kernels
-eager would have launched, in the same order on the same data, is what makes the mechanism exact where the engine's eager path is
-deterministic; the engine's equality suite decides the class, this module only refuses what would make it untrue:
-
-* RNG. ``rng="forbid"`` (default): the callable must draw nothing from the CUDA generator — the generator state is compared across the
-  warm-up; a callable that drew is refused BY NAME (the state is restored first, so the stock stream is not consumed). ``rng="graph"``:
-  draws inside the callable are allowed (torch registers the default CUDA generator with the graph and advances its offset per replay
-  as an eager call would); warm-up draws are rolled back by restoring the generator state, and every checking replay is RNG-neutral
-  (state saved and restored around it).
-* Envelope, not failure — counted, printed once per key, never silent, never raised: a size/shape gate the adapter supplies (``gate``
-  returns a reason string or an ``opt_core.mem.graph_gate`` GateDecision → ``eager_gate``, its reason printed as ``gate=``), autograd live (``eager_grad``), tensors off the one CUDA device (``eager_device``), first sightings
-  (``eager_sighting``; ``eager_policy`` when the policy files the key as never-capture), a full cache under ``on_full="eager"`` (``eager_full``), the memory budget (``eager_budget``: a new key whose
-  predicted private pool does not fit ``mem_budget_bytes`` runs eager and NOTHING captured is freed — never evict under a live neighbour).
-* Failure — ``strict=True`` (every tested line) RAISES, and each exception is a cannot-run event carrying ``cannot_run = True``
-  (``opt_core.gates.is_cannot_run``: the kit refuses the MODE by name, nothing continues eager under a graphed line's label): a capture that threw (:class:`CaptureFailed`, after
-  :func:`recover_after_failed_capture` restored stream / allocator / generator so the exception is the only damage), an RNG draw under
-  ``rng="forbid"`` or a replay that is not bit-exact the eager result (:class:`CaptureRefused`). ``strict=False`` (named development lines
-  only) turns the same events into :meth:`GraphCache.disable`: every later call runs eager, counted ``eager_disabled`` with the reason
-  (``on_fail="key"``: only the failed key stays eager, counted ``eager_failed``; the site keeps capturing other keys);
-  :meth:`GraphCache.partial` is the reason the kit's exit verdict records (fail-closed unless the run recorded ``--allow-partial``).
-* Pools. ``pool="private"`` (default): one memory pool per graph, so evicting one entry (``on_full="evict"``, LRU) frees only its own
-  blocks. ``pool="generation"``: all graphs of the cache share one pool handle and are only ever dropped TOGETHER (:meth:`reset`;
-  ``on_full`` defaults to ``"reset"``) — a single graph is never destroyed while a neighbour in its pool lives.
-* Reset protocol (:meth:`reset`): synchronize first; drop graphs and their static buffers together; ``gc.collect()`` so the destructors
-  run now; start a fresh pool; ``empty_cache()`` last. :meth:`new_item` is the adapter's item boundary: with ``module=`` given,
-  parameter/buffer storage that moved since capture (a ``.cpu()``/``.cuda()`` round trip) resets by name instead of replaying stale
-  addresses; ``reset_on_item=True`` makes every item its own generation. ``mode_fn`` (e.g. :func:`numerics_mode`) folds the process's
-  numerics mode into the generation: a change since the last capture resets by name before the call runs.
-* Evidence. :meth:`stats` is the census; :meth:`evidence_fields` / :meth:`evidence_line` are the ONE activation-evidence line the kit
-  prints per arm per process under its own tag: ``LEVER name=<name> state=<on|skipped> impl=cuda_graphs graphs=<active|captured|eager|idle> captures= replays=
-  eager=<kind:n,…> refused=<kind:n,…> failures= resets= keys= …`` — "wired AND active" reads ``replays>0``; every call the site received
-  is in exactly one bucket (captures + replays + eager kinds + refused kinds + failures).
-
-Everything CUDA is imported inside the functions that need it (``import opt_core.capture.graphs`` is standard library only; Python 3.8
-floor); a process without torch or without a CUDA device gets :class:`CaptureUnavailable` from the first :meth:`GraphCache.run` under
-``strict`` (a named refusal), or a cache disabled by name otherwise. The per-engine glue — which callable, the static argument layout,
-the size-gate thresholds, where noise is drawn, the mode-table switch — lives in the kit's adapter, never here.
+This module must stay compatible with Python 3.8.
 """
+
 from __future__ import annotations
 
 import gc
 import sys
 import threading
 import time
+import traceback
+import weakref
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -61,20 +18,22 @@ from .. import report
 from ..oom import is_oom
 from . import hoist as _hoist
 
+# Streams are reused because torch before 2.12 keeps a cuBLAS workspace per stream. A stream becomes
+# idle only after its graph is destroyed.
+_IDLE_STREAMS: Dict[Any, list] = {}
+
 EAGER_KINDS = ("gate", "grad", "device", "sighting", "policy", "full", "budget", "unarmed", "failed", "disabled")
 REFUSED_KINDS = ("rng", "verify", "mutates_inputs")
 
 
 class CaptureUnavailable(RuntimeError):
-    """torch or a CUDA device is missing (or torch lacks ``torch.cuda.CUDAGraph``): the named refusal of the whole mechanism. A cannot-run
-    event (``opt_core.gates.is_cannot_run``): the kit refuses the mode by name."""
+    """Raised when torch, a CUDA device or CUDA graph support is missing."""
 
     cannot_run = True
 
 
 class CaptureRefused(RuntimeError):
-    """The callable cannot be graphed truthfully at this key: it drew from the CUDA generator under ``rng="forbid"``, or its replay was not
-    bit-exact its eager result. ``kind`` is ``"rng"`` or ``"verify"``; ``detail`` carries the max-abs difference of a check refusal."""
+    """Raised when a callable cannot be captured faithfully for a given key."""
 
     cannot_run = True
 
@@ -85,9 +44,10 @@ class CaptureRefused(RuntimeError):
 
 
 class CaptureFailed(RuntimeError):
-    """The capture raised. ``report`` is :func:`recover_after_failed_capture`'s record of what was restored; ``healthy`` False means the
-    process must not continue (its later outputs cannot be trusted to equal the stock function's). A cannot-run event
-    (``opt_core.gates.is_cannot_run``)."""
+    """Raised when a capture throws.
+
+    `healthy` is False if recovery failed and the process should not continue.
+    """
 
     cannot_run = True
 
@@ -97,45 +57,68 @@ class CaptureFailed(RuntimeError):
         self.healthy = bool(self.report.get("healthy", False))
 
 
-# ----------------------------------------------------------------------------------------------------------------- torch, lazily
 def _torch():
     try:
-        import torch  # noqa: PLC0415 — the one lazy import of the mechanism
+        import torch  # noqa: PLC0415
     except Exception as e:  # noqa: BLE001
         raise CaptureUnavailable(f"CUDA graphs unavailable: torch import failed ({e!r})") from None
     return torch
 
 
 def availability() -> Tuple[bool, Optional[str]]:
-    """``(ok, reason)``: torch importable, a CUDA device present, ``torch.cuda.CUDAGraph`` / ``graph`` / ``graph_pool_handle`` present."""
     try:
         torch = _torch()
     except CaptureUnavailable as e:
         return False, str(e)
     if not torch.cuda.is_available():
         return False, "CUDA graphs unavailable: no CUDA device"
-    if not (hasattr(torch.cuda, "CUDAGraph") and hasattr(torch.cuda, "graph") and hasattr(torch.cuda, "graph_pool_handle")):
-        return False, f"CUDA graphs unavailable: torch {getattr(torch, '__version__', '?')} has no torch.cuda.CUDAGraph/graph/graph_pool_handle"
+    if not (
+        hasattr(torch.cuda, "CUDAGraph") and hasattr(torch.cuda, "graph") and hasattr(torch.cuda, "graph_pool_handle")
+    ):
+        return (
+            False,
+            (
+                f"CUDA graphs unavailable: torch {getattr(torch, '__version__', '?')} has no "
+                "torch.cuda.CUDAGraph/graph/graph_pool_handle"
+            ),
+        )
     return True, None
 
 
+class _NotingCapture:
+    """Wrap torch's capture context and record whether the graph holds a reference to its pool."""
+
+    def __init__(self, ctx):
+        self._ctx = ctx
+        self.owns_pool = False
+
+    def __enter__(self):
+        self._ctx.__enter__()
+
+    def __exit__(self, *exc):
+        try:
+            out = self._ctx.__exit__(*exc)
+        except RuntimeError as e:
+            self.owns_pool = "captur" not in str(e).split("\n", 1)[0].lower()
+            raise
+        self.owns_pool = True
+        return out
+
+
 def _graph_context(torch, graph, pool, stream, capture_error_mode):
-    """``torch.cuda.graph(...)`` with ``capture_error_mode`` where this torch has it (2.1+), without it otherwise (recorded by the caller)."""
     try:
         return torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode=capture_error_mode), capture_error_mode
     except TypeError:
         return torch.cuda.graph(graph, pool=pool, stream=stream), "unsupported"
 
 
-# ----------------------------------------------------------------------------------------------------------------- argument trees
 def _is_tensor(x) -> bool:
     torch = sys.modules.get("torch")
     return torch is not None and isinstance(x, torch.Tensor)
 
 
 def tensor_signature(obj) -> Any:
-    """The hashable signature of an argument tree: tensors by (shape, dtype, device, contiguity) — never by value or address; lists,
-    tuples and dicts structurally; other leaves by value (flags, ints, floats, strings, None; an unhashable leaf is a TypeError naming it)."""
+    """Return a hashable key for an argument tree, ignoring tensor values."""
     if isinstance(obj, Held):
         t = obj.tensor
         return ("H", tuple(t.shape), str(t.dtype), str(t.device), t.data_ptr(), tuple(t.stride()))
@@ -148,12 +131,14 @@ def tensor_signature(obj) -> Any:
     try:
         hash(obj)
     except TypeError:
-        raise TypeError(f"graph key: unhashable non-tensor argument leaf of type {type(obj).__name__} — pass it through key_fn/extra_key or make it hashable") from None
+        raise TypeError(
+            f"graph key: unhashable non-tensor argument of type {type(obj).__name__}. Pass it through key_fn or "
+            "extra_key, or make it hashable"
+        ) from None
     return ("v", obj)
 
 
 def tree_tensors(obj, out: Optional[list] = None) -> list:
-    """Every tensor leaf of an argument tree, depth first (dict keys in ``str`` order)."""
     out = [] if out is None else out
     if isinstance(obj, Held):
         out.append(obj.tensor)
@@ -169,9 +154,8 @@ def tree_tensors(obj, out: Optional[list] = None) -> list:
 
 
 def tree_clone(obj):
-    """A structural copy with every tensor leaf cloned (the static buffers of a capture; the returned outputs of a replay)."""
     if isinstance(obj, Held):
-        return obj.tensor                                       # by reference: the graph reads the caller's buffer
+        return obj.tensor
     if _is_tensor(obj):
         return obj.clone()
     if isinstance(obj, tuple):
@@ -184,11 +168,10 @@ def tree_clone(obj):
 
 
 def tree_copy_into(static, live) -> int:
-    """Copy the tensor leaves of ``live`` into the matching static buffers in place (a leaf that IS the static buffer is skipped). Returns
-    the number of copies issued."""
+    """Copy the tensor leaves of `live` into matching static buffers and return the copy count."""
     n = 0
     if live is None or isinstance(live, Held):
-        return 0                                                # Held: same buffer by construction (its address is in the key); None: a stripped Held slot
+        return 0
     if _is_tensor(static):
         if static.data_ptr() != live.data_ptr():
             static.copy_(live, non_blocking=True)
@@ -204,7 +187,7 @@ def tree_copy_into(static, live) -> int:
 
 
 def bitwise_equal(a, b) -> bool:
-    """Bit-exact equality of two output trees (NaN payloads compare by bits, so equal NaNs are equal)."""
+    """Return True if two output trees are bit-identical, NaN payloads included."""
     if _is_tensor(a) or _is_tensor(b):
         if not (_is_tensor(a) and _is_tensor(b)):
             return False
@@ -214,7 +197,12 @@ def bitwise_equal(a, b) -> bool:
             return True
         torch = _torch()
         try:
-            return bool(torch.equal(a.detach().contiguous().reshape(-1).view(torch.uint8), b.detach().contiguous().reshape(-1).view(torch.uint8)))
+            return bool(
+                torch.equal(
+                    a.detach().contiguous().reshape(-1).view(torch.uint8),
+                    b.detach().contiguous().reshape(-1).view(torch.uint8),
+                )
+            )
         except (RuntimeError, TypeError):
             return bool(torch.equal(a, b))
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
@@ -225,7 +213,6 @@ def bitwise_equal(a, b) -> bool:
 
 
 def max_abs_diff(a, b) -> Optional[float]:
-    """The largest |a-b| over the floating tensor leaves of two trees (None when there are none) — the detail of a check refusal."""
     worst = None
     for x, y in zip(tree_tensors(a), tree_tensors(b)):
         if x.shape == y.shape and x.is_floating_point() and x.numel():
@@ -235,20 +222,16 @@ def max_abs_diff(a, b) -> Optional[float]:
 
 
 def storage_signature(module) -> tuple:
-    """The addresses (+ device) of every parameter and buffer of a module: a captured graph baked them in, so a module whose storage moved
-    (``.cpu()``/``.cuda()`` round trip, re-loaded weights) must not be replayed."""
+    """Return parameter and buffer addresses, which captured graphs bake in."""
     return tuple((t.data_ptr(), str(t.device)) for t in list(module.parameters()) + list(module.buffers()))
 
 
 class Held:
-    """An argument the graph reads (and may write) BY REFERENCE: no static copy at capture, no copy-in at replay; in-place updates the callable
-    makes to it are visible to the caller exactly as in eager (it is excluded from the mutates-inputs check). Around a capture and every
-    checking the module snapshots the Held buffers, starts each warm-up call, the capture and the checking replay from the contents
-    THIS call saw, compares the buffers' post-replay contents with their post-eager contents (an in-place write is checked like an output),
-    and leaves them exactly one call advanced — the cost is one temporary copy of each Held buffer at capture/checking time only. For roll-out constants (hoisted pair
-    biases, masks) the adapter keeps in a persistent buffer and refreshes once per roll-out — the graph replays against the buffer's
-    current contents. The buffer's address is part of the key (a different buffer is a different key, captured by name); its contents
-    are the adapter's responsibility (that is the point). ``Held(t)`` anywhere in the argument tree."""
+    """Argument that the graph reads and may write by reference, without a static copy.
+
+    Update the tensor in place, since its address is part of the cache key.
+    """
+
     __slots__ = ("tensor",)
 
     def __init__(self, tensor):
@@ -256,7 +239,6 @@ class Held:
 
 
 def _unwrap(obj):
-    """The argument tree with every :class:`Held` replaced by its tensor (what ``fn`` receives)."""
     if isinstance(obj, Held):
         return obj.tensor
     if isinstance(obj, tuple):
@@ -269,7 +251,6 @@ def _unwrap(obj):
 
 
 def _held_tensors(args, kwargs) -> list:
-    """The tensors passed as :class:`Held` (by-reference buffers), depth first."""
     out: list = []
 
     def walk(o):
@@ -281,6 +262,7 @@ def _held_tensors(args, kwargs) -> list:
         elif isinstance(o, dict):
             for k in sorted(o, key=str):
                 walk(o[k])
+
     walk(args)
     walk(kwargs)
     return out
@@ -292,8 +274,7 @@ def _restore(tensors, snaps) -> None:
 
 
 def _strip_held(obj):
-    """The argument tree with every :class:`Held` leaf replaced by ``None``: Held buffers are read/WRITE by reference (the callable may update
-    them in place — that is visible to the caller exactly as in eager), so they are excluded from the mutates-inputs comparison."""
+    """Replace each Held with None, to exclude it from the mutates-inputs check."""
     if isinstance(obj, Held):
         return None
     if isinstance(obj, tuple):
@@ -306,7 +287,6 @@ def _strip_held(obj):
 
 
 def modules_in_train_mode(*modules) -> list:
-    """Names of sub-modules with ``training=True`` (dropout live): a graphed callable over them is refused under ``rng="forbid"``."""
     out = []
     for m in modules:
         if m is None:
@@ -318,9 +298,6 @@ def modules_in_train_mode(*modules) -> list:
 
 
 def _gate_reason(decision) -> Optional[str]:
-    """The eager reason of a gate's answer, or None to proceed: ``None`` | a reason string | a GateDecision-like object with ``mode`` in
-    {"capture", "eager"} and ``reason`` (the memory/token-gated DECISION is :func:`opt_core.mem.graph_gate.decide`'s; this layer consumes it and
-    prints its reason as ``gate=`` on the LEVER line — no second wording here)."""
     if decision is None:
         return None
     if isinstance(decision, str):
@@ -334,25 +311,32 @@ def _gate_reason(decision) -> Optional[str]:
         return None
     if mode == "eager":
         return str(reason or "gate: eager (no reason given)")
-    raise TypeError(f"gate returned {type(decision).__name__}: expected None, a reason string, or a GateDecision with mode in ('capture','eager')")
+    raise TypeError(
+        f"gate returned {type(decision).__name__}: expected None, a reason string, or a GateDecision with "
+        "mode in ('capture','eager')"
+    )
 
 
 def numerics_mode() -> tuple:
-    """The process-wide torch numerics switches a captured graph silently depends on: TF32 (matmul, cuDNN), float32 matmul precision,
-    deterministic algorithms, cuDNN deterministic/benchmark, autocast state. A kit's ``mode_fn`` extends it with its own switches (kernel
-    backend flags, chunk sizes)."""
+    """Return the global torch numerics settings that a captured graph depends on."""
     torch = _torch()
     try:
         autocast = (bool(torch.is_autocast_enabled()), str(torch.get_autocast_gpu_dtype()))
     except Exception:  # noqa: BLE001
         autocast = None
-    return (bool(torch.backends.cuda.matmul.allow_tf32), bool(torch.backends.cudnn.allow_tf32), str(torch.get_float32_matmul_precision()),
-            bool(torch.are_deterministic_algorithms_enabled()), bool(torch.backends.cudnn.deterministic), bool(torch.backends.cudnn.benchmark), autocast)
+    return (
+        bool(torch.backends.cuda.matmul.allow_tf32),
+        bool(torch.backends.cudnn.allow_tf32),
+        str(torch.get_float32_matmul_precision()),
+        bool(torch.are_deterministic_algorithms_enabled()),
+        bool(torch.backends.cudnn.deterministic),
+        bool(torch.backends.cudnn.benchmark),
+        autocast,
+    )
 
 
-# ----------------------------------------------------------------------------------------------------------------- failed-capture recovery
 def end_dangling_capture() -> bool:
-    """If the CURRENT stream is still capturing (an exception skipped ``capture_end``), end it into a throw-away graph."""
+    """End a capture left open on the current stream by a skipped `capture_end`."""
     torch = _torch()
     try:
         if torch.cuda.is_current_stream_capturing():
@@ -362,16 +346,17 @@ def end_dangling_capture() -> bool:
             except Exception:  # noqa: BLE001
                 pass
             del g
-            return not torch.cuda.is_current_stream_capturing()      # True only if the dangling capture actually ended
+            return not torch.cuda.is_current_stream_capturing()
     except Exception:  # noqa: BLE001
         pass
     return False
 
 
 def reset_generator_capture_state() -> bool:
-    """A trivial SUCCESSFUL capture (one memset + add, no RNG op) on a fresh side stream: runs the default CUDA generator's capture epilogue,
-    clearing the 'capturing' flag a failed capture leaves behind ("Offset increment outside graph capture" on every later eager draw).
-    Numerics-free: the philox offset is not advanced."""
+    """Run a trivial capture to clear the CUDA generator's capture flag after a failed one.
+
+    Does not advance the Philox offset.
+    """
     torch = _torch()
     try:
         try:
@@ -399,13 +384,14 @@ def reset_generator_capture_state() -> bool:
         return False
 
 
-def release_failed_capture_pool(graph=None, pool=None, device=None, capture_began: Optional[bool] = None, capture_ended: bool = False) -> dict:
-    """The allocator bookkeeping ``capture_end`` would have done, for a capture that FAILED: ``capture_begin`` starts allocating to the pool
-    before the stream capture begins and only a successful ``capture_end`` stops it, so after a failed capture the allocator still lists the
-    capture as underway (the next ``empty_cache()`` trips ``captures_underway.empty()``) and the pool's use count is never returned. Ends the
-    allocation to the pool if underway and releases the pool exactly once — ONLY for a capture that did not complete (a completed graph owns
-    its bookkeeping; a second release would free a shared pool under live graphs). Uses torch's private bindings when present; reports what
-    it did either way."""
+def release_failed_capture_pool(
+    graph=None, pool=None, device=None, capture_began: Optional[bool] = None, capture_ended: bool = False
+) -> dict:
+    """Do the allocator cleanup that `capture_end` skips when a capture fails.
+
+    If `capture_end` completed, pass `capture_ended=True` to avoid freeing a shared pool that is
+    still in use.
+    """
     torch = _torch()
     rep: Dict[str, Any] = {"pool_id": None, "end_allocate_to_pool": None, "release_pool": None}
     if capture_ended:
@@ -434,6 +420,7 @@ def release_failed_capture_pool(graph=None, pool=None, device=None, capture_bega
             if f is not None:
                 return f
         return None
+
     f_end = _private(("_cuda_endAllocateCurrentStreamToPool", "_cuda_endAllocateToPool"))
     f_rel = _private(("_cuda_releasePool",))
     was_underway = False
@@ -442,7 +429,7 @@ def release_failed_capture_pool(graph=None, pool=None, device=None, capture_bega
             f_end(dev, pid)
             was_underway = True
             rep["end_allocate_to_pool"] = "done"
-        except Exception as e:  # noqa: BLE001 — "not currently recording": capture_end already ended it, or it never began
+        except Exception as e:  # noqa: BLE001
             rep["end_allocate_to_pool"] = f"not underway ({str(e)[:80]})"
     else:
         rep["end_allocate_to_pool"] = "unavailable in this torch"
@@ -460,7 +447,6 @@ def release_failed_capture_pool(graph=None, pool=None, device=None, capture_bega
 
 
 def allocator_health_probe() -> bool:
-    """``empty_cache()`` plus a small allocation must work (this is what a failed capture left 'underway' breaks)."""
     torch = _torch()
     try:
         torch.cuda.synchronize()
@@ -474,7 +460,6 @@ def allocator_health_probe() -> bool:
 
 
 def rng_health_probe() -> bool:
-    """The default CUDA generator serves an eager draw — WITHOUT consuming the stock stream (CPU and CUDA states saved and restored)."""
     torch = _torch()
     try:
         dev = torch.cuda.current_device()
@@ -491,13 +476,22 @@ def rng_health_probe() -> bool:
         return False
 
 
-def recover_after_failed_capture(graph=None, pool=None, device=None, capture_began: Optional[bool] = None, capture_ended: bool = False,
-                                 raise_if_unhealthy: bool = True) -> dict:
-    """From the ``except`` of ANY failed capture: (1) end a dangling stream capture; (2) the allocator epilogue of the failed capture;
-    (3) take the default CUDA generator out of capture mode; (4) probe allocator and generator health (retrying 2-3 once); ``healthy`` False
-    with ``raise_if_unhealthy`` raises :class:`CaptureFailed` — the process must not continue producing 'stock' outputs."""
+def recover_after_failed_capture(
+    graph=None,
+    pool=None,
+    device=None,
+    capture_began: Optional[bool] = None,
+    capture_ended: bool = False,
+    raise_if_unhealthy: bool = True,
+) -> dict:
+    """Restore the stream, allocator and CUDA generator after a failed capture.
+
+    Raise CaptureFailed if they stay unusable and `raise_if_unhealthy` is set.
+    """
     rep: Dict[str, Any] = {"dangling_capture_ended": end_dangling_capture()}
-    rep["pool"] = release_failed_capture_pool(graph=graph, pool=pool, device=device, capture_began=capture_began, capture_ended=capture_ended)
+    rep["pool"] = release_failed_capture_pool(
+        graph=graph, pool=pool, device=device, capture_began=capture_began, capture_ended=capture_ended
+    )
     rep["generator_recovered"] = reset_generator_capture_state()
     rep["allocator_healthy"] = allocator_health_probe()
     rep["rng_healthy"] = rng_health_probe()
@@ -507,15 +501,16 @@ def recover_after_failed_capture(graph=None, pool=None, device=None, capture_beg
         rep["rng_healthy"] = rng_health_probe()
     rep["healthy"] = bool(rep["rng_healthy"] and rep["allocator_healthy"])
     if raise_if_unhealthy and not rep["healthy"]:
-        raise CaptureFailed(f"CUDA generator/allocator unusable after a failed graph capture ({rep}); refusing to continue", rep)
+        raise CaptureFailed(
+            f"CUDA generator or allocator is unusable after a failed graph capture ({rep}). The "
+            "process cannot continue.",
+            rep,
+        )
     return rep
 
 
-# ----------------------------------------------------------------------------------------------------------------- the cache
 class GraphByteBudget:
-    """The memory budget shared by one or more caches: ``budget`` (an int, a callable evaluated once at the first admission, or None) and the
-    running sum of measured graph-pool bytes. :class:`GraphCache` makes its own when none is passed; :class:`opt_core.capture.pool.GraphPool`
-    passes one to every site so all sites draw on ONE budget."""
+    """Track a graph-pool memory budget that several caches can share."""
 
     def __init__(self, budget=None):
         self._spec = budget
@@ -541,12 +536,14 @@ class GraphByteBudget:
         self.bytes_total = max(0, self.bytes_total - int(n or 0))
 
 
-MemoryBudget = GraphByteBudget          # additive alias (the earlier name of the byte budget)
+MemoryBudget = GraphByteBudget
 
 
 class _Entry:
-    __slots__ = ("key", "graph", "pool", "static_args", "static_kwargs", "static_out", "pool_bytes", "capture_s", "armed", "replays", "device",
-                 "capture_error_mode", "_accounted", "eager_s", "replay_s")
+    __slots__ = (
+        "key", "graph", "pool", "static_args", "static_kwargs", "static_out", "pool_bytes", "capture_s", "armed",
+        "replays", "device", "capture_error_mode", "_accounted", "eager_s", "replay_s",
+    )
 
     def __init__(self, key):
         self.key = key
@@ -567,44 +564,56 @@ class _Entry:
 
 
 class GraphCache:
-    """Capture-or-replay of ONE callable site keyed by argument signature (module contract). Arguments:
+    """Cache CUDA graphs for a single callable, keyed by argument signature.
 
-    ``name`` the lever id the evidence line carries · ``max_entries`` live graphs · ``on_full`` ``"evict"`` (LRU) | ``"reset"`` | ``"eager"``
-    (default: evict for private pools, reset for a generation pool) · ``pool`` ``"private"`` | ``"generation"`` · ``mem_budget_bytes`` an int,
-    a callable evaluated at the first capture (e.g. a fraction of the memory free after model load), or None · ``estimate_bytes(key, args,
-    kwargs)`` the adapter's pool-size predictor for admission (default: the largest pool measured so far) · ``warmup`` eager calls on the
-    side stream before capture · ``policy`` a :class:`opt_core.capture.pool.CapturePolicy` (default: fixed K = ``min_sightings``) · ``policy_key(args,
-    kwargs)`` the key the policy sees (default: the argument signature) · ``key_fn(args, kwargs)`` replaces the argument signature in the key (VALUE-keyed
-    captures: a temperature, a motif mask's bytes) · ``watch()`` returns the NON-argument tensors the callable reads (attributes, closure cells, per-item
-    conditioning): their addresses/shapes are part of the key, so a rebinding recaptures by name instead of replaying a stale pointer · ``mutates_copied_inputs``
-    True DECLARES that the callee writes into its (copied-in) input tensors and the caller consumes the RETURNED tensors (``z = stack(z)``): the site is
-    exempt from the mutates_inputs refusal, warm-up / capture / checking start from the pre-call input values, checking compares the returned
-    outputs; printed as ``inputs=copied-mutable`` — the contract is
-    'every per-item tensor the callable reads is an ARGUMENT (copied in), a ``Held`` argument (read by reference) or WATCHED' · ``verify_every`` N: every N-th replay of an entry is recomputed eager and held bit-exact (the eager
-    result is returned on those calls) · ``generators`` extra ``torch.Generator`` objects registered with every graph (``rng="graph"`` only; the default
-    CUDA generator is always registered by torch) · ``on_capture(key)`` / ``on_replay(key)`` adapter callbacks (refresh a hoist cache an entry reads) · ``verify`` 0 | 1 | 2 · ``rng`` ``"forbid"`` | ``"graph"`` ·
-    ``strict`` · ``gate(*args, **kwargs) -> Optional[str]`` the adapter's envelope (a reason string runs the call eager, by name) ·
-    ``extra_key()`` folded into every key (kernel-backend flags, id of the model) · ``mode_fn()`` the numerics-mode signature (a change resets)
-    · ``module`` whose storage signature is held across :meth:`new_item` · ``reset_on_item`` · ``clone_outputs`` · ``capture_error_mode``
-    torch's (``"thread_local"``: other threads may touch CUDA during capture) · ``log`` a callable taking one line (default: stderr) ·
-    ``verbose`` also logs every capture (refusals, failures, disables and the first eager event per key and kind are always logged) · ``ledger`` a
-    :class:`GraphByteBudget` shared with other caches (one memory budget for several sites) instead of ``mem_budget_bytes``."""
+    Tensors that change between calls must be passed as arguments or returned by the `watch` callback.
+    """
 
-    def __init__(self, name: str, *, max_entries: int = 8, on_full: Optional[str] = None, pool: str = "private",
-                 mem_budget_bytes=None, estimate_bytes: Optional[Callable] = None, warmup: int = 2, min_sightings: int = 1,
-                 policy=None, policy_key: Optional[Callable] = None, key_fn: Optional[Callable] = None, verify: int = 1,
-                 verify_every: int = 0, generators: Optional[list] = None, on_capture: Optional[Callable] = None, on_replay: Optional[Callable] = None,
-                 on_fail: str = "disable", watch: Optional[Callable[[], Any]] = None, mutates_copied_inputs: bool = False, rng: str = "forbid", strict: bool = True, gate: Optional[Callable] = None,
-                 extra_key: Optional[Callable[[], Any]] = None, mode_fn: Optional[Callable[[], Any]] = None, module=None,
-                 reset_on_item: bool = False, clone_outputs: bool = True, capture_error_mode: str = "thread_local",
-                 log: Optional[Callable[[str], None]] = None, verbose: bool = False, ledger: Optional["GraphByteBudget"] = None):
+    def __init__(
+        self,
+        name: str,
+        *,
+        max_entries: int = 8,
+        on_full: Optional[str] = None,
+        pool: str = "private",
+        mem_budget_bytes=None,
+        estimate_bytes: Optional[Callable] = None,
+        warmup: int = 2,
+        min_sightings: int = 1,
+        policy=None,
+        policy_key: Optional[Callable] = None,
+        key_fn: Optional[Callable] = None,
+        verify: int = 1,
+        verify_every: int = 0,
+        generators: Optional[list] = None,
+        on_capture: Optional[Callable] = None,
+        on_replay: Optional[Callable] = None,
+        on_fail: str = "disable",
+        watch: Optional[Callable[[], Any]] = None,
+        mutates_copied_inputs: bool = False,
+        rng: str = "forbid",
+        strict: bool = True,
+        gate: Optional[Callable] = None,
+        extra_key: Optional[Callable[[], Any]] = None,
+        mode_fn: Optional[Callable[[], Any]] = None,
+        module=None,
+        reset_on_item: bool = False,
+        clone_outputs: bool = True,
+        capture_error_mode: str = "thread_local",
+        log: Optional[Callable[[str], None]] = None,
+        verbose: bool = False,
+        ledger: Optional["GraphByteBudget"] = None,
+    ):
         if pool not in ("private", "generation"):
             raise ValueError(f"pool must be 'private' or 'generation', not {pool!r}")
         on_full = on_full or ("evict" if pool == "private" else "reset")
         if on_full not in ("evict", "reset", "eager"):
             raise ValueError(f"on_full must be 'evict', 'reset' or 'eager', not {on_full!r}")
         if on_full == "evict" and pool == "generation":
-            raise ValueError("on_full='evict' with pool='generation' would destroy one graph under live neighbours sharing its pool; use 'reset' or 'eager'")
+            raise ValueError(
+                "on_full='evict' with pool='generation' would free a graph while other graphs still share its "
+                "pool; use 'reset' or 'eager'"
+            )
         if rng not in ("forbid", "graph"):
             raise ValueError(f"rng must be 'forbid' or 'graph', not {rng!r}")
         if int(verify) not in (0, 1, 2):
@@ -614,14 +623,15 @@ class GraphCache:
         self.on_full = on_full
         self.pool_kind = pool
         if ledger is not None and mem_budget_bytes is not None:
-            raise ValueError("give mem_budget_bytes OR a shared ledger, not both")
+            raise ValueError("pass either mem_budget_bytes or a shared ledger, not both")
         self.ledger = ledger if ledger is not None else GraphByteBudget(mem_budget_bytes)
         self._budget_announced = False
         self.estimate_bytes = estimate_bytes
         self.warmup = max(1, int(warmup))
         self.min_sightings = max(1, int(min_sightings))
         if policy is None:
-            from .pool import FixedK  # noqa: PLC0415 — pure-python sibling
+            from .pool import FixedK  # noqa: PLC0415
+
             policy = FixedK(self.min_sightings)
         self.policy = policy
         self.policy_key = policy_key
@@ -629,11 +639,14 @@ class GraphCache:
         self.verify_every = max(0, int(verify_every))
         self.generators = list(generators or [])
         if self.generators and rng != "graph":
-            raise ValueError("generators= registers RNG state with the graph: it needs rng='graph'")
+            raise ValueError("generators= requires rng='graph'")
         self.on_capture = on_capture
         self.on_replay = on_replay
         if on_fail not in ("disable", "key"):
-            raise ValueError("on_fail is 'disable' (the site runs eager from then on) or 'key' (only the failed key stays eager, counted eager_failed)")
+            raise ValueError(
+                "on_fail must be 'disable' (the site runs eagerly from then on) or 'key' (only the failed key runs "
+                "eagerly, counted as eager_failed)"
+            )
         self.on_fail = on_fail
         self.watch = watch
         self.mutates_copied_inputs = bool(mutates_copied_inputs)
@@ -654,7 +667,7 @@ class GraphCache:
         self.handle_stats = {"handles": 0, "captured": 0, "eager": 0, "replays": 0, "verified": 0, "stale": 0}
         self._entries: "OrderedDict[Any, _Entry]" = OrderedDict()
         self._sightings: Dict[Any, int] = {}
-        self._eager_keys: Dict[Any, Tuple[str, str]] = {}      # keys that run eager for the rest of this generation: (kind, reason)
+        self._eager_keys: Dict[Any, Tuple[str, str]] = {}
         self._said: set = set()
         self._pool = None
         self._pool_bytes_total = 0
@@ -663,15 +676,25 @@ class GraphCache:
         self._storage_sig = None
         self._disabled: Optional[str] = None
         self._checked = False
-        self.stats_: Dict[str, Any] = {"captures": 0, "replays": 0, "capture_s": 0.0, "verify_s": 0.0, "failures": 0, "evictions": 0, "items": 0,
-                                       "verify_pass": 0, "verified_replays": 0, "drops": 0, "pool_bytes": 0}
+        self.stats_: Dict[str, Any] = {
+            "captures": 0,
+            "replays": 0,
+            "capture_s": 0.0,
+            "verify_s": 0.0,
+            "failures": 0,
+            "evictions": 0,
+            "items": 0,
+            "verify_pass": 0,
+            "verified_replays": 0,
+            "drops": 0,
+            "pool_bytes": 0,
+        }
         for k in EAGER_KINDS:
             self.stats_["eager_" + k] = 0
         for k in REFUSED_KINDS:
             self.stats_["refused_" + k] = 0
         self.resets: Dict[str, int] = {}
 
-    # ------------------------------------------------------------------------------------------------------------- words out
     def _say(self, line: str, once_key=None) -> None:
         if once_key is not None:
             if once_key in self._said:
@@ -688,13 +711,12 @@ class GraphCache:
         s = repr(key)
         return s if len(s) <= 160 else s[:157] + "..."
 
-    # ------------------------------------------------------------------------------------------------------------- state changes
     def disable(self, reason: str) -> None:
-        """Every later call runs eager, counted ``eager_disabled``; the evidence line carries the reason (a named degraded event)."""
+        """Run every later call eagerly, recording the reason."""
         with self._lock:
             if self._disabled is None:
                 self._disabled = str(reason)
-                self._say(f"DISABLED: {reason} -> every later call of this site runs eager (counted eager_disabled)")
+                self._say(f"DISABLED: {reason}. All later calls at this site run eagerly, which only costs speed.")
                 try:
                     self.reset("disabled")
                 except CaptureUnavailable:
@@ -705,7 +727,7 @@ class GraphCache:
         return self._disabled
 
     def reset(self, reason: str = "reset") -> None:
-        """Drop the whole generation: synchronize, graphs + static buffers together, gc, fresh pool, empty_cache (module contract)."""
+        """Synchronize, drop all graphs and static buffers, and start a fresh pool."""
         with self._lock:
             self.resets[reason] = self.resets.get(reason, 0) + 1
             self._eager_keys.clear()
@@ -733,8 +755,6 @@ class GraphCache:
                 pass
 
     def new_item(self) -> None:
-        """The adapter's item boundary (a new query / seed set / request): counts the item; ``reset_on_item`` resets; with ``module`` given,
-        storage that moved since the last capture resets by name."""
         with self._lock:
             self.stats_["items"] += 1
             if self.reset_on_item and self._entries:
@@ -742,7 +762,7 @@ class GraphCache:
                 return
             if self.module is not None and self._entries and self._storage_sig is not None:
                 if storage_signature(self.module) != self._storage_sig:
-                    self._say("module parameter/buffer storage moved since capture -> whole generation dropped, next call recaptures (never replay moved storage)")
+                    self._say("module parameters or buffers moved since capture, dropping all captured graphs")
                     self.reset("storage_moved")
 
     def _release(self, ent: _Entry) -> None:
@@ -773,15 +793,17 @@ class GraphCache:
         if ent.key in self._entries:
             del self._entries[ent.key]
         if self.pool_kind == "generation" and self._entries:
-            self.reset("dropped_member")                            # never free one graph of a shared pool under live neighbours
+            self.reset("dropped_member")  # Graphs that share a pool must be freed together.
             return
         self._release(ent)
 
-    # ------------------------------------------------------------------------------------------------------------- the call
     def _eager(self, kind: str, fn, args, kwargs, key=None, reason: str = ""):
         self.stats_["eager_" + kind] += 1
         if kind not in ("sighting", "grad") or self.verbose:
-            self._say(f"eager ({kind}){': ' + reason if reason else ''}", once_key=("eager", kind, key if key is None or isinstance(key, str) else self._short(key), reason))
+            self._say(
+                f"eager ({kind}){': ' + reason if reason else ''}",
+                once_key=("eager", kind, key if key is None or isinstance(key, str) else self._short(key), reason),
+            )
         return fn(*args, **kwargs)
 
     def _check_available(self) -> Optional[str]:
@@ -800,16 +822,21 @@ class GraphCache:
         b = self.ledger.budget()
         if b is not None and not self._budget_announced:
             self._budget_announced = True
-            self._say(f"memory budget for graph pools: {b / 2 ** 30:.2f} GiB (new keys are captured while the measured pools fit; beyond it they run eager; nothing captured is freed)")
+            self._say(
+                f"memory budget for graph pools: {b / 2**30:.2f} GiB. New shapes run eagerly once "
+                "captured graphs fill it."
+            )
         return b
 
     def _admit(self, key, args, kwargs) -> Optional[str]:
-        """None to capture, or the named reason this key runs eager (full cache under on_full='eager', memory budget)."""
+        """Return None to capture this key, or the reason it runs eagerly."""
         if len(self._entries) >= self.max_entries:
             if self.on_full == "eager":
                 return f"full: {len(self._entries)} live graphs (max_entries={self.max_entries}); this key runs eager"
             if self.on_full == "reset":
-                self._say(f"cache full ({self.max_entries}) on a new key -> whole generation dropped before capture", once_key=("fullreset",))
+                self._say(
+                    f"cache full ({self.max_entries} graphs), dropping all captured graphs", once_key=("fullreset",)
+                )
                 self.reset("full")
             else:
                 while len(self._entries) >= self.max_entries:
@@ -823,24 +850,30 @@ class GraphCache:
                 est = max([int(e.pool_bytes or 0) for e in self._entries.values()] + [0])
             free_now = torch.cuda.mem_get_info()[0] + (torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
             if self.ledger.bytes_total + est > budget:
-                return f"budget: pools {self.ledger.bytes_total / 2 ** 30:.2f} GiB + est {est / 2 ** 30:.2f} GiB > budget {budget / 2 ** 30:.2f} GiB"
+                return (
+                    f"budget: pools {self.ledger.bytes_total / 2**30:.2f} GiB + est {est / 2**30:.2f} GiB > budget "
+                    f"{budget / 2**30:.2f} GiB"
+                )
             if est > free_now:
-                return f"budget: est {est / 2 ** 30:.2f} GiB > free {free_now / 2 ** 30:.2f} GiB"
+                return f"budget: est {est / 2**30:.2f} GiB > free {free_now / 2**30:.2f} GiB"
         return None
 
     def _key_for(self, args, kwargs):
-        """The cache key of a call: (extra_key, the argument signature or key_fn's, the watched non-argument tensors' signature)."""
-        body = self.key_fn(args, kwargs) if self.key_fn is not None else (tensor_signature(args), tensor_signature(kwargs))
+        body = (
+            self.key_fn(args, kwargs) if self.key_fn is not None else (tensor_signature(args), tensor_signature(kwargs))
+        )
         wsig = tuple(tensor_signature(Held(t)) for t in tree_tensors(self.watch())) if self.watch is not None else None
-        return (self.extra_key() if self.extra_key is not None else None, body, wsig)   # watched NON-argument tensors: their addresses are part of the key
+        return (self.extra_key() if self.extra_key is not None else None, body, wsig)
 
     def run(self, fn: Callable, *args, **kwargs):
-        """Capture-or-replay ``fn(*args, **kwargs)`` (module contract). ``fn`` must be a pure function of its tensor arguments and of state
-        that does not change between capture and replay (module weights: give ``module=``; numerics switches: give ``mode_fn``)."""
+        """Capture or replay `fn(*args, **kwargs)`.
+
+        `fn` must depend only on its arguments and on state fixed between capture and replay.
+        """
         return self._run(fn, args, kwargs, None)
 
     def _run(self, fn: Callable, args, kwargs, keybox: Optional[list]):
-        """:meth:`run`'s body; ``keybox`` (a list, or None) receives the cache key this call was decided under, for :meth:`handle`."""
+        """Implement `run`, appending the cache key to `keybox` if given."""
         with self._lock:
             if self._disabled is not None:
                 return self._eager("disabled", fn, _unwrap(args), _unwrap(kwargs), reason=self._disabled)
@@ -851,10 +884,16 @@ class GraphCache:
             tensors = tree_tensors(args) + tree_tensors(kwargs)
             uargs, ukwargs = _unwrap(args), _unwrap(kwargs)
             if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
-                return self._eager("grad", fn, uargs, ukwargs, reason="autograd is live on an input (inference callables only)")
+                return self._eager("grad", fn, uargs, ukwargs, reason="autograd is enabled and an input requires grad")
             devs = {str(t.device) for t in tensors}
             if not tensors or len(devs) != 1 or not next(iter(devs)).startswith("cuda"):
-                return self._eager("device", fn, uargs, ukwargs, reason=f"tensor arguments on {sorted(devs) or 'no tensors'} (one CUDA device required)")
+                return self._eager(
+                    "device",
+                    fn,
+                    uargs,
+                    ukwargs,
+                    reason=f"tensor arguments must be on one CUDA device, got {sorted(devs) or 'no tensors'}",
+                )
             if self.gate is not None:
                 g = _gate_reason(self.gate(*uargs, **ukwargs))
                 if g is not None and g not in self._gate_reasons:
@@ -866,16 +905,20 @@ class GraphCache:
             if self.mode_fn is not None:
                 mode = self.mode_fn()
                 if self._mode_seen and mode != self._mode and self._entries:
-                    self._say(f"numerics mode changed since the last capture ({self._mode} -> {mode}) -> whole generation dropped", once_key=("mode", repr(mode)))
+                    self._say(
+                        f"numerics mode changed from {self._mode} to {mode} since the last capture, "
+                        "dropping all captured graphs",
+                        once_key=("mode", repr(mode)),
+                    )
                     self.reset("numerics_mode")
                 self._mode, self._mode_seen = mode, True
             key = self._key_for(args, kwargs)
             if keybox is not None:
-                keybox.append(key)                                  # handle(): the key THIS call was decided under (no re-derivation after fn ran)
+                keybox.append(key)
             ent = self._entries.get(key)
             if ent is not None:
                 self._entries.move_to_end(key)
-                if not ent.armed:                                   # verify=2: hold the replay to eager on these NEW inputs before arming
+                if not ent.armed:
                     return self._verify_second(ent, fn, args, kwargs)
                 return self._replay(ent, args, kwargs, fn)
             named = self._eager_keys.get(key)
@@ -901,12 +944,7 @@ class GraphCache:
     __call__ = run
 
     def handle(self, fn: Callable, *args, **kwargs) -> "ReplayHandle":
-        """Capture-or-replay ``fn(*args, **kwargs)`` through :meth:`run` (every rule of the normal path: policy, admission, warm-up, checking,
-        RNG discipline, budget, evidence) and hand back a :class:`ReplayHandle` on the entry that call left ARMED — the hot-loop form for callers
-        that replay one captured step thousands of times per item (a sampler sweep, a per-block loop) and cannot afford the per-call bookkeeping of
-        :meth:`run`. When the call was answered eagerly (a policy sighting, a refusal, a disabled cache) the handle is not captured: ``h.captured`` is
-        False, ``h.reason`` names why, ``h.out`` is the eager value and ``h.replay()`` raises :class:`HandleUnavailable` — the caller keeps calling
-        ``handle()`` (a K-th-sighting policy captures later) or runs eager BY NAME. Counted in :attr:`handle_stats`."""
+        """Like `run`, but return a ReplayHandle for fast replays in a hot loop."""
         keybox: list = []
         out = self._run(fn, args, kwargs, keybox)
         with self._lock:
@@ -915,25 +953,29 @@ class GraphCache:
             if self._disabled is not None:
                 reason = "disabled:" + str(self._disabled)
             elif not keybox:
-                reason = "eager:answered before a key was formed (availability, device, grad or gate refusal)"
+                reason = "eager:ran eagerly before a cache key was computed (unavailable, device, grad or gate)"
             else:
-                key = keybox[0]                                     # the key run() decided under — recorded there, not re-derived after fn ran
+                key = keybox[0]  # Use the key that run() computed, not one recomputed after fn ran.
                 ent = self._entries.get(key)
                 if ent is None:
                     named = self._eager_keys.get(key)
-                    reason = (f"{named[0]}:{named[1]}" if named else f"sighting:{self._sightings.get(key, 0)}")
+                    reason = f"{named[0]}:{named[1]}" if named else f"sighting:{self._sightings.get(key, 0)}"
                 elif not ent.armed or ent.graph is None:
                     reason, ent = "unarmed:verification pending on the next call", None
             self.handle_stats["captured" if ent is not None else "eager"] += 1
             return ReplayHandle(self, ent, out, reason)
 
     def handle_fields(self) -> List[Tuple[str, Any]]:
-        """``handles=… handle_captured=… handle_eager=… handle_replays=… handle_verified=… handle_stale=…`` for a kit's LEVER line."""
         h = self.handle_stats
-        return [("handles", h["handles"]), ("handle_captured", h["captured"]), ("handle_eager", h["eager"]), ("handle_replays", h["replays"]),
-                ("handle_verified", h["verified"]), ("handle_stale", h["stale"])]
+        return [
+            ("handles", h["handles"]),
+            ("handle_captured", h["captured"]),
+            ("handle_eager", h["eager"]),
+            ("handle_replays", h["replays"]),
+            ("handle_verified", h["verified"]),
+            ("handle_stale", h["stale"]),
+        ]
 
-    # ------------------------------------------------------------------------------------------------------------- replay
     def _replay(self, ent: _Entry, args, kwargs, fn=None):
         if fn is not None and self.verify_every and (ent.replays + 1) % self.verify_every == 0:
             return self._verify_periodic(ent, fn, args, kwargs)
@@ -947,7 +989,7 @@ class GraphCache:
         return tree_clone(ent.static_out) if self.clone_outputs else ent.static_out
 
     def _verify_periodic(self, ent: _Entry, fn, args, kwargs):
-        """Every ``verify_every``-th replay: eager recomputation, RNG-neutral replay, bit-exact comparison; the EAGER result is returned."""
+        """Check a replay bitwise against an eager call and return the eager result."""
         torch = _torch()
         t0 = time.perf_counter()
         rng_ref = self._rng_snapshot(torch, ent.device)
@@ -974,10 +1016,15 @@ class GraphCache:
             return ref
         detail = {"max_abs_diff": max_abs_diff(ent.static_out, ref), "stage": "verify_every", "replay": ent.replays}
         self._drop_entry(ent)
-        return self._refuse("verify", f"periodic verification: replay {ent.replays} differs from eager ({detail})", detail, answer=lambda: ref, key=ent.key)
+        return self._refuse(
+            "verify",
+            f"periodic check: replay {ent.replays} differs from the eager result ({detail})",
+            detail,
+            answer=lambda: ref,
+            key=ent.key,
+        )
 
     def _rng_snapshot(self, torch, dev):
-        """The generator position(s) an eager call is about to draw from (``None`` under ``rng="forbid"``)."""
         if self.rng != "graph":
             return None
         return (torch.cuda.get_rng_state(dev), [g.get_state() for g in self.generators])
@@ -990,10 +1037,6 @@ class GraphCache:
             g.set_state(st)
 
     def _verification_replay(self, ent: _Entry, torch, dev, rng_ref, rng_after) -> None:
-        """One replay FOR COMPARISON with an eager reference: under ``rng="graph"`` the generator is first put where the reference call STARTED
-        (``rng_ref``: a replay fills its captured offset holder from the generator's current position, so it must draw the offsets the
-        reference drew), and afterwards where the reference call ENDED (``rng_after``) — the stream position is exactly one eager call's worth,
-        the caller having received that call's result."""
         self._rng_restore(rng_ref, torch, dev)
         try:
             ent.graph.replay()
@@ -1008,9 +1051,9 @@ class GraphCache:
         rng_ref = self._rng_snapshot(torch, dev)
         held = _held_tensors(args, kwargs)
         held_before = [t.clone() for t in held]
-        tree_copy_into(ent.static_args, args)                       # copy-in BEFORE the eager call: a callable that mutates its inputs must not
-        tree_copy_into(ent.static_kwargs, kwargs)                   #   poison the replay's inputs (mutation itself is refused at verify1)
-        ref = fn(*_unwrap(args), **_unwrap(kwargs))               # this call's answer, eager (the stock function by definition)
+        tree_copy_into(ent.static_args, args)  # Copy inputs before the eager call, which may mutate them.
+        tree_copy_into(ent.static_kwargs, kwargs)
+        ref = fn(*_unwrap(args), **_unwrap(kwargs))
         torch.cuda.synchronize(dev)
         rng_after = self._rng_snapshot(torch, dev)
         if held:
@@ -1027,12 +1070,18 @@ class GraphCache:
             self.stats_["verify_pass"] += 1
             self.stats_["eager_unarmed"] += 1
             if self.verbose:
-                self._say(f"armed after second verification key={self._short(ent.key)}")
+                self._say(f"graph enabled after the second verification, key={self._short(ent.key)}")
             return ref
         detail = {"max_abs_diff": max_abs_diff(ent.static_out, ref), "stage": "verify2"}
         self._drop_entry(ent)
-        return self._refuse("verify", f"replay of a NEW input differs from eager ({detail}) — the callable reads state outside its arguments", detail,
-                            answer=lambda: ref, key=ent.key)
+        return self._refuse(
+            "verify",
+            f"replay on a new input differs from the eager result ({detail}). The callable reads "
+            "state outside its arguments",
+            detail,
+            answer=lambda: ref,
+            key=ent.key,
+        )
 
     def _refuse(self, kind: str, message: str, detail: Optional[dict], answer: Callable, key):
         self.stats_["refused_" + kind] += 1
@@ -1041,39 +1090,62 @@ class GraphCache:
         self.disable(f"refused ({kind}): {message}")
         return answer()
 
-    # ------------------------------------------------------------------------------------------------------------- capture
     def _capture_and_answer(self, key, fn, args, kwargs, pkey=None):
         torch = _torch()
         tensors0 = tree_tensors(args) + tree_tensors(kwargs)
         if self.rng == "forbid" and self.module is not None:
             live = modules_in_train_mode(self.module)
             if live:
-                return self._refuse("rng", f"module has sub-modules in train mode (dropout live): {live[:5]} — eval() them or declare rng='graph'", {"stage": "precheck"},
-                                    answer=lambda: fn(*_unwrap(args), **_unwrap(kwargs)), key=key)
+                return self._refuse(
+                    "rng",
+                    f"module has submodules in training mode (dropout active): {live[:5]}. Call "
+                    "eval() on them or set rng='graph'",
+                    {"stage": "precheck"},
+                    answer=lambda: fn(*_unwrap(args), **_unwrap(kwargs)),
+                    key=key,
+                )
         dev0 = tensors0[0].device
         held = _held_tensors(args, kwargs)
-        ref_box: Dict[str, Any] = {"rng_ref": self._rng_snapshot(torch, dev0), "held": held,
-                                   "held_before": [t.clone() for t in held]}   # Held buffers are read/WRITE by reference: their pre-call contents, so warm-up,
-        if self.verify >= 1 or self.mutates_copied_inputs:          #   capture and the checking replay each start from what THIS call saw
-            ref_box["inputs"] = (tree_clone(_strip_held(args)), tree_clone(_strip_held(kwargs)))   # the copied-in inputs as given (Held buffers excluded)
-        v = fn(*_unwrap(args), **_unwrap(kwargs))                   # EAGER FIRST: the capturing call returns the plain eager result, computed before any
-        torch.cuda.synchronize(dev0)                                #   warm-up/capture (a first replay handed back is not this call's stock answer)
-        ref_box["v"] = tree_clone(v) if held else v                 #   (copied when Held buffers exist: the outputs may alias a buffer the warm-up rewrites)
-        ref_box["held_after"] = [t.clone() for t in held]           # the buffers' contents after exactly ONE eager call: what the caller must observe at return
+        # Snapshot Held buffers so warm-up, capture and verification start from this call's state.
+        ref_box: Dict[str, Any] = {
+            "rng_ref": self._rng_snapshot(torch, dev0),
+            "held": held,
+            "held_before": [t.clone() for t in held],
+        }
+        if self.verify >= 1 or self.mutates_copied_inputs:
+            ref_box["inputs"] = (tree_clone(_strip_held(args)), tree_clone(_strip_held(kwargs)))
+        # The capturing call returns this eager result, computed before warm-up and capture.
+        v = fn(*_unwrap(args), **_unwrap(kwargs))
+        torch.cuda.synchronize(dev0)
+        # With Held buffers, clone the outputs, which may alias a buffer that warm-up rewrites.
+        ref_box["v"] = tree_clone(v) if held else v
+        ref_box["held_after"] = [t.clone() for t in held]
         ref_box["rng_after"] = self._rng_snapshot(torch, dev0)
-        if "inputs" in ref_box and not self.mutates_copied_inputs and not (bitwise_equal(ref_box["inputs"][0], _strip_held(args)) and bitwise_equal(ref_box["inputs"][1], _strip_held(kwargs))):
+        if (
+            "inputs" in ref_box
+            and not self.mutates_copied_inputs
+            and not (
+                bitwise_equal(ref_box["inputs"][0], _strip_held(args))
+                and bitwise_equal(ref_box["inputs"][1], _strip_held(kwargs))
+            )
+        ):
             ref_box.pop("inputs", None)
-            return self._refuse("mutates_inputs", "the callable mutates a COPIED-IN input tensor in place (an eager call changes the caller's tensor, a replay would change "
-                                "only the static copy) — declare mutates_copied_inputs=True if the caller consumes the RETURNED tensors, pass an adapter-owned "
-                                "persistent buffer as graphs.Held(buffer), or make the callable functional", {"stage": "precheck"},
-                                answer=lambda: ref_box["v"], key=key)
-        _hoist.set_capturing(True)                                  # const memos compute inline inside warm-up/capture (never store, never serve)
+            return self._refuse(
+                "mutates_inputs",
+                "the callable modifies a copied input tensor in place, and a replay would not update the caller's "
+                "tensor. Set mutates_copied_inputs=True if the caller uses the returned tensors, pass a persistent "
+                "buffer as graphs.Held(buffer), or make the callable functional",
+                {"stage": "precheck"},
+                answer=lambda: ref_box["v"],
+                key=key,
+            )
+        _hoist.set_capturing(True)  # Hoisted constants are computed inline, not cached, during warm-up and capture.
         try:
             return self._capture_body(torch, key, fn, args, kwargs, pkey, ref_box)
         finally:
             _hoist.set_capturing(False)
-            if held:                                                # whatever happened (captured, refused, failed): the caller's Held buffers hold the state
-                try:                                                #   after exactly one eager call, as if the callable had run once
+            if held:  # Leave the caller's Held buffers as the eager call left them.
+                try:
                     _restore(held, ref_box["held_after"])
                     torch.cuda.synchronize(dev0)
                 except Exception:  # noqa: BLE001
@@ -1086,24 +1158,29 @@ class GraphCache:
 
         def answer():
             return ref_box["v"]
+
         ent = _Entry(key)
         ent.device = dev
         ent.static_args = tree_clone(args)
         ent.static_kwargs = tree_clone(kwargs)
-        src_args, src_kwargs = (ref_box["inputs"] if self.mutates_copied_inputs else (args, kwargs))   # copy-in source: the PRE-call input values when the
-        tree_copy_into(ent.static_args, src_args)                   #   callee mutates its copies (the eager-first call already advanced the caller's tensors)
+        src_args, src_kwargs = ref_box["inputs"] if self.mutates_copied_inputs else (args, kwargs)
+        tree_copy_into(ent.static_args, src_args)
         tree_copy_into(ent.static_kwargs, src_kwargs)
         rng_before = torch.cuda.get_rng_state(dev)
         gens_before = [g.get_state() for g in self.generators]
-        side = torch.cuda.Stream(device=dev)
+        idle = _IDLE_STREAMS.setdefault(dev, []) if self.pool_kind == "private" else []
+        try:
+            side = idle.pop()
+        except IndexError:
+            side = torch.cuda.Stream(device=dev)
         side.wait_stream(torch.cuda.current_stream(dev))
         try:
             eager_s = None
             with torch.cuda.stream(side):
                 for i in range(self.warmup):
-                    _restore(ref_box["held"], ref_box["held_before"])   # a Held buffer the callable rewrites starts every warm-up call from its pre-call contents
+                    _restore(ref_box["held"], ref_box["held_before"])
                     if self.mutates_copied_inputs:
-                        tree_copy_into(ent.static_args, src_args)   # and so do static copies the callee mutates
+                        tree_copy_into(ent.static_args, src_args)
                         tree_copy_into(ent.static_kwargs, src_kwargs)
                     if i == self.warmup - 1:
                         torch.cuda.synchronize(dev)
@@ -1113,8 +1190,8 @@ class GraphCache:
                 eager_s = time.perf_counter() - tw
             torch.cuda.current_stream(dev).wait_stream(side)
             torch.cuda.synchronize(dev)
-        except Exception as e:  # noqa: BLE001 — an eager failure on the side stream: nothing to recover but the generator position
-            if is_oom(e):                                            # an out-of-memory is the caller's to see; the eager route needs no less memory
+        except Exception as e:  # noqa: BLE001  # Warm-up failed: only the generator state needs restoring.
+            if is_oom(e):  # Raise OOM instead of falling back to eager.
                 raise
             try:
                 torch.cuda.synchronize(dev)
@@ -1124,13 +1201,19 @@ class GraphCache:
             return self._fail(f"warm-up raised {e!r}", {"healthy": True, "stage": "warmup"}, answer, key)
         drew = not bool(torch.equal(rng_before, torch.cuda.get_rng_state(dev)))
         if drew or self.rng == "graph":
-            torch.cuda.set_rng_state(rng_before, dev)               # warm-up draws are never part of the stock stream
+            torch.cuda.set_rng_state(rng_before, dev)  # Warm-up must not advance the caller's RNG state.
             for g, st in zip(self.generators, gens_before):
                 g.set_state(st)
         if drew and self.rng == "forbid":
-            return self._refuse("rng", "the callable drew from the CUDA generator during warm-up (rng='forbid'): move the draws outside the graphed callable "
-                                "or construct the cache with rng='graph'", {"stage": "warmup"}, answer=answer, key=key)
-        tree_copy_into(ent.static_args, src_args)                   # warm-up may have written into static buffers the callable mutates in place
+            return self._refuse(
+                "rng",
+                "the callable drew random numbers from the CUDA generator during warm-up (rng='forbid'). Move the "
+                "draws outside the graphed callable or create the cache with rng='graph'",
+                {"stage": "warmup"},
+                answer=answer,
+                key=key,
+            )
+        tree_copy_into(ent.static_args, src_args)  # Warm-up may have written into the static inputs.
         tree_copy_into(ent.static_kwargs, src_kwargs)
         _restore(ref_box["held"], ref_box["held_before"])
         free0 = None
@@ -1150,12 +1233,20 @@ class GraphCache:
         for g in self.generators:
             reg = getattr(graph, "register_generator_state", None)
             if reg is None:
-                return self._refuse("rng", f"torch {torch.__version__} has no CUDAGraph.register_generator_state; generators= cannot be honoured", {"stage": "register"}, answer=answer, key=key)
+                return self._refuse(
+                    "rng",
+                    f"torch {torch.__version__} has no CUDAGraph.register_generator_state, so "
+                    "generators= is not supported",
+                    {"stage": "register"},
+                    answer=answer,
+                    key=key,
+                )
             reg(g)
         began = False
         ended = False
         t1 = time.perf_counter()
         ctx, ent.capture_error_mode = _graph_context(torch, graph, pool, side, self.capture_error_mode)
+        ctx, home = _NotingCapture(ctx), torch.cuda.current_stream(dev)
         try:
             with ctx:
                 began = True
@@ -1164,25 +1255,45 @@ class GraphCache:
             torch.cuda.synchronize(dev)
         except Exception as e:  # noqa: BLE001
             rep: Dict[str, Any] = {"stage": "capture"}
-            try:                                                     # the dangling capture is ended and its pool released either way (a healthy device for the caller)
-                rep.update(recover_after_failed_capture(graph=graph, pool=pool, device=dev.index, capture_began=began, capture_ended=ended, raise_if_unhealthy=False))
+            traceback.clear_frames(e.__traceback__)  # Free the failed call's tensors before a possible retry.
+            # graph.reset() releases the graph's share of the pool, so recovery must not release it again.
+            if ctx.owns_pool:
+                ended = True
+                graph.reset()
+            try:
+                rep.update(
+                    recover_after_failed_capture(
+                        graph=graph,
+                        pool=pool,
+                        device=dev.index,
+                        capture_began=began,
+                        capture_ended=ended,
+                        raise_if_unhealthy=False,
+                    )
+                )
             except Exception as e2:  # noqa: BLE001
                 rep["recovery_error"] = repr(e2)[:200]
                 rep["healthy"] = False
+            if torch.cuda.current_stream(dev) != home:  # PyTorch may leave the capture stream current.
+                torch.cuda.set_stream(home)
             try:
                 torch.cuda.set_rng_state(rng_before, dev)
             except Exception:  # noqa: BLE001
                 pass
             del graph
             ent.static_args = ent.static_kwargs = ent.static_out = None
-            if is_oom(e):                                            # an out-of-memory during capture is the caller's to see, never the named eager route
+            # Check health before re-raising OOM, so an unhealthy recovery raises CaptureFailed.
+            if not rep.get("healthy"):
+                return self._fail(f"capture raised {e!r}", rep, answer, key)
+            if is_oom(e):  # Raise OOM instead of falling back to eager.
                 raise e
             return self._fail(f"capture raised {e!r}", rep, answer, key)
         if self.rng == "graph":
-            torch.cuda.set_rng_state(rng_before, dev)               # the capture registers offsets; the stock stream position is the pre-capture one
+            torch.cuda.set_rng_state(rng_before, dev)
             for g, st in zip(self.generators, gens_before):
                 g.set_state(st)
         ent.graph, ent.pool = graph, pool
+        weakref.finalize(graph, idle.append, side)
         ent.capture_s = time.perf_counter() - t1
         if free0 is not None:
             try:
@@ -1190,31 +1301,45 @@ class GraphCache:
                 ent.pool_bytes = max(0, int(free0 - torch.cuda.mem_get_info()[0]))
             except Exception:  # noqa: BLE001
                 ent.pool_bytes = 0
-        if self.verify >= 1:                                        # checking 1: replay on the capture inputs, bit-exact against this call's eager answer
+        if self.verify >= 1:
             tv = time.perf_counter()
             tree_copy_into(ent.static_args, src_args)
             tree_copy_into(ent.static_kwargs, src_kwargs)
-            _restore(ref_box["held"], ref_box["held_before"])       # the replay starts from the buffers THIS call saw
+            _restore(ref_box["held"], ref_box["held_before"])
             torch.cuda.synchronize(dev)
             tr = time.perf_counter()
             self._verification_replay(ent, torch, dev, ref_box.get("rng_ref"), ref_box.get("rng_after"))
             replay_s = time.perf_counter() - tr
             ok = bitwise_equal(ent.static_out, ref_box["v"])
-            held_ok = bitwise_equal(ref_box["held"], ref_box["held_after"])   # Held buffers after the replay == after the eager call (in-place writes checked too)
+            held_ok = bitwise_equal(ref_box["held"], ref_box["held_after"])
             self.stats_["verify_s"] += time.perf_counter() - tv
             if not (ok and held_ok):
-                detail = {"max_abs_diff": max_abs_diff(ent.static_out, ref_box["v"]), "held_max_abs_diff": (max_abs_diff(ref_box["held"], ref_box["held_after"]) if ref_box["held"] else None), "stage": "verify1"}
+                detail = {
+                    "max_abs_diff": max_abs_diff(ent.static_out, ref_box["v"]),
+                    "held_max_abs_diff": (
+                        max_abs_diff(ref_box["held"], ref_box["held_after"]) if ref_box["held"] else None
+                    ),
+                    "stage": "verify1",
+                }
                 self._release(ent)
                 del graph
-                return self._refuse("verify", f"replay differs from eager on the capture inputs ({detail}) — a kernel in the callable is not capture-safe "
-                                    "or reads memory produced outside the graph", detail, answer=answer, key=key)
+                return self._refuse(
+                    "verify",
+                    f"replay differs from the eager result on the capture inputs ({detail}). A kernel in the callable "
+                    "is not capture-safe or reads memory produced outside the graph",
+                    detail,
+                    answer=answer,
+                    key=key,
+                )
             self.stats_["verify_pass"] += 1
         else:
             replay_s = None
         ent.eager_s, ent.replay_s = eager_s, replay_s
         try:
-            self.policy.observe(pkey if pkey is not None else key, capture_s=ent.capture_s, eager_s=eager_s, replay_s=replay_s)
-        except Exception as e:  # noqa: BLE001 — a policy's bookkeeping never fails a capture
+            self.policy.observe(
+                pkey if pkey is not None else key, capture_s=ent.capture_s, eager_s=eager_s, replay_s=replay_s
+            )
+        except Exception as e:  # noqa: BLE001
             self._say(f"policy.observe raised {e!r} (ignored)")
         ent.armed = self.verify < 2
         self._entries[key] = ent
@@ -1229,52 +1354,78 @@ class GraphCache:
         if self.on_capture is not None:
             self.on_capture(key)
         if self.verbose:
-            self._say(f"captured key={self._short(key)} warmup={self.warmup} capture_s={ent.capture_s:.3f} pool_mib={ent.pool_bytes / 2 ** 20:.0f} "
-                      f"verify={'pass' if self.verify else 'off'} armed={ent.armed} live={len(self._entries)} rng={self.rng} capture_error_mode={ent.capture_error_mode} "
-                      f"eager_ms={'%.2f' % (1e3 * eager_s) if eager_s is not None else 'na'} replay_ms={'%.2f' % (1e3 * replay_s) if replay_s is not None else 'na'}")
+            self._say(
+                f"captured key={self._short(key)} warmup={self.warmup} capture_s={ent.capture_s:.3f} "
+                f"pool_mib={ent.pool_bytes / 2**20:.0f} verify={'pass' if self.verify else 'off'} armed={ent.armed} "
+                f"live={len(self._entries)} rng={self.rng} capture_error_mode={ent.capture_error_mode} "
+                f"eager_ms={'%.2f' % (1e3 * eager_s) if eager_s is not None else 'na'} "
+                f"replay_ms={'%.2f' % (1e3 * replay_s) if replay_s is not None else 'na'}"
+            )
         return ref_box["v"]
 
     def _fail(self, message: str, rep: dict, answer: Callable, key):
         self.stats_["failures"] += 1
         healthy = bool(rep.get("healthy", False))
-        self._say(f"capture FAILED: {message}; recovery={rep}")
+        self._say(f"graph capture failed: {message}; recovery={rep}")
         if self.strict or not healthy:
             raise CaptureFailed(f"{self.name}: {message} (recovery: {rep})", rep)
         if self.on_fail == "key" and key is not None:
-            self._eager_keys[key] = ("failed", message)            # this unit stays eager for the generation, counted; the site keeps capturing others
-            self._say(f"key {self._short(key)} stays EAGER after a failed capture (counted eager_failed): {message}")
+            self._eager_keys[key] = ("failed", message)
+            self._say(
+                f"key {self._short(key)} will run eagerly after a failed capture (counted as eager_failed): {message}"
+            )
         else:
             self.disable(f"capture failed: {message}")
         return answer()
 
     def drop(self, key) -> bool:
-        """Drop ONE captured entry by key (private pools only: its blocks are its own). Under ``pool="generation"`` a single graph is never
-        destroyed while neighbours in its pool live — the call is refused by name (use :meth:`reset`). Returns whether an entry was dropped."""
         with self._lock:
             ent = self._entries.get(key)
             if ent is None:
                 return False
             if self.pool_kind == "generation":
-                self._say(f"drop({self._short(key)}) refused: generation pool — reset() drops the generation whole")
+                self._say(
+                    f"drop({self._short(key)}) is not supported for a generation pool; use reset() to drop all graphs"
+                )
                 return False
             self._drop_entry(ent)
             self.stats_["drops"] += 1
             return True
 
-    # ------------------------------------------------------------------------------------------------------------- census
     def stats(self) -> dict:
-        """The census: counters, resets by reason, live keys, pool bytes, the disabled reason (None when live)."""
         with self._lock:
             d = dict(self.stats_)
-            d.update(name=self.name, strict=self.strict, pool=self.pool_kind, rng=self.rng, verify=self.verify, keys=len(self._entries),
-                     resets=dict(self.resets), disabled=self._disabled, gate_reasons=dict(self._gate_reasons), budget_bytes=self.ledger.budget() if self.ledger.measuring else None, ledger_mib=int(self.ledger.bytes_total / 2 ** 20), state=self.state(),
-                     eager=sum(self.stats_["eager_" + k] for k in EAGER_KINDS), refused=sum(self.stats_["refused_" + k] for k in REFUSED_KINDS),
-                     per_key=[{"key": self._short(e.key), "replays": e.replays, "capture_s": round(e.capture_s, 4), "pool_bytes": e.pool_bytes, "armed": e.armed, "eager_s": e.eager_s, "replay_s": e.replay_s}
-                              for e in self._entries.values()])
+            d.update(
+                name=self.name,
+                strict=self.strict,
+                pool=self.pool_kind,
+                rng=self.rng,
+                verify=self.verify,
+                keys=len(self._entries),
+                resets=dict(self.resets),
+                disabled=self._disabled,
+                gate_reasons=dict(self._gate_reasons),
+                budget_bytes=self.ledger.budget() if self.ledger.measuring else None,
+                ledger_mib=int(self.ledger.bytes_total / 2**20),
+                state=self.state(),
+                eager=sum(self.stats_["eager_" + k] for k in EAGER_KINDS),
+                refused=sum(self.stats_["refused_" + k] for k in REFUSED_KINDS),
+                per_key=[
+                    {
+                        "key": self._short(e.key),
+                        "replays": e.replays,
+                        "capture_s": round(e.capture_s, 4),
+                        "pool_bytes": e.pool_bytes,
+                        "armed": e.armed,
+                        "eager_s": e.eager_s,
+                        "replay_s": e.replay_s,
+                    }
+                    for e in self._entries.values()
+                ],
+            )
             return d
 
     def state(self) -> str:
-        """``disabled:<reason>`` · ``active`` (replays > 0) · ``captured`` (captures, no replay yet) · ``eager`` (calls, no capture) · ``idle``."""
         s = self.stats_
         if self._disabled is not None:
             return "disabled:" + self._disabled.replace(" ", "_")[:80]
@@ -1287,29 +1438,51 @@ class GraphCache:
         return "idle"
 
     def evidence_fields(self) -> List[Tuple[str, Any]]:
-        """The ordered ``(key, value)`` pairs of the ONE activation-evidence line of this lever (the kit prefixes its own tag)."""
         s = self.stats_
-        return [("lever", self.name), ("state", self.state()), ("captures", s["captures"]), ("replays", s["replays"]),
-                ("eager", {k: s["eager_" + k] for k in EAGER_KINDS if s["eager_" + k]}), ("refused", {k: s["refused_" + k] for k in REFUSED_KINDS if s["refused_" + k]}),
-                ("failures", s["failures"]), ("resets", dict(self.resets) or None), ("keys", len(self._entries)), ("items", s["items"]),
-                ("strict", int(self.strict)), ("pool", self.pool_kind), ("rng", self.rng), ("verify", self.verify), ("inputs", "copied-mutable" if self.mutates_copied_inputs else "copied"), ("policy", self.policy.describe().replace(" ", "")),
-                ("capture_s", round(s["capture_s"], 3)), ("pool_mib", int(self._pool_bytes_total / 2 ** 20))]
+        return [
+            ("lever", self.name),
+            ("state", self.state()),
+            ("captures", s["captures"]),
+            ("replays", s["replays"]),
+            ("eager", {k: s["eager_" + k] for k in EAGER_KINDS if s["eager_" + k]}),
+            ("refused", {k: s["refused_" + k] for k in REFUSED_KINDS if s["refused_" + k]}),
+            ("failures", s["failures"]),
+            ("resets", dict(self.resets) or None),
+            ("keys", len(self._entries)),
+            ("items", s["items"]),
+            ("strict", int(self.strict)),
+            ("pool", self.pool_kind),
+            ("rng", self.rng),
+            ("verify", self.verify),
+            ("inputs", "copied-mutable" if self.mutates_copied_inputs else "copied"),
+            ("policy", self.policy.describe().replace(" ", "")),
+            ("capture_s", round(s["capture_s"], 3)),
+            ("pool_mib", int(self._pool_bytes_total / 2**20)),
+        ]
 
     def evidence_line(self, tag: str, name: Optional[str] = None) -> str:
-        """The lever's ONE activation-evidence line in the core's LEVER grammar: ``[<tag>] LEVER name=<name> state=<on|skipped> reason=…
-        impl=cuda_graphs graphs=<active|captured|eager|idle> captures=… replays=… eager=… refused=… failures=… …`` (``name`` defaults to the
-        site name; ``state=skipped`` when the site disabled itself, with the reason)."""
         fields = self.evidence_fields()
         detail = [(k, v) for k, v in fields if k not in ("lever", "state")]
         if self._disabled is not None:
-            head = [("name", name or self.name), ("state", "skipped"), ("reason", self._disabled), ("impl", "cuda_graphs"), ("origin", "core"), ("graphs", "disabled")]
+            head = [
+                ("name", name or self.name),
+                ("state", "skipped"),
+                ("reason", self._disabled),
+                ("impl", "cuda_graphs"),
+                ("origin", "core"),
+                ("graphs", "disabled"),
+            ]
         else:
-            head = [("name", name or self.name), ("state", "on"), ("impl", "cuda_graphs"), ("origin", "core"), ("graphs", self.state())]
+            head = [
+                ("name", name or self.name),
+                ("state", "on"),
+                ("impl", "cuda_graphs"),
+                ("origin", "core"),
+                ("graphs", self.state()),
+            ]
         return f"{report.prefix(tag)} LEVER {report.kv(*(head + detail))}"
 
     def partial(self) -> Optional[str]:
-        """The reason this lever counts as a PARTIAL activation for the kit's exit verdict (disabled, a refusal or a failure happened), else None.
-        Envelope eager calls (gate, budget, sightings) are not partial: they are the lever's declared shape."""
         s = self.stats_
         if self._disabled is not None:
             return f"disabled: {self._disabled}"
@@ -1319,43 +1492,35 @@ class GraphCache:
 
 
 def graphed(cache: GraphCache, fn: Callable) -> Callable:
-    """``fn`` wrapped so that calling it goes through ``cache.run`` (for patching a bound method: ``obj.step = graphed(cache, obj.step)``)."""
     def _wrapped(*args, **kwargs):
         return cache.run(fn, *args, **kwargs)
-    _wrapped.__wrapped__ = fn                    # type: ignore[attr-defined]
-    _wrapped.graph_cache = cache                 # type: ignore[attr-defined]
+
+    _wrapped.__wrapped__ = fn  # type: ignore[attr-defined]
+    _wrapped.graph_cache = cache  # type: ignore[attr-defined]
     return _wrapped
 
 
 class HandleUnavailable(RuntimeError):
-    """:meth:`ReplayHandle.replay` on a handle whose call was answered eagerly (``reason`` names why) — nothing was captured to replay."""
+    """Raised when using a handle that holds no captured graph."""
 
 
 class HandleStale(RuntimeError):
-    """:meth:`ReplayHandle.replay` on an entry its cache has since dropped (reset, eviction, storage move, failed checking): re-handle."""
+    """Raised when using a handle whose entry the cache has since dropped."""
 
 
 class ReplayHandle:
-    """The bare-replay view of one ARMED :class:`GraphCache` entry (:meth:`GraphCache.handle`). ``replay()`` is ``graph.replay()`` plus two counters —
-    no argument walk, no signature, no copies, no clone: the caller owns the stream it replays on (``with torch.cuda.stream(s): h.replay()``), writes
-    new inputs into :attr:`static_args` / :attr:`static_kwargs` itself or through :meth:`copy_in`, and reads results from :attr:`out` (the static
-    output tree, by reference — valid until the next replay). :meth:`verify` is the explicit eager-recompute-and-compare (the cache's periodic
-    checking, on demand: at item boundaries or every k-th sweep); a mismatch drops the entry BY NAME through the cache's refusal path and the
-    handle goes stale. :attr:`alive` is False once the cache dropped the entry for any reason; ``replay()`` then raises :class:`HandleStale`.
-    Generators registered with the cache (``rng='graph'``) advance per replay exactly as under :meth:`GraphCache.run`.
+    """Replay one captured GraphCache entry without copying inputs or cloning outputs.
 
-    OBLIGATIONS of the caller (what ``replay()`` does NOT do that :meth:`GraphCache.run` does per call): it does not re-check that module
-    storage is unmoved, that the numerics mode is unchanged, or that the inputs still have the captured signature — a caller re-handles
-    (``cache.handle(...)`` again) after anything that can move weights or switch modes (a ``.to()``, a mode flip, a new item when the cache
-    resets per item) and calls :meth:`verify` at its own cadence (every item boundary at least); the adopting kit prints ``handle_verified`` and
-    ``handle_stale`` (:meth:`GraphCache.handle_fields`) on its LEVER line and gates ``handle_stale == 0`` and ``handle_verified >= items``."""
+    Each replay overwrites the previous outputs. Moved weights, changed numerics settings and
+    changed input shapes are not detected.
+    """
 
     __slots__ = ("cache", "_ent", "first_out", "reason", "key")
 
     def __init__(self, cache: GraphCache, ent: Optional[_Entry], first_out, reason: Optional[str]):
         self.cache = cache
         self._ent = ent
-        self.first_out = first_out                     # what the handle() call itself returned (a replay result or the eager value)
+        self.first_out = first_out
         self.reason = reason
         self.key = ent.key if ent is not None else None
 
@@ -1370,8 +1535,6 @@ class ReplayHandle:
 
     @property
     def out(self):
-        """The static output tree (by reference) of a captured handle — raises :class:`HandleStale` once the cache dropped the entry (like
-        ``replay``); the eager value (``first_out``) of an UNCAPTURED handle. After a failed :meth:`verify` the eager result is in ``first_out``."""
         if self._ent is None:
             return self.first_out
         return self._live_entry().static_out
@@ -1394,32 +1557,29 @@ class ReplayHandle:
         if not self.alive:
             with self.cache._lock:
                 self.cache.handle_stats["stale"] += 1
-            raise HandleStale(f"{self.cache.name}: the cache dropped this entry (resets={dict(self.cache.resets)}); call handle() again")
+            raise HandleStale(
+                f"{self.cache.name}: the cache dropped this entry "
+                f"(resets={dict(self.cache.resets)}); call handle() again"
+            )
         return self._ent
 
     def replay(self):
-        """``graph.replay()`` on the caller's current stream; returns :attr:`out`. No copies, no checking, no clone."""
         ent = self._live_entry()
         cache = self.cache
         if cache.on_replay is not None:
             cache.on_replay(ent.key)
         ent.graph.replay()
-        with cache._lock:                                           # counters only; the replay itself is the caller's stream business
+        with cache._lock:
             ent.replays += 1
             cache.stats_["replays"] += 1
             cache.handle_stats["replays"] += 1
         return ent.static_out
 
     def copy_in(self, *args, **kwargs) -> int:
-        """Copy new argument values into the static input buffers (same tree shape as the captured call; ``Held`` leaves are skipped) — for callers
-        that do not write :attr:`static_args` in place themselves. Returns the number of tensors copied."""
         ent = self._live_entry()
         return tree_copy_into(ent.static_args, args) + tree_copy_into(ent.static_kwargs, kwargs)
 
     def verify(self, fn: Callable, *args, **kwargs) -> bool:
-        """Eager ``fn`` on these arguments vs one RNG-neutral replay, bit-exact (the cache's periodic checking, on demand). True = identical (the
-        replay counted, the entry stays); False = the cache refused and dropped the entry by name (the handle is stale; ``on_fail`` decides whether the
-        cache disabled itself) — the eager result of this call is then in :attr:`first_out`."""
         ent = self._live_entry()
         cache = self.cache
         with cache._lock:

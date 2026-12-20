@@ -1,11 +1,5 @@
-"""mem.offload: the module imports without torch; the refusal catalogue closes both ways; the lever is a registry lever (mem.apply
-selects it, ctx.setting reads its settings from the kit's ctx.settings["host_park"], the census marks / skips land on the kit's
-record, undo closes it); with torch (CPU line, device="cpu"): the streamed line equals the whole-tensor path on the synthetic stack
-(torch.equal for GEMM-free ops, allclose + the measured equality recorded for GEMM-bearing ones), rows and cols, in place and to an
-out buffer, with and without leading batch dims; a rows-only op streamed by cols is detectably wrong; the resident line round-trips;
-module parking with hooks and with explicit residency; every refusal path by name; the gate; the record. CUDA tests (skipped without a
-device) prove pinning, the pitched column copies against the rowloop and against the reference, and the budget refusals with real
-pinned memory. Needs the core's ``opt_core.mem`` package (registry / record): on a tree without it the file skips by name."""
+"""Tests for the `host_park` offload optimization in opt_core.mem.offload."""
+
 import json
 import os
 import re
@@ -14,7 +8,7 @@ import sys
 
 import pytest
 
-pytest.importorskip("opt_core.mem.registry", reason="opt_core.mem (registry.py) is not on this tree")
+pytest.importorskip("opt_core.mem.registry", reason="opt_core.mem (registry.py) not found in this checkout")
 from opt_core import mem  # noqa: E402
 from opt_core.mem import offload as O  # noqa: E402
 
@@ -22,25 +16,44 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CORE_DIR = os.path.dirname(HERE)
 
 
-# ----------------------------------------------------------------------------------------------------------------- torch-free
 def test_import_needs_no_torch():
-    code = "import sys; import opt_core.mem.offload as m; assert 'torch' not in sys.modules, 'torch imported at module load'; print(m.LEVER)"
-    r = subprocess.run([sys.executable, "-c", code], cwd=CORE_DIR, capture_output=True, text=True, env={**os.environ, "PYTHONPATH": CORE_DIR})
+    code = (
+        "import sys; import opt_core.mem.offload as m; assert 'torch' not in sys.modules, 'torch imported at "
+        "module load'; print(m.LEVER)"
+    )
+    r = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=CORE_DIR,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": CORE_DIR},
+    )
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "host_park"
 
 
 def test_refusal_catalogue_closes_both_ways():
     src = open(O.__file__).read()
-    raised = set(re.findall(r'(?:_refuse|OffloadRefusal)\(\s*"([a-z_]+)"', src)) | set(re.findall(r'refuse\(LEVER,\s*"([a-z_]+)"', src))
-    assert raised == set(O.REFUSALS), {"raised_not_catalogued": raised - set(O.REFUSALS), "catalogued_not_raised": set(O.REFUSALS) - raised}
+    raised = set(re.findall(r'(?:_refuse|OffloadRefusal)\(\s*"([a-z_]+)"', src)) | set(
+        re.findall(r'refuse\(LEVER,\s*"([a-z_]+)"', src)
+    )
+    assert raised == set(O.REFUSALS), {
+        "raised_not_catalogued": raised - set(O.REFUSALS),
+        "catalogued_not_raised": set(O.REFUSALS) - raised,
+    }
 
 
 def test_settings_refusals_by_name():
-    for kw in [dict(pin_max_gb=0, min_tokens=0), dict(pin_max_gb=1, min_tokens=-1), dict(pin_max_gb=1, min_tokens=0, block=0),
-               dict(pin_max_gb=1, min_tokens=0, window=1), dict(pin_max_gb=1, min_tokens=0, cols="magic"),
-               dict(pin_max_gb=1, min_tokens=0, host_reserve_gb=-1), dict(pin_max_gb=1, min_tokens=0, device="tpu"),
-               dict(pin_max_gb=True, min_tokens=0)]:
+    for kw in [
+        dict(pin_max_gb=0, min_tokens=0),
+        dict(pin_max_gb=1, min_tokens=-1),
+        dict(pin_max_gb=1, min_tokens=0, block=0),
+        dict(pin_max_gb=1, min_tokens=0, window=1),
+        dict(pin_max_gb=1, min_tokens=0, cols="magic"),
+        dict(pin_max_gb=1, min_tokens=0, host_reserve_gb=-1),
+        dict(pin_max_gb=1, min_tokens=0, device="tpu"),
+        dict(pin_max_gb=True, min_tokens=0),
+    ]:
         with pytest.raises(O.OffloadRefusal) as ei:
             O.Settings(**kw)
         assert ei.value.name == "bad_setting"
@@ -49,40 +62,64 @@ def test_settings_refusals_by_name():
 
 
 def _ctx(environ=None, settings=None, hooks=None, **kw):
-    return mem.Ctx(prefix="ENG", tag="[eng]", environ=environ if environ is not None else {},
-                   settings={"host_park": settings} if settings is not None else {},
-                   hooks={"host_park": hooks if hooks is not None else {"device": "cpu"}}, **kw)
+    return mem.Ctx(
+        prefix="ENG",
+        tag="[eng]",
+        environ=environ if environ is not None else {},
+        settings={"host_park": settings} if settings is not None else {},
+        hooks={"host_park": hooks if hooks is not None else {"device": "cpu"}},
+        **kw,
+    )
 
 
 def test_registered_on_the_core_registry():
     lv = mem.LEVERS["host_park"]
-    assert lv.family == "offload" and lv.exact == "measured" and lv.settings == O.SETTINGS and lv.module == "opt_core.mem.offload"
+    assert (
+        lv.family == "offload"
+        and lv.exact == "measured"
+        and lv.settings == O.SETTINGS
+        and lv.module == "opt_core.mem.offload"
+    )
     assert set(lv.preconditions) == set(O.REFUSALS)
     assert mem.discover()["loaded"].count("offload") == 1 and "host_park" in mem.names("offload")
     assert mem.setting_ref("host_park", "pin_max_gb") == "ctx.settings['host_park']['pin_max_gb']"
 
 
 def test_settings_from_ctx_core_grammar():
-    env = {"ENG_BIG_HOST_PARK_PIN_MAX_GB": "99", "ENG_BIG_HOST_PARK_COLS": "magic", "ENG_BIG_HOST_PARK_BLOCK": "0"}    # never read: no effect
-    s = O.Settings.from_ctx(_ctx(env, settings={"pin_max_gb": "12", "min_tokens": 1500, "cols": "rowloop", "block": "128"}))
-    assert (s.pin_max_gb, s.min_tokens, s.cols, s.block, s.window, s.device) == (12.0, 1500, "rowloop", 128, 2, "cpu")   # the kit's values; strings cast
+    # Settings come from ctx.settings, so these variables are ignored.
+    env = {"ENG_BIG_HOST_PARK_PIN_MAX_GB": "99", "ENG_BIG_HOST_PARK_COLS": "magic", "ENG_BIG_HOST_PARK_BLOCK": "0"}
+    s = O.Settings.from_ctx(
+        _ctx(env, settings={"pin_max_gb": "12", "min_tokens": 1500, "cols": "rowloop", "block": "128"})
+    )
+    assert (s.pin_max_gb, s.min_tokens, s.cols, s.block, s.window, s.device) == (12.0, 1500, "rowloop", 128, 2, "cpu")
     with pytest.raises(mem.RefusalError) as ei:
         O.Settings.from_ctx(_ctx({}, settings={"min_tokens": 1, "pin_max_gb": "twelve"}))
     assert ei.value.refusal.lever == "host_park" and ei.value.refusal.precondition == "settings.host_park.pin_max_gb"
     with pytest.raises(O.OffloadRefusal) as ei:
         O.Settings.from_ctx(_ctx({}))
     assert ei.value.name == "bad_setting" and ei.value.details["missing"] == ["pin_max_gb", "min_tokens"]
-    assert ei.value.details["settings"] == ["ctx.settings['host_park']['pin_max_gb']", "ctx.settings['host_park']['min_tokens']"]
+    assert ei.value.details["settings"] == [
+        "ctx.settings['host_park']['pin_max_gb']",
+        "ctx.settings['host_park']['min_tokens']",
+    ]
     assert isinstance(ei.value, mem.RefusalError) and ei.value.refusal.precondition == "bad_setting"
     sel = mem.selection(("host_park",), switches={"host_park": True})
-    assert sel.levers == ("host_park",) and sel.refusals == []                       # on for a line lever: nothing to add, no refusal
+    assert sel.levers == ("host_park",) and sel.refusals == []
 
 
 def test_mem_apply_census_and_undo():
     ctx = _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": 4, "block": "3"})
     rec = mem.apply(("host_park",), ctx, base="exact")
-    assert rec.mode_line() == "big:host_park" and rec.applied[0].settings["block"] == 3 and rec.applied[0].settings["device"] == "cpu"
-    assert {(x["key"], x["source"]) for x in rec.settings} >= {("block", "ctx.settings"), ("pin_max_gb", "ctx.settings"), ("window", "default")}
+    assert (
+        rec.mode_line() == "big:host_park"
+        and rec.applied[0].settings["block"] == 3
+        and rec.applied[0].settings["device"] == "cpu"
+    )
+    assert {(x["key"], x["source"]) for x in rec.settings} >= {
+        ("block", "ctx.settings"),
+        ("pin_max_gb", "ctx.settings"),
+        ("window", "default"),
+    }
     assert rec.preconditions[-1]["ok"] is True and set(rec.preconditions[-1]["checked"]) == set(O.REFUSALS)
     park = O.park_of(ctx)
     assert park.ctx is ctx and park.record()["ctx"] is True
@@ -106,23 +143,39 @@ def test_mem_apply_census_and_undo():
 
 
 def test_mem_apply_refusals_by_name():
-    rec = mem.apply(("host_park",), _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": 4}, graphs=True), base="exact", strict=False)
+    rec = mem.apply(
+        ("host_park",), _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": 4}, graphs=True), base="exact", strict=False
+    )
     assert [r.precondition for r in rec.refused] == ["graphs"] and rec.applied == []
-    rec = mem.apply(("host_park",), _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": "many"}), base="exact", strict=False)
+    rec = mem.apply(
+        ("host_park",), _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": "many"}), base="exact", strict=False
+    )
     assert rec.refused[0].precondition == "settings.host_park.min_tokens"
     rec = mem.apply(("host_park",), _ctx({}), base="exact", strict=False)
     assert rec.refused[0].precondition == "bad_setting"
     with pytest.raises(mem.Refused):
         mem.apply(("host_park",), _ctx({}), base="exact")
-    rec = mem.apply(("host_park",), _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": 4}), base="exact", switches={"host_park": False})
-    assert rec.mode_line() == "big:" and rec.applied == []           # switched off by the kit: named, nothing applied
-    rec = mem.apply(("host_park",), _ctx({"ENG_BIG_HOST_PARK": "0"}, settings={"pin_max_gb": 1.0, "min_tokens": 4}), base="exact")
-    assert rec.mode_line() == "big:host_park"                        # the former switch VARIABLE has no effect
+    rec = mem.apply(
+        ("host_park",),
+        _ctx({}, settings={"pin_max_gb": 1.0, "min_tokens": 4}),
+        base="exact",
+        switches={"host_park": False},
+    )
+    assert rec.mode_line() == "big:" and rec.applied == []
+    rec = mem.apply(
+        ("host_park",), _ctx({"ENG_BIG_HOST_PARK": "0"}, settings={"pin_max_gb": 1.0, "min_tokens": 4}), base="exact"
+    )
+    assert rec.mode_line() == "big:host_park"
 
 
 def test_describe_and_refusal_forms():
     d = O.describe()
-    assert d["name"] == "host_park" and d["family"] == "offload" and d["lines"]["resident"]["exact"] == "bitwise" and "streamed" in d["lines"]
+    assert (
+        d["name"] == "host_park"
+        and d["family"] == "offload"
+        and d["lines"]["resident"]["exact"] == "bitwise"
+        and "streamed" in d["lines"]
+    )
     assert d["refusals"] == sorted(O.REFUSALS) and d["exact_labels"] == ["bitwise", "band", "measured"]
     r = O.OffloadRefusal("not_parked", "x is not parked", name="x")
     assert isinstance(r, mem.RefusalError) and r.refusal.lever == "host_park" and r.refusal.precondition == "not_parked"
@@ -155,24 +208,25 @@ def test_cudart_error_by_name(monkeypatch):
     class Lib:
         def cudaMemcpy2DAsync(self, *a):
             return 11
+
     monkeypatch.setattr(O, "_CUDART", {"lib": Lib(), "path": "fake", "tried": True})
     with pytest.raises(O.OffloadRefusal) as ei:
         O.memcpy2d_async(0, 0, 0, 0, 0, 0, 1, 0)
     assert ei.value.name == "cudart_error" and ei.value.details["cudaError"] == 11
 
 
-# ----------------------------------------------------------------------------------------------------------------- torch (CPU line)
 torch = pytest.importorskip("torch")
 if torch is not None:
     sys.path.insert(0, HERE)
-    import offload_harness as S  # noqa: E402  (the launcher over tests/synthetic_pair.py — the chunking stack)
+    import offload_harness as S  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def _inference_only():
-    """The lever is inference-only (``grad_enabled`` refuses a streamed call under grad mode): every test runs under no_grad."""
+    """Run every test under no_grad, since streaming rejects grad mode."""
     with torch.no_grad():
         yield
+
 
 CPU = dict(pin_max_gb=1.0, min_tokens=0, block=5, window=2, device="cpu")
 
@@ -201,7 +255,7 @@ def test_stream_scale_shift_bitwise(lead, dim, block, window):
     out = p.park_like("out", z.shape, z.dtype)
     r = O.stream_blocks(lambda b, a, e: m(b), zt, dim, block, window, out=out, exact="bitwise", reason="GEMM-free")
     assert r is out and torch.equal(out.host, ref)
-    assert torch.equal(zt.host, z)                     # the input is untouched with an out buffer
+    assert torch.equal(zt.host, z)
     r2 = p.stream_blocks(lambda b, a, e: m(b), "z", dim, exact="bitwise", reason="in place")
     assert r2 is zt and torch.equal(zt.host, ref)
     rec = p.record()
@@ -221,7 +275,7 @@ def test_stream_transition_allclose_and_equality_recorded(dim, record_property):
     assert torch.allclose(zt.host, ref, rtol=1e-5, atol=1e-6)
     ev = [e for e in p.record()["events"] if e["event"] == "stream"][0]
     assert ev["exact"] == "measured"
-    eq = bool(torch.equal(zt.host, ref))                                     # measured on this CPU/torch, recorded, never assumed
+    eq = bool(torch.equal(zt.host, ref))
     record_property(f"transition_streamed_{dim}_bitwise_cpu", eq)
     record_property(f"transition_streamed_{dim}_max_abs_diff_cpu", float((zt.host - ref).abs().max()))
 
@@ -256,7 +310,7 @@ def test_synth_stack_offloaded_equals_reference():
     rec = p.record()
     assert rec["mode_ran"] == "resident:tensor+resident:module+streamed" and rec["refusals"] == []
     assert set(rec["parked"]) == {"z", "z_init", "tmp"} and "head" in rec["parked_modules"]
-    assert all(str(pp.device) == "cpu" for pp in stack.head.parameters())    # parked between calls
+    assert all(str(pp.device) == "cpu" for pp in stack.head.parameters())
     p.close()
     assert rec["closed"] is False and p.record()["closed"] is True and p.record()["pinned_now_gb"] == 0.0
     json.dumps(p.record())
@@ -284,7 +338,9 @@ def test_rows_cols_accessors_and_put():
     assert torch.equal(zt.rows(2, 5), z[:, 2:5]) and torch.equal(zt.cols(1, 4), z[:, :, 1:4])
     zt.put_rows(0, 2, torch.zeros(2, 2, 7, 3))
     zt.put_cols(6, 7, torch.ones(2, 7, 1, 3))
-    exp = z.clone(); exp[:, 0:2] = 0; exp[:, :, 6:7] = 1
+    exp = z.clone()
+    exp[:, 0:2] = 0
+    exp[:, :, 6:7] = 1
     assert torch.equal(zt.host, exp)
     assert torch.equal(zt.to_device(), exp)
     zt.put(exp * 3)
@@ -298,8 +354,10 @@ def test_park_module_with_hooks_and_explicit_residency():
     ref = m(x)
     p = cpu_park()
     mp = p.park_module(m, "head")
-    assert all(id(t) == id(h) for (_, t, h) in mp.entries) or all(t.data.data_ptr() == h.data_ptr() for (_, t, h) in mp.entries)
-    assert torch.equal(m(x), ref)                       # hooks bring the weights in for the call
+    assert all(id(t) == id(h) for (_, t, h) in mp.entries) or all(
+        t.data.data_ptr() == h.data_ptr() for (_, t, h) in mp.entries
+    )
+    assert torch.equal(m(x), ref)
     assert mp._dev == [] and all(t.data.data_ptr() == h.data_ptr() for (_, t, h) in mp.entries)
     with mp.resident():
         assert torch.equal(m(x), ref)
@@ -314,7 +372,7 @@ def test_park_module_with_hooks_and_explicit_residency():
 
 
 def test_refusals_by_name_on_the_cpu_line():
-    p = cpu_park(pin_max_gb=1e-7)          # 107 bytes: below one 6x6x4 fp32 tensor
+    p = cpu_park(pin_max_gb=1e-7)  # About 107 bytes, less than one 6x6x4 fp32 tensor.
     z = pair((6, 6, 4))
     with pytest.raises(O.OffloadRefusal) as ei:
         p.park("z", z)
@@ -400,9 +458,13 @@ def test_host_ram_refusals_through_the_pool(monkeypatch):
     pool.pin = True
     monkeypatch.setattr(O, "host_mem_available_bytes", lambda meminfo="/proc/meminfo": 2 * (1 << 30))
     with pytest.raises(O.OffloadRefusal) as ei:
-        pool.alloc((1 << 28, 2), torch.float32, "big")      # 2 GiB + 1 GiB reserve > 2 GiB avail
+        pool.alloc((1 << 28, 2), torch.float32, "big")  # 2 GiB plus 1 GiB reserve exceeds 2 GiB available.
     assert ei.value.name == "host_ram_insufficient"
-    monkeypatch.setattr(O, "host_mem_available_bytes", lambda meminfo="/proc/meminfo": (_ for _ in ()).throw(O.OffloadRefusal("host_ram_unknown", "x")))
+    monkeypatch.setattr(
+        O,
+        "host_mem_available_bytes",
+        lambda meminfo="/proc/meminfo": (_ for _ in ()).throw(O.OffloadRefusal("host_ram_unknown", "x")),
+    )
     with pytest.raises(O.OffloadRefusal) as ei:
         pool.alloc((4,), torch.float32, "small")
     assert ei.value.name == "host_ram_unknown"
@@ -412,6 +474,7 @@ def test_host_ram_refusals_through_the_pool(monkeypatch):
         if k.get("pin_memory"):
             raise RuntimeError("CUDA error: OS call failed or operation not supported on this OS")
         return torch.zeros(1)
+
     monkeypatch.setattr(torch, "empty", fail_pin)
     with pytest.raises(O.OffloadRefusal) as ei:
         pool.alloc((4,), torch.float32, "pinned")
@@ -431,13 +494,15 @@ def test_gate_and_record():
     p.park_module(S.ParamBank(2, 4), "m")
     assert p.record()["mode_ran"] == "resident:tensor+resident:module"
     rec = p.record()
-    for k in ("lever", "family", "settings", "mode_ran", "lines_ran", "gate_crossed", "checks", "events", "refusals", "pinned_peak_gb", "pinned_now_gb", "h2d_gb", "d2h_gb", "cudart", "parked", "parked_modules", "closed"):
+    for k in (
+        "lever", "family", "settings", "mode_ran", "lines_ran", "gate_crossed", "checks", "events", "refusals",
+        "pinned_peak_gb", "pinned_now_gb", "h2d_gb", "d2h_gb", "cudart", "parked", "parked_modules", "closed",
+    ):
         assert k in rec
     assert rec["checks"][0]["check"] == "cpu_line" and rec["pinned"] is False
     json.dumps(rec)
 
 
-# ----------------------------------------------------------------------------------------------------------------- CUDA
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="no cuda device")
 
 
@@ -456,7 +521,8 @@ def test_cuda_pinned_and_pitched_cols_equal_reference_and_rowloop():
         assert torch.equal(g, z[:, :, 3:9])
         zt.put_cols(0, 5, torch.full((2, n, 5, c), 7.0, device="cuda"))
         torch.cuda.synchronize()
-        exp = z.clone(); exp[:, :, 0:5] = 7.0
+        exp = z.clone()
+        exp[:, :, 0:5] = 7.0
         assert torch.equal(zt.host.cuda(), exp)
         m = S.ScaleShift(c).cuda()
         ref = m(exp)
@@ -464,9 +530,9 @@ def test_cuda_pinned_and_pitched_cols_equal_reference_and_rowloop():
         assert torch.equal(zt.host.cuda(), ref)
         if cols == "pitched":
             with pytest.raises(O.OffloadRefusal) as ei:
-                zt.put_cols(0, 5, torch.zeros(2, n, c, 5, device="cuda").transpose(2, 3))     # strided source: named, never a temporary
+                zt.put_cols(0, 5, torch.zeros(2, n, c, 5, device="cuda").transpose(2, 3))
             assert ei.value.name == "layout_unsupported"
-        p.release("z")                                                               # quiesces both streams before the free
+        p.release("z")
         assert p.pool.bytes_now == 0
         p.close()
 
@@ -487,7 +553,12 @@ def test_cuda_synth_stack_streams_equal_reference():
     got = p.get(name).host.cuda()
     assert torch.allclose(got, ref, rtol=1e-5, atol=1e-6)
     rec = p.record()
-    assert rec["mode_ran"] == "resident:tensor+resident:module+streamed" and rec["refusals"] == [] and rec["pinned"] and rec["cudart"]
+    assert (
+        rec["mode_ran"] == "resident:tensor+resident:module+streamed"
+        and rec["refusals"] == []
+        and rec["pinned"]
+        and rec["cudart"]
+    )
     p.close()
 
 
@@ -514,10 +585,8 @@ def test_cuda_pin_budget_refusal_with_real_pinning():
     assert ei.value.name == "pin_budget_exceeded" and p.pool.bytes_now == 0
 
 
-# ----------------------------------------------------------------------------------------------------------------- the ONE pinned pool
 def test_the_lever_pool_is_the_package_pool_and_words_its_refusals():
-    """``offload.PinPool`` is the package's one pinned host-buffer pool (``mem.torch_hostpair.PinPool``) bound to the lever's settings;
-    the MemAvailable reader is the package's one reader, re-worded as this lever's ``host_ram_unknown``."""
+    """Check that offload reuses torch_hostpair's pinned pool and MemAvailable reader."""
     from opt_core.mem import torch_hostpair as H
 
     assert issubclass(O.PinPool, H.PinPool) and O.GiB == H.GiB == 1 << 30
@@ -533,35 +602,53 @@ def test_the_lever_pool_is_the_package_pool_and_words_its_refusals():
 def test_one_pool_budget_release_pageable_policy_and_kinds(monkeypatch):
     from opt_core.mem import torch_hostpair as H
 
-    pool = H.PinPool(1 << 20, pin=False, lever="t")                       # the CPU line: plain host tensors, budget enforced
-    a = pool.alloc((256, 512), torch.float32, "a")                        # 512 KiB
-    b = pool.alloc((256, 512), torch.float32, "b")                        # 1 MiB total == budget
+    pool = H.PinPool(1 << 20, pin=False, lever="t")
+    a = pool.alloc((256, 512), torch.float32, "a")
+    b = pool.alloc((256, 512), torch.float32, "b")  # 1 MiB total, equal to the budget.
     assert tuple(a.shape) == (256, 512) and pool.bytes_now == 1 << 20 and pool.n_alloc == 2 and not a.is_pinned()
     with pytest.raises(H.PinRefused) as ei:
         pool.alloc((1,), torch.float32, "c")
-    assert ei.value.kind == "pin_budget_exceeded" and ei.value.details["tag"] == "c" and pool.bytes_now == 1 << 20 and isinstance(ei.value, mem.MemLeverRefused)
+    assert (
+        ei.value.kind == "pin_budget_exceeded"
+        and ei.value.details["tag"] == "c"
+        and pool.bytes_now == 1 << 20
+        and isinstance(ei.value, mem.MemLeverRefused)
+    )
     pool.release(a)
     assert pool.bytes_now == 1 << 19 and pool.bytes_peak == 1 << 20
-    pool.release(a)                                                       # releasing twice / a foreign tensor changes nothing
+    pool.release(a)
     pool.release(torch.zeros(3))
     assert pool.bytes_now == 1 << 19
-    staging = H.PinPool(4096, pin=False, pageable=True, lever="w")        # the writer's policy: a refused request is a COUNTED pageable buffer
-    p1 = staging.alloc((2048,), torch.float32, "big")                     # 8 KiB > 4 KiB budget
+    # With pageable=True, over-budget requests fall back to counted pageable buffers.
+    staging = H.PinPool(4096, pin=False, pageable=True, lever="w")
+    p1 = staging.alloc((2048,), torch.float32, "big")
     p2 = staging.alloc((2048,), torch.float32, "big2")
-    assert tuple(p1.shape) == (2048,) and staging.n_pageable == 2 and [e["kind"] for e in staging.events] == ["pin_budget_exceeded"] and staging.bytes_now == 0
-    assert staging.alloc_counted((8,), torch.float32, "fits")[1] is None and staging.alloc_counted((2048,), torch.float32, "big3")[1] == "pin_budget_exceeded"
-    # the pinned path (pin=True) with the host-RAM check and the page-lock, driven through fakes: every refusal returns its reservation
+    assert (
+        tuple(p1.shape) == (2048,)
+        and staging.n_pageable == 2
+        and [e["kind"] for e in staging.events] == ["pin_budget_exceeded"]
+        and staging.bytes_now == 0
+    )
+    assert (
+        staging.alloc_counted((8,), torch.float32, "fits")[1] is None
+        and staging.alloc_counted((2048,), torch.float32, "big3")[1] == "pin_budget_exceeded"
+    )
     avail = {"v": 64 << 30}
 
     def fake_avail():
         if avail["v"] is None:
             raise H.PinRefused("p", "host_ram_unknown", "no meminfo here")
         return avail["v"]
+
     pinned = H.PinPool(100 << 30, reserve_bytes=1 << 30, pin=True, lever="p", avail=fake_avail)
     avail["v"] = 2 << 30
     with pytest.raises(H.PinRefused) as ei:
-        pinned.alloc((1 << 28, 2), torch.float32, "big")                  # 2 GiB + 1 GiB reserve > 2 GiB available
-    assert ei.value.kind == "host_ram_insufficient" and ei.value.details["host_reserve_gb"] == 1.0 and pinned.bytes_now == 0
+        pinned.alloc((1 << 28, 2), torch.float32, "big")  # 2 GiB plus 1 GiB reserve exceeds 2 GiB available.
+    assert (
+        ei.value.kind == "host_ram_insufficient"
+        and ei.value.details["host_reserve_gb"] == 1.0
+        and pinned.bytes_now == 0
+    )
     avail["v"] = None
     with pytest.raises(H.PinRefused) as ei:
         pinned.alloc((4,), torch.float32, "small")
@@ -573,11 +660,12 @@ def test_one_pool_budget_release_pageable_policy_and_kinds(monkeypatch):
         if k.get("pin_memory"):
             raise RuntimeError("CUDA error: OS call failed or operation not supported on this OS")
         return real_empty(*a, **k)
+
     monkeypatch.setattr(torch, "empty", fail_pin)
     with pytest.raises(H.PinRefused) as ei:
         pinned.alloc((4,), torch.float32, "pinned")
     assert ei.value.kind == "pin_alloc_failed" and pinned.bytes_now == 0 and pinned.n_alloc == 0
-    per_call = pinned.alloc((4,), torch.float32, "plain", pin=False)      # a per-call pin=False request skips the RAM check and the page-lock
+    per_call = pinned.alloc((4,), torch.float32, "plain", pin=False)
     assert tuple(per_call.shape) == (4,) and pinned.bytes_now == 16
 
 
@@ -587,10 +675,16 @@ def test_pinnedpool_alias_is_a_keyed_cache_over_the_one_pool():
     led = mem.Ledger()
     pp = H.PinnedPool(lever="hp", ledger=led)
     assert isinstance(pp.pool, H.PinPool) and pp.pool.max_bytes is None
-    v = pp.get((2, 3), torch.float32, pin=True)                           # no CUDA on this box: a plain buffer, pinned=False recorded
-    w = pp.get((3, 2), torch.float32, pin=True)                           # same (numel, dtype) key: the SAME buffer, another view
+    v = pp.get((2, 3), torch.float32, pin=True)
+    w = pp.get((3, 2), torch.float32, pin=True)  # Same (numel, dtype) key, so the buffer is reused with a new shape.
     if not torch.cuda.is_available():
         assert not pp.is_pinned((2, 3), torch.float32) and led.get("host_pageable_bytes") == 24
-    assert tuple(v.shape) == (2, 3) and tuple(w.shape) == (3, 2) and v.data_ptr() == w.data_ptr() and pp.bytes() == 24 and pp.pool.n_alloc == 1
+    assert (
+        tuple(v.shape) == (2, 3)
+        and tuple(w.shape) == (3, 2)
+        and v.data_ptr() == w.data_ptr()
+        and pp.bytes() == 24
+        and pp.pool.n_alloc == 1
+    )
     pp.drop()
     assert pp.bytes() == 0 and pp.pool.bytes_now == 0

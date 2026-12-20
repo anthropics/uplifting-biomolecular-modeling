@@ -1,33 +1,10 @@
-"""Step-invariant hoisting: compute once per item what a step loop would recompute every step (the 'const memo').
+"""Avoid redundant computation in sampling and recycling loops.
 
-Contract. A diffusion sampler (or a recycle loop) calls the same sub-computations every step on inputs that do not change across steps
-— pair-bias projections of the trunk pair representation, attention masks of a fixed layout, conditioning terms of a fixed noise
-schedule. :class:`ConstMemo` returns the value computed on the FIRST call and the same tensor object on every later call whose keyed
-inputs are the SAME objects, unmutated: an entry is keyed by the equality of its source tensors (held by weak reference — a freed source
-evicts its entries, so an address re-used by a new tensor is never a hit) plus their in-place version counters (a source mutated in place
-since the entry was made is a miss, by name) plus the adapter's ``extra`` (flags, the id of the module whose weights the computation reads).
-:meth:`ConstMemo.value` is the explicit-key form (``value(name, key, compute)``: recompute when the adapter's invalidation key
-changes) and :meth:`ConstMemo.rollout` the roll-out scope (entering with a new key drops everything: 'compute once per roll-out, reuse per
-step'). Exact by construction when ``compute`` is a pure function of the keyed sources and of ``extra``: the memo hands back the very tensor the
-first call produced. What the equality form cannot see — writes that do not bump the version counter (a graph replay into a static buffer, ``.data``/``out=``
-writes), so sources must never be a graph's static buffers, and inference-mode tensors, which have no counter at all and are refused by
-name (``refused_inference``: computed inline) — it holds by measurement instead: ``verify_every=k`` (recommended > 0 on tested lines) recomputes every k-th hit and demands
-bit-exact equality (:class:`MemoStale` under ``strict``; the memo disables itself by name otherwise — ``stale`` in the evidence line).
-Inside a CUDA-graph capture or its warm-up (:func:`opt_core.capture.graphs` sets the flag; ``torch.cuda.is_current_stream_capturing()``
-is checked too) the memo is BYPASSED — the value is computed inline and nothing is stored — so a captured graph never reads memo memory
-and the memo never holds graph-pool memory. :meth:`ConstMemo.new_item` drops everything (values never outlive the item that made them);
-``max_entries`` bounds the table (LRU). Evidence: :meth:`ConstMemo.evidence_fields` / :meth:`ConstMemo.evidence_line` — ``LEVER name=<name> state=on impl=const_memo
-memo=<active|computed|idle> hits= misses= bypassed= stale= entries= mib=``; "active" reads ``hits>0``.
-
-:class:`RowDedup` is the row-axis companion (strategy ``F7.row_dedup``): a statement a sampler evaluates on ``n`` rows that are COPIES of one row
-(a conditioning path on a trunk tensor repeated ``B`` times, a noise-level embedding shared by every sample of a step) is evaluated on ONE row and
-expanded back — after an exact on-device uniformity read of the inputs; rows that are not uniform run the caller's statement on every row and
-are COUNTED by name (``fallback_by=nonuniform:n``), never served silently. It changes the row count (the GEMM ``M``) of the statement, nothing per
-element: bit-exact to the ``n``-row statement exactly when the kernels involved are row-invariant at that shape — a per-engine fact the kit's
-equality leg proves (``verify_every`` recomputes the full statement and demands equality), so a kit's mode table names the class (``fast`` unless proven).
-
-Standard library at import; torch is touched only through the tensors the caller hands in (Python 3.8 floor).
+`ConstMemo` tracks its source tensors by identity and version counter. It cannot detect writes that
+bypass the counter, such as CUDA graph replays, so never use a graph's static buffer as a source.
+The cache is not used during graph capture or warm-up.
 """
+
 from __future__ import annotations
 
 import sys
@@ -42,12 +19,12 @@ _CAPTURING = threading.local()
 
 
 def set_capturing(flag: bool) -> None:
-    """Mark the current thread as inside a graph warm-up/capture (memo bypass). :class:`opt_core.capture.graphs.GraphCache` calls it."""
+    """Mark this thread as entering or leaving a CUDA graph capture or warm-up."""
     _CAPTURING.depth = max(0, getattr(_CAPTURING, "depth", 0) + (1 if flag else -1))
 
 
 def capturing() -> bool:
-    """True inside a graph warm-up/capture on this thread, or when torch reports the current stream capturing."""
+    """Return True while this thread is capturing or warming up a CUDA graph."""
     if getattr(_CAPTURING, "depth", 0) > 0:
         return True
     torch = sys.modules.get("torch")
@@ -58,7 +35,7 @@ def capturing() -> bool:
 
 
 class MemoStale(RuntimeError):
-    """A checked hit recomputed to a different value: ``compute`` reads state the key does not cover (the adapter must key it or not hoist it)."""
+    """Raised when a cached value differs from a fresh recomputation."""
 
 
 def _is_tensor(x) -> bool:
@@ -67,12 +44,21 @@ def _is_tensor(x) -> bool:
 
 
 class ConstMemo:
-    """The const memo of ONE hoisted computation site (module contract). ``get(sources, compute, extra=None)``: ``sources`` is a tensor or a
-    sequence of tensors the value depends on; ``compute()`` produces the value (any object; tensors or trees of tensors typically); ``extra``
-    is hashable adapter state folded into the key."""
+    """Cache the value of one hoisted computation, keyed by its source tensors.
 
-    def __init__(self, name: str, *, max_entries: int = 64, verify_every: int = 0, strict: bool = True,
-                 log: Optional[Callable[[str], None]] = None, verbose: bool = False):
+    `compute` must depend only on the sources and `extra`, or hits return stale values.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        max_entries: int = 64,
+        verify_every: int = 0,
+        strict: bool = True,
+        log: Optional[Callable[[str], None]] = None,
+        verbose: bool = False,
+    ):
         self.name = str(name)
         self.max_entries = max(1, int(max_entries))
         self.verify_every = max(0, int(verify_every))
@@ -80,11 +66,22 @@ class ConstMemo:
         self._log = log
         self.verbose = bool(verbose)
         self._lock = threading.RLock()
-        self._table: "OrderedDict[Any, tuple]" = OrderedDict()      # key -> (weakrefs, versions, value, nbytes)
-        self._values: dict = {}                                       # name -> (explicit key, value, nbytes)
+        self._table: "OrderedDict[Any, tuple]" = OrderedDict()  # key -> (weakrefs, versions, value, nbytes)
+        self._values: dict = {}  # name -> (explicit key, value, nbytes)
         self._rollout_key = None
         self._disabled: Optional[str] = None
-        self.stats_ = {"hits": 0, "misses": 0, "bypassed": 0, "stale": 0, "verified": 0, "evictions": 0, "items": 0, "rollouts": 0, "refused_inference": 0, "disabled_calls": 0}
+        self.stats_ = {
+            "hits": 0,
+            "misses": 0,
+            "bypassed": 0,
+            "stale": 0,
+            "verified": 0,
+            "evictions": 0,
+            "items": 0,
+            "rollouts": 0,
+            "refused_inference": 0,
+            "disabled_calls": 0,
+        }
 
     def _say(self, line: str) -> None:
         text = f"[opt_core.hoist:{self.name}] {line}"
@@ -117,12 +114,12 @@ class ConstMemo:
         with self._lock:
             if self._disabled is None:
                 self._disabled = str(reason)
-                self._say(f"DISABLED: {reason} -> every later call computes inline")
+                self._say(f"DISABLED: {reason}. Later calls compute the value without the cache.")
                 self._table.clear()
                 self._values.clear()
 
     def new_item(self) -> None:
-        """Item boundary: every entry dropped (hoisted values never outlive the item that made them)."""
+        """Clear all cached values before a new item."""
         with self._lock:
             self.stats_["items"] += 1
             self._table.clear()
@@ -132,8 +129,7 @@ class ConstMemo:
     reset = new_item
 
     def rollout(self, key):
-        """Context manager of one roll-out (one ``sample()`` / one trajectory): entering with a ``key`` different from the current roll-out's drops
-        every entry first (explicit invalidation); leaving keeps the entries until the next different key or :meth:`new_item`."""
+        """Return a context manager that clears entries when the roll-out key changes."""
         memo = self
 
         class _Scope:
@@ -148,12 +144,11 @@ class ConstMemo:
 
             def __exit__(self_inner, *exc):
                 return False
+
         return _Scope()
 
     def value(self, name: str, key, compute: Callable[[], Any]):
-        """Explicit-key form: the value called ``name`` for invalidation key ``key`` (anything hashable the adapter derives from the roll-out:
-        a step-independent conditioning id, ``(id(z_trunk), z_trunk._version)``, a chunk index). A different key for the same name recomputes;
-        inside a capture the value is computed inline and not stored (same bypass rule as :meth:`get`)."""
+        """Return the value cached under `name`, recomputing it when `key` changes."""
         with self._lock:
             if self._disabled is not None:
                 self.stats_["disabled_calls"] += 1
@@ -173,7 +168,7 @@ class ConstMemo:
             return v
 
     def get(self, sources, compute: Callable[[], Any], extra=None):
-        """The hoisted value for ``(sources, extra)``: computed now (miss, bypass) or the first call's object (hit)."""
+        """Return the cached value for `(sources, extra)`, computing it on a miss."""
         with self._lock:
             if self._disabled is not None:
                 self.stats_["disabled_calls"] += 1
@@ -185,9 +180,13 @@ class ConstMemo:
             if not srcs or not all(_is_tensor(t) for t in srcs):
                 raise TypeError(f"{self.name}: sources must be one or more tensors (the objects the value depends on)")
             if any(getattr(t, "is_inference", lambda: False)() for t in srcs):
-                self.stats_["refused_inference"] += 1                # inference-mode tensors carry no version counter: in-place mutation would be invisible
+                # Inference tensors have no version counter, so mutations would go unseen.
+                self.stats_["refused_inference"] += 1
                 if self.stats_["refused_inference"] == 1:
-                    self._say("source is an inference-mode tensor (no version counter): value computed inline, never memoised — use value(name, key, ...) with an explicit key")
+                    self._say(
+                        "source is an inference-mode tensor (no version counter), so the value is not cached. Use "
+                        "value(name, key, ...) with an explicit key instead."
+                    )
                 return compute()
             key = self._key(srcs, extra)
             versions = tuple(int(t._version) for t in srcs)
@@ -201,7 +200,7 @@ class ConstMemo:
                     if self.verify_every and self.stats_["hits"] % self.verify_every == 0:
                         self._verify(key, value, compute)
                     return value
-                del self._table[key]                                  # same address, different or mutated tensor: a miss by name
+                del self._table[key]  # Source was replaced by a new tensor or mutated in place.
                 if self.verbose:
                     self._say(f"miss (source {'mutated in place' if alive else 'replaced'}) key={str(key)[:120]}")
             value = compute()
@@ -215,22 +214,30 @@ class ConstMemo:
 
     def _verify(self, key, value, compute) -> None:
         from .graphs import bitwise_equal, max_abs_diff  # noqa: PLC0415
+
         fresh = compute()
         self.stats_["verified"] += 1
         if bitwise_equal(value, fresh):
             return
         self.stats_["stale"] += 1
-        msg = f"hoisted value differs from a fresh computation (max_abs_diff={max_abs_diff(value, fresh)}) key={str(key)[:120]} — compute() reads state outside the key"
+        msg = (
+            f"cached value differs from a fresh computation (max_abs_diff={max_abs_diff(value, fresh)}, "
+            f"key={str(key)[:120]}): compute() reads state that is not part of the key"
+        )
         if self.strict:
             raise MemoStale(f"{self.name}: {msg}")
         self.disable("stale: " + msg)
 
-    # ------------------------------------------------------------------------------------------------------------- census
     def stats(self) -> dict:
         with self._lock:
             d = dict(self.stats_)
-            d.update(name=self.name, entries=len(self._table) + len(self._values), bytes=sum(e[3] for e in self._table.values()) + sum(e[2] for e in self._values.values()),
-                     disabled=self._disabled, state=self.state())
+            d.update(
+                name=self.name,
+                entries=len(self._table) + len(self._values),
+                bytes=sum(e[3] for e in self._table.values()) + sum(e[2] for e in self._values.values()),
+                disabled=self._disabled,
+                state=self.state(),
+            )
             return d
 
     def state(self) -> str:
@@ -244,18 +251,43 @@ class ConstMemo:
 
     def evidence_fields(self) -> List[Tuple[str, Any]]:
         s = self.stats_
-        return [("lever", self.name), ("state", self.state()), ("hits", s["hits"]), ("misses", s["misses"]), ("bypassed", s["bypassed"]),
-                ("stale", s["stale"]), ("verified", s["verified"]), ("refused_inference", s["refused_inference"]), ("entries", len(self._table) + len(self._values)), ("items", s["items"]), ("rollouts", s["rollouts"]),
-                ("mib", int((sum(e[3] for e in self._table.values()) + sum(e[2] for e in self._values.values())) / 2 ** 20)), ("strict", int(self.strict))]
+        return [
+            ("lever", self.name),
+            ("state", self.state()),
+            ("hits", s["hits"]),
+            ("misses", s["misses"]),
+            ("bypassed", s["bypassed"]),
+            ("stale", s["stale"]),
+            ("verified", s["verified"]),
+            ("refused_inference", s["refused_inference"]),
+            ("entries", len(self._table) + len(self._values)),
+            ("items", s["items"]),
+            ("rollouts", s["rollouts"]),
+            ("mib", int((sum(e[3] for e in self._table.values()) + sum(e[2] for e in self._values.values())) / 2**20)),
+            ("strict", int(self.strict)),
+        ]
 
     def evidence_line(self, tag: str, name: Optional[str] = None) -> str:
-        """``[<tag>] LEVER name=<name> state=<on|skipped> impl=const_memo memo=<active|computed|idle> hits=… misses=… bypassed=… stale=… …``."""
+        """Format the counters as a log line."""
         fields = self.evidence_fields()
         detail = [(k, v) for k, v in fields if k not in ("lever", "state")]
         if self._disabled is not None:
-            head = [("name", name or self.name), ("state", "skipped"), ("reason", self._disabled), ("impl", "const_memo"), ("origin", "core"), ("memo", "disabled")]
+            head = [
+                ("name", name or self.name),
+                ("state", "skipped"),
+                ("reason", self._disabled),
+                ("impl", "const_memo"),
+                ("origin", "core"),
+                ("memo", "disabled"),
+            ]
         else:
-            head = [("name", name or self.name), ("state", "on"), ("impl", "const_memo"), ("origin", "core"), ("memo", self.state())]
+            head = [
+                ("name", name or self.name),
+                ("state", "on"),
+                ("impl", "const_memo"),
+                ("origin", "core"),
+                ("memo", self.state()),
+            ]
         return f"{report.prefix(tag)} LEVER {report.kv(*(head + detail))}"
 
     def partial(self) -> Optional[str]:
@@ -267,55 +299,45 @@ class ConstMemo:
 
 
 class RowsNotUniform(RuntimeError):
-    """``RowDedup(strict_uniform=True)``: the rows the adapter declared identical are not (the adapter's construction claim is false)."""
+    """Raised when `strict_uniform` is set and the rows are not identical."""
 
 
 class DedupMismatch(RuntimeError):
-    """A checked served call differs from the statement on every row: ``fn`` is not row-independent along ``dim``, or its kernels are not
-    row-invariant at this shape (the GEMM ``M`` changed). The site cannot claim the class its mode table names; under ``strict`` it raises."""
+    """Raised when a deduplicated result differs from evaluating every row."""
 
 
 class RowDedup:
-    """Row de-duplication of ONE statement site (strategy ``F7.row_dedup``). ``apply(fn, x, dim)`` replaces ``fn(x)`` where ``x`` (a tensor, or a
-    tuple/list of tensors sharing the row axis ``dim``) holds ``n`` rows the adapter expects to be identical and ``fn`` is row-independent along
-    ``dim`` (row ``r`` of every output leaf depends only on row ``r`` of the inputs). ``klass`` is the numerics class the kit's mode table
-    declares for the site: ``'exact'`` (the served value is CLAIMED bit-exact to the ``n``-row statement; ``verify_every=k`` proves it on every k-th
-    served call) or ``'tolerance'`` (row-count-dependent kernels, e.g. a GEMM whose reduction order follows ``M``: tested by the kit's tier-2 leg;
-    ``verify_every`` stays 0 by declaration and the line says ``class=tolerance verified=0``). Per call exactly ONE counted outcome:
+    """Evaluate a row-independent function once when all input rows are identical.
 
-      ``single``    n == 1: ``fn(x)`` as is (not a fallback).
-      ``bypassed``  inside a CUDA-graph capture / warm-up (:func:`capturing`) WITHOUT ``trusted``: ``fn(x)`` inline — the uniformity read is a host
-                    sync, which a capture forbids; de-duplicate BEFORE the capture (hoist) or pass ``trusted=True`` (no read; narrow / fn / expand
-                    are capturable, so a trusted site is served inside a capture; ``verify_every`` never fires inside a capture).
-      ``served``    the rows are uniform (an exact on-device read: every row ``== row 0``, one comparison kernel and one host sync per input tensor) or the
-                    adapter passed ``trusted=True`` (it built ``x`` by ``repeat`` / ``expand`` in the same statement; counted ``trusted`` too):
-                    ``y1 = fn(<x narrowed to row 0, dim kept>)``, returned EXPANDED to ``n`` rows at ``out_dim`` (default ``dim``) on every tensor
-                    leaf (tensor, tuple/list/dict of tensors) — a view of zero new bytes; an in-place write into it raises in torch (loud, never a
-                    silent aliasing); ``materialize=True`` returns contiguous copies instead. ``rows_saved += n - 1``.
-      ``fallback``  the rows are NOT uniform: ``fn(x)`` on every row (the stock result), ``fallback_by['nonuniform'] += 1`` — named, printed on the
-                    line, gateable; ``strict_uniform=True`` raises :class:`RowsNotUniform` instead.
-      ``disabled``  after a non-strict mismatch (below): ``fn(x)``, counted ``disabled_calls``.
-
-    ``verify_every=k`` (> 0 on qualification jobs): every k-th served call also evaluates ``fn(x)`` on every row and demands bit-exact equality with the
-    served (expanded) value — ``verified += 1``; a difference is ``mismatched += 1`` and raises :class:`DedupMismatch` under ``strict=True`` (the
-    default, the setting of a tested line), else disables the site BY NAME (``state=skipped reason=mismatch:…``) and returns the full-row value.
-    No state outlives a call (nothing is cached): :meth:`new_item` only counts. Evidence: :meth:`evidence_fields` / :meth:`evidence_line` —
-    ``LEVER name=<name> state=on impl=row_dedup origin=core dedup=<active|idle|fallback> served= trusted= single= fallback= fallback_by=nonuniform:<n>
-    verified= mismatched= bypassed= rows_saved=``; :meth:`gate` the fail-closed sentences a kit folds into its partial-activation exit."""
+    The result is an expanded view unless `materialize` is set. It may not match full evaluation
+    bitwise, since rounding can depend on the number of rows.
+    """
 
     IMPL = "row_dedup"
-    CLASSES = ("exact", "tolerance")     # the site's declared numerics class: verify_every is for 'exact' claims; a 'tolerance' site keeps it 0 by declaration
+    CLASSES = ("exact", "tolerance")
 
-    def __init__(self, name: str, *, klass: str = "exact", verify_every: int = 0, strict: bool = True, strict_uniform: bool = False,
-                 materialize: bool = False, log: Optional[Callable[[str], None]] = None, verbose: bool = False):
+    def __init__(
+        self,
+        name: str,
+        *,
+        klass: str = "exact",
+        verify_every: int = 0,
+        strict: bool = True,
+        strict_uniform: bool = False,
+        materialize: bool = False,
+        log: Optional[Callable[[str], None]] = None,
+        verbose: bool = False,
+    ):
         self.name = str(name)
         if klass not in self.CLASSES:
-            raise ValueError(f"klass must be one of {self.CLASSES} (the numerics class the kit's mode table declares for this site)")
+            raise ValueError(f"klass must be one of {self.CLASSES}")
         self.klass = klass
         self.verify_every = max(0, int(verify_every))
         if self.klass == "tolerance" and self.verify_every:
-            raise ValueError(f"{name}: verify_every demands bitwise equality with the full-row statement — meaningful only for a site declared "
-                             "'exact'; a 'tolerance' site (row-count-dependent kernels) is certified by the kit's tier-2 leg and keeps verify_every=0")
+            raise ValueError(
+                f"{name}: verify_every applies only to sites declared 'exact'. Set "
+                "verify_every=0 for a 'tolerance' site."
+            )
         self.strict = bool(strict)
         self.strict_uniform = bool(strict_uniform)
         self.materialize = bool(materialize)
@@ -323,11 +345,21 @@ class RowDedup:
         self.verbose = bool(verbose)
         self._lock = threading.RLock()
         self._disabled: Optional[str] = None
-        self.stats_ = {"calls": 0, "served": 0, "trusted": 0, "single": 0, "fallback": 0, "verified": 0, "mismatched": 0, "bypassed": 0,
-                       "disabled_calls": 0, "rows_saved": 0, "items": 0}
+        self.stats_ = {
+            "calls": 0,
+            "served": 0,
+            "trusted": 0,
+            "single": 0,
+            "fallback": 0,
+            "verified": 0,
+            "mismatched": 0,
+            "bypassed": 0,
+            "disabled_calls": 0,
+            "rows_saved": 0,
+            "items": 0,
+        }
         self.fallback_by: dict = {}
 
-    # ------------------------------------------------------------------------------------------------------------- helpers
     def _say(self, line: str) -> None:
         if self._log is not None:
             self._log(f"[row_dedup:{self.name}] {line}")
@@ -352,8 +384,10 @@ class RowDedup:
 
     @staticmethod
     def _uniform(t, d: int) -> bool:
-        """Every row of ``t`` along axis ``d`` equals row 0 (exact ``==`` per element; ONE comparison kernel, one host sync). A NaN row is never
-        uniform (``NaN != NaN``): such inputs take the full-row statement."""
+        """Return whether every row along `d` exactly equals row 0.
+
+        Rows containing NaN never compare equal.
+        """
         n = int(t.shape[d])
         if n <= 1:
             return True
@@ -364,7 +398,10 @@ class RowDedup:
         if _is_tensor(y):
             d = self._axis(y, out_dim)
             if int(y.shape[d]) != 1:
-                raise DedupMismatch(f"{self.name}: fn's output has {int(y.shape[d])} rows at out_dim={out_dim} for a 1-row input (expected 1): fn is not row-independent along dim")
+                raise DedupMismatch(
+                    f"{self.name}: fn's output has {int(y.shape[d])} rows at out_dim={out_dim} for a 1-row input "
+                    "(expected 1): fn is not row-independent along dim"
+                )
             shape = list(y.shape)
             shape[d] = int(n)
             v = y.expand(*shape)
@@ -375,30 +412,34 @@ class RowDedup:
             return [self._expand(v, n, out_dim) for v in y]
         if isinstance(y, dict):
             return {k: self._expand(v, n, out_dim) for k, v in y.items()}
-        return y                                                       # non-tensor leaves (None, ints, flags) pass through
+        return y
 
     def disable(self, reason: str) -> None:
         with self._lock:
             if self._disabled is None:
                 self._disabled = str(reason)
-                self._say(f"DISABLED: {reason} -> every later call runs the statement on every row")
+                self._say(f"DISABLED: {reason}. Later calls compute every row.")
 
     def new_item(self) -> None:
-        """Item boundary (accepted for symmetry with :class:`ConstMemo`; nothing is cached, so only counted)."""
+        """Count a new item.
+
+        There is no cache to clear.
+        """
         with self._lock:
             self.stats_["items"] += 1
 
     reset = new_item
 
-    # ------------------------------------------------------------------------------------------------------------- the call
     def apply(self, fn: Callable[[Any], Any], x, dim: int, *, trusted: bool = False, out_dim: Optional[int] = None):
-        """``fn(x)`` de-duplicated along ``dim`` (module contract). ``x``: a tensor or a tuple/list of tensors sharing ``n = x.shape[dim]``; ``fn``
-        receives the same structure narrowed to row 0 (``dim`` kept, size 1) on the served path and ``x`` itself on every other path."""
+        """Return `fn(x)`, evaluating `fn` on row 0 alone when all rows along `dim` match."""
         xs, many = self._inputs(x)
         axes = [self._axis(t, dim) for t in xs]
         n = int(xs[0].shape[axes[0]])
         if any(int(t.shape[a]) != n for t, a in zip(xs, axes)):
-            raise ValueError(f"RowDedup.apply: every input must have {n} rows along dim={dim} (got {[int(t.shape[a]) for t, a in zip(xs, axes)]})")
+            raise ValueError(
+                f"RowDedup.apply: every input must have {n} rows along dim={dim} (got "
+                f"{[int(t.shape[a]) for t, a in zip(xs, axes)]})"
+            )
         with self._lock:
             self.stats_["calls"] += 1
             if self._disabled is not None:
@@ -407,47 +448,59 @@ class RowDedup:
             if n == 1:
                 self.stats_["single"] += 1
                 return fn(x)
-            if trusted:                                             # no host read: narrow / fn / expand are capturable, so a trusted site serves inside a capture too
+            if trusted:  # Trusted calls skip the uniformity check, so they also work during capture.
                 self.stats_["trusted"] += 1
-            elif capturing():                                       # the uniformity read is a host sync a capture forbids: the statement runs inline on every row
+            elif capturing():  # The uniformity check syncs with the host, which capture forbids.
                 self.stats_["bypassed"] += 1
                 return fn(x)
             elif not all(self._uniform(t, a) for t, a in zip(xs, axes)):
                 if self.strict_uniform:
-                    raise RowsNotUniform(f"{self.name}: the {n} rows along dim={dim} are not identical (strict_uniform)")
+                    raise RowsNotUniform(
+                        f"{self.name}: the {n} rows along dim={dim} are not identical (strict_uniform)"
+                    )
                 self.stats_["fallback"] += 1
                 self.fallback_by["nonuniform"] = self.fallback_by.get("nonuniform", 0) + 1
                 if self.fallback_by["nonuniform"] == 1:
-                    self._say(f"rows not uniform along dim={dim} (n={n}) -> the statement runs on every row (counted fallback_by=nonuniform)")
+                    self._say(f"rows not uniform along dim={dim} (n={n}), falling back to computing every row")
                 return fn(x)
             narrowed = tuple(t.narrow(a, 0, 1) for t, a in zip(xs, axes))
             y1 = fn(narrowed if many else narrowed[0])
             y = self._expand(y1, n, dim if out_dim is None else out_dim)
             self.stats_["served"] += 1
             self.stats_["rows_saved"] += n - 1
-            if self.verify_every and self.stats_["served"] % self.verify_every == 0 and not capturing():   # a check is a host read: never inside a capture
+            # Verification syncs with the host, so skip it during capture.
+            if self.verify_every and self.stats_["served"] % self.verify_every == 0 and not capturing():
                 return self._verify(fn, x, y, n, dim)
             return y
 
     def _verify(self, fn, x, y, n: int, dim: int):
         from .graphs import bitwise_equal, max_abs_diff  # noqa: PLC0415
+
         full = fn(x)
         self.stats_["verified"] += 1
         if bitwise_equal(full, y):
             return y
         self.stats_["mismatched"] += 1
-        msg = (f"mismatch: the 1-row statement expanded to {n} rows differs from the {n}-row statement (max_abs_diff={max_abs_diff(full, y)}, dim={dim}) "
-               "- fn is not row-independent, or its kernels are not row-invariant at this shape")
+        msg = (
+            f"mismatch: the 1-row result expanded to {n} rows differs from the {n}-row result "
+            f"(max_abs_diff={max_abs_diff(full, y)}, dim={dim}). fn is not row-independent, or its kernels are not "
+            "row-invariant at this shape"
+        )
         if self.strict:
             raise DedupMismatch(f"{self.name}: {msg}")
         self.disable(msg)
         return full
 
-    # ------------------------------------------------------------------------------------------------------------- census
     def stats(self) -> dict:
         with self._lock:
             d = dict(self.stats_)
-            d.update(name=self.name, klass=self.klass, fallback_by=dict(self.fallback_by), disabled=self._disabled, state=self.state())
+            d.update(
+                name=self.name,
+                klass=self.klass,
+                fallback_by=dict(self.fallback_by),
+                disabled=self._disabled,
+                state=self.state(),
+            )
             return d
 
     def state(self) -> str:
@@ -462,22 +515,54 @@ class RowDedup:
     def evidence_fields(self) -> List[Tuple[str, Any]]:
         s = self.stats_
         fb = ",".join(f"{k}:{v}" for k, v in sorted(self.fallback_by.items())) or "none"
-        return [("lever", self.name), ("state", self.state()), ("class", self.klass), ("served", s["served"]), ("trusted", s["trusted"]), ("single", s["single"]),
-                ("fallback", s["fallback"]), ("fallback_by", fb), ("verified", s["verified"]), ("mismatched", s["mismatched"]), ("bypassed", s["bypassed"]),
-                ("disabled_calls", s["disabled_calls"]), ("rows_saved", s["rows_saved"]), ("verify_every", self.verify_every), ("strict", int(self.strict))]
+        return [
+            ("lever", self.name),
+            ("state", self.state()),
+            ("class", self.klass),
+            ("served", s["served"]),
+            ("trusted", s["trusted"]),
+            ("single", s["single"]),
+            ("fallback", s["fallback"]),
+            ("fallback_by", fb),
+            ("verified", s["verified"]),
+            ("mismatched", s["mismatched"]),
+            ("bypassed", s["bypassed"]),
+            ("disabled_calls", s["disabled_calls"]),
+            ("rows_saved", s["rows_saved"]),
+            ("verify_every", self.verify_every),
+            ("strict", int(self.strict)),
+        ]
 
     def evidence_line(self, tag: str, name: Optional[str] = None, strategy: Optional[str] = "F7.row_dedup") -> str:
-        """``[<tag>] LEVER name=<name> state=<on|skipped> [reason=…] impl=row_dedup origin=core strategy=F7.row_dedup dedup=<active|idle|fallback> class=<exact|tolerance> served=… …``
-        (:func:`opt_core.report.lever_line`; ``strategy=None`` omits the word for a kit that prints its own)."""
+        """Format the counters as a log line."""
         detail = [(k, v) for k, v in self.evidence_fields() if k not in ("lever", "state")]
         if self._disabled is not None:
-            return report.lever_line(tag, name or self.name, "skipped", ("dedup", "disabled"), *detail, reason=self._disabled.replace(" ", "_")[:120],
-                                     impl=self.IMPL, origin="core", strategy=strategy)
-        return report.lever_line(tag, name or self.name, "on", ("dedup", self.state()), *detail, impl=self.IMPL, origin="core", strategy=strategy)
+            return report.lever_line(
+                tag,
+                name or self.name,
+                "skipped",
+                ("dedup", "disabled"),
+                *detail,
+                reason=self._disabled.replace(" ", "_")[:120],
+                impl=self.IMPL,
+                origin="core",
+                strategy=strategy,
+            )
+        return report.lever_line(
+            tag,
+            name or self.name,
+            "on",
+            ("dedup", self.state()),
+            *detail,
+            impl=self.IMPL,
+            origin="core",
+            strategy=strategy,
+        )
 
-    def gate(self, *, expect_fallback: Sequence[str] = (), max_fallback: Optional[int] = 0, require_served: bool = False) -> List[str]:
-        """The fail-closed sentences (empty = pass): a fallback reason not in ``expect_fallback``; declared fallbacks above ``max_fallback`` (``None`` =
-        any count); any ``mismatched``; a disabled site; ``require_served`` with nothing served. The kit folds them into its partial-activation exit."""
+    def gate(
+        self, *, expect_fallback: Sequence[str] = (), max_fallback: Optional[int] = 0, require_served: bool = False
+    ) -> List[str]:
+        """Return a message for each failed check, or an empty list if all pass."""
         s, out = self.stats_, []
         for reason, k in sorted(self.fallback_by.items()):
             if reason not in tuple(expect_fallback):
@@ -485,11 +570,16 @@ class RowDedup:
             elif max_fallback is not None and k > int(max_fallback):
                 out.append(f"{self.name}: fallback {reason}={k} above the expected {int(max_fallback)}")
         if s["mismatched"]:
-            out.append(f"{self.name}: mismatched={s['mismatched']} (served value differs from the full-row statement)")
+            out.append(
+                f"{self.name}: mismatched={s['mismatched']} (deduplicated value differs from the full-row result)"
+            )
         if self._disabled is not None:
             out.append(f"{self.name}: disabled: {self._disabled}")
         if require_served and not s["served"]:
-            out.append(f"{self.name}: requested but never served (calls={s['calls']} single={s['single']} bypassed={s['bypassed']} fallback={s['fallback']})")
+            out.append(
+                f"{self.name}: requested but never used (calls={s['calls']} single={s['single']} "
+                f"bypassed={s['bypassed']} fallback={s['fallback']})"
+            )
         return out
 
     def partial(self) -> Optional[str]:

@@ -1,13 +1,8 @@
-// triattn_xla CUDA library: the sm_90a triangle-attention forward of kernels/triattn/cuda_sm90a/csrc/ (triattn_mw.cu: device code + a torch host binding)
-// behind a plain C entry point (triattn_cuda_abi.h) for the XLA-FFI launcher.  Compiled twice: as is (libtriattn_mw_cuda.so) and with
-// -DTXLA_LSE against the device section + csrc/cuda_lse.patch (libtriattn_mw_cuda_lse.so, entry triattn_mw_cuda_fwd_lse, which also
-// writes each query row's log2-sum-exp to c->lse).  The DEVICE code is included unmodified: the build
-// (build.py cuda) writes mw_device.inc = every line of that triattn_mw.cu before its torch host section (the line
-// `#include <torch/types.h>`), records the sha256 of both the whole file and that prefix in ../manifest.json, and compiles this
-// translation unit with nvcc for sm_90a with a static CUDA runtime.  The HOST code below restates that file's torch binding
-// (stage_mask, stage_bias, fwd) over raw device pointers: same kernels, same launch geometry, same staging order, same scratch
-// layout; buffers come from the caller (XLA) instead of the torch allocator, and the zero-initialised ones are cleared here with
-// cudaMemsetAsync on the caller's stream.  No torch, no Python, no XLA header.
+// C entry point for the sm_90a triangle-attention forward, called by the XLA FFI launcher.
+//
+// The device code comes from triattn_mw.cu. The host code below reimplements that file's torch
+// binding over caller-owned device buffers, with the same launch geometry, staging order and
+// scratch layout. The -DTXLA_LSE build also writes the base-2 log-sum-exp of each query row.
 #include "mw_device.inc"
 #include "triattn_cuda_abi.h"
 
@@ -27,16 +22,17 @@ struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
 #define TX_CUDA(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) throw Fail(std::string(#call) + ": " + cudaGetErrorString(e_)); } while (0)
 #define TX_LAUNCH_CHECK(what) do { cudaError_t e_ = cudaGetLastError(); if (e_ != cudaSuccess) throw Fail(std::string(what) + ": " + cudaGetErrorString(e_)); } while (0)
 
-struct Strides { long long sB, sN, sH, sS; };            // element strides of a [B,N,H,S,D]-indexed view (d stride 1)
+struct Strides { long long sB, sN, sH, sS; };  // Element strides of a [B, N, H, S, D] view, with D contiguous.
 
 Strides strides_of(int layout, long long N, long long H, long long S, long long D) {
   Strides s;
-  if (layout == 0) { s.sS = D; s.sH = S * D; s.sN = H * S * D; s.sB = N * H * S * D; }          // [B,N,H,S,D]
-  else             { s.sH = D; s.sS = H * D; s.sN = S * H * D; s.sB = N * S * H * D; }          // [B,N,S,H,D]
+  if (layout == 0) { s.sS = D; s.sH = S * D; s.sN = H * S * D; s.sB = N * H * S * D; }  // [B, N, H, S, D]
+  else             { s.sH = D; s.sS = H * D; s.sN = S * H * D; s.sB = N * S * H * D; }  // [B, N, S, H, D]
   return s;
 }
 
-CUtensorMap map_qkv(const void* base, const Strides& st, long long B, long long N, long long H, long long S, int rows) {   // box = R pair rows x rows x D
+// Build a TMA descriptor with box size [R, rows, D] along [N, S, D].
+CUtensorMap map_qkv(const void* base, const Strides& st, long long B, long long N, long long H, long long S, int rows) {
   const uint64_t dims[5] = {(uint64_t)mw::D, (uint64_t)S, (uint64_t)H, (uint64_t)N, (uint64_t)B};
   const uint64_t str[4] = {(uint64_t)st.sS * 2, (uint64_t)st.sH * 2, (uint64_t)st.sN * 2, (uint64_t)st.sB * 2};
   const uint32_t box[5] = {(uint32_t)mw::D, (uint32_t)rows, 1, (uint32_t)mw::R, 1};
@@ -81,7 +77,7 @@ void run(TriattnCudaCall* c) {
   const long long nct = (long long)QT * YG * B * H;
   TX_CHECK(c->fix_elems >= 3 + 3 * nct, "fix buffer smaller than 3 + 3 * #CTA tiles");
 
-  // ---- 1. mask tables (stage_mask): keyany [B,S64], rowkind [B,N], irr [1+B*YG], rgflag [B*YG], ktend [B], mtab [B,N,nkt,2], ctab [B,N,nkt], ktendr [B,N]
+  // 1. Build the mask lookup tables.
   const uint8_t* mask = reinterpret_cast<const uint8_t*>(c->mask);
   if (mask) {
     for (void* p : {c->keyany, c->rowkind, c->irr, c->rgflag, c->ktend, c->mtab, c->ctab, c->ktendr}) TX_CHECK(p != nullptr, "mask scratch buffers");
@@ -102,7 +98,7 @@ void run(TriattnCudaCall* c) {
       TX_LAUNCH_CHECK("mask_tables_kernel"); }
   }
 
-  // ---- 2. stage the bias: [B,H,S,S] (f32 | bf16 | f16, dense) -> f32 [B,H,S128,S64] / scale in C-fragment order, -inf on keys no row attends
+  // 2. Divide the bias by scale and store it as fp32 [B, H, S128, S64], with -inf for keys masked in every row.
   const float scale = c->scale > 0.f ? c->scale : (float)(1.0 / std::sqrt((double)mw::D));
   {
     const long long sB = H * S * S, sH = S * S, sQ = S, sK = 1;
@@ -118,10 +114,10 @@ void run(TriattnCudaCall* c) {
     TX_LAUNCH_CHECK("stage_bias_kernel");
   }
 
-  // ---- 3. the forward (fwd): main mask-free pass, then the irregular-row list pass (mask only), then the fix pass
+  // 3. Launch the main pass, the masked pass if there is a mask, and the fix-up pass.
   mw::Params p; std::memset(&p, 0, sizeof(p));
 #ifdef TXLA_LSE
-  p.lse = reinterpret_cast<float*>(c->lse);                     // the patched device section stores each query row's log2-sum-exp here (every pass)
+  p.lse = reinterpret_cast<float*>(c->lse);
 #endif
   p.tmK = map_qkv(c->k, sq, B, N, H, S, mw::BN); p.tmV = map_qkv(c->v, sq, B, N, H, S, mw::BN);
   p.q = reinterpret_cast<const __nv_bfloat16*>(c->q); p.q_sB = sq.sB; p.q_sN = sq.sN; p.q_sH = sq.sH; p.q_sS = sq.sS;
@@ -146,13 +142,13 @@ void run(TriattnCudaCall* c) {
     p.qb = (int)std::max<long long>(1, std::min<long long>(QT, (16ll << 20) / per_qtile));
     if (c->dbg >> 12) p.qb = (int)std::min<long long>(QT, c->dbg >> 12);
   }
-  p.dbg = c->dbg & ~64;           // no timeline builds here
+  p.dbg = c->dbg & ~64;  // Clear the timeline profiling flag, which this build does not support.
   p.tl = nullptr;
   const int smem = (int)sizeof(mw::Smem) + 1024;
   configure_device(dev, smem);
   dim3 grid((unsigned)QT, (unsigned)YG, (unsigned)(B * H)), block(mw::THREADS);
   p.fix = (int*)c->fix;
-  TX_CUDA(cudaMemsetAsync(p.fix, 0, 3 * sizeof(int), st));      // census words + this call's fix count (a per-call buffer here)
+  TX_CUDA(cudaMemsetAsync(p.fix, 0, 3 * sizeof(int), st));  // Zero the counters and the fix-up queue length.
   const int npers = (int)std::min<long long>(nct, (long long)g_num_sms[dev]);
   if (p.dbg & 512) mw::triattn_mw_fwd<false, true><<<grid, block, smem, st>>>(p);
   else mw::triattn_mw_fwd<false, false><<<grid, block, smem, st>>>(p);

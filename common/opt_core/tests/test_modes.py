@@ -1,4 +1,5 @@
-"""Mode tables, the precedence rule, and the env-script transcription held to a real script sourced in a clean bash subshell."""
+"""Tests for mode tables, mode precedence, and env-script emulation checked against bash."""
+
 import os
 import shutil
 
@@ -12,13 +13,13 @@ TABLE = modes.ModeTable(modes=("off", "exact", "fast", "mem64"), default="fast")
 def test_table_validation():
     assert TABLE.kit_modes == ("exact", "fast", "mem64")
     with pytest.raises(ValueError):
-        modes.ModeTable(modes=("exact", "fast"), default="fast")            # no off
+        modes.ModeTable(modes=("exact", "fast"), default="fast")
     with pytest.raises(ValueError):
-        modes.ModeTable(modes=("off", "Fast"), default="off")               # not lowercase
+        modes.ModeTable(modes=("off", "Fast"), default="off")
     with pytest.raises(ValueError):
-        modes.ModeTable(modes=("off", "fast", "fast"), default="fast")      # duplicate
+        modes.ModeTable(modes=("off", "fast", "fast"), default="fast")
     with pytest.raises(ValueError):
-        modes.ModeTable(modes=("off", "fast"), default="exact")            # default outside
+        modes.ModeTable(modes=("off", "fast"), default="exact")
 
 
 def test_check_normalises_and_refuses():
@@ -55,7 +56,7 @@ def transcription(environ):
     s.unset("KIT_STALE", line="L4")
     s.prepend_path("PYTHONPATH", ["/opt/kit/src", "/opt/kit/third"], line="L5")
     res = s.apply(environ)
-    s.export("KIT_LEVERS", res.env["KIT_LEVERS"] + ",d", line="L6")     # a statement reading the current value: transcribed from the resolution so far
+    s.export("KIT_LEVERS", res.env["KIT_LEVERS"] + ",d", line="L6")
     return s.apply(environ)
 
 
@@ -75,7 +76,8 @@ def test_transcription_matches_the_sourced_script(tmp_path, preset):
     sourced = modes.source_env_sh(str(path), preset)
     res = transcription(preset)
     for name in ("KIT_HOME", "KIT_LEVERS", "KIT_FLAG", "PYTHONPATH"):
-        assert res.env[name] == sourced[name], name                    # byte-equal, the trailing ':' of an empty PYTHONPATH included
+        # Exact match, including the trailing ':' left by an empty PYTHONPATH.
+        assert res.env[name] == sourced[name], name
     assert "KIT_STALE" not in sourced and "KIT_STALE" in res.unset
     assert res.pythonpath[:2] == ("/opt/kit/src", "/opt/kit/third")
 
@@ -89,7 +91,7 @@ def test_prepend_if_set_idiom():
 
 def test_default_keeps_a_preset_value_and_notes_it():
     res = transcription({"KIT_FLAG": "0"})
-    assert res.env["KIT_FLAG"] == "0" and any("KIT_FLAG pre-set to '0': kept (L3)" == n for n in res.notes)
+    assert res.env["KIT_FLAG"] == "0" and any("KIT_FLAG is already set to '0', keeping it (L3)" == n for n in res.notes)
     assert transcription({}).notes == []
 
 
@@ -103,21 +105,31 @@ def test_install_env_applies_and_returns_previous(monkeypatch):
 
 def test_resolution_as_dict_is_json_ready():
     import json
+
     d = transcription({}).as_dict()
     json.dumps(d)
     assert d["mode"] == "exact" and d["refuse"] is None and d["extra"] == {}
 
 
 def test_default_keep_empty_mirrors_the_dash_form():
-    s = modes.EnvScript("fast").default("KIT_X", "1", keep_empty=True)                 # ${KIT_X-1}
-    t = modes.EnvScript("fast").default("KIT_X", "1")                                  # ${KIT_X:-1}
-    assert s.apply({}).env["KIT_X"] == "1" and s.apply({"KIT_X": ""}).env["KIT_X"] == "" and s.apply({"KIT_X": "7"}).env["KIT_X"] == "7"
-    assert t.apply({}).env["KIT_X"] == "1" and t.apply({"KIT_X": ""}).env["KIT_X"] == "1" and t.apply({"KIT_X": "7"}).env["KIT_X"] == "7"
+    s = modes.EnvScript("fast").default("KIT_X", "1", keep_empty=True)
+    t = modes.EnvScript("fast").default("KIT_X", "1")
+    assert (
+        s.apply({}).env["KIT_X"] == "1"
+        and s.apply({"KIT_X": ""}).env["KIT_X"] == ""
+        and s.apply({"KIT_X": "7"}).env["KIT_X"] == "7"
+    )
+    assert (
+        t.apply({}).env["KIT_X"] == "1"
+        and t.apply({"KIT_X": ""}).env["KIT_X"] == "1"
+        and t.apply({"KIT_X": "7"}).env["KIT_X"] == "7"
+    )
 
 
 def test_unknown_mode_message_is_the_kits_when_given():
-    """A kit whose usage text for an unknown mode differs from the core's composes it; the core's text is the default."""
-    t = modes.ModeTable(modes=("off", "exact", "fast"), default="fast", unknown_message=lambda v: f"mode {v} is not shipped by this kit")
+    t = modes.ModeTable(
+        modes=("off", "exact", "fast"), default="fast", unknown_message=lambda v: f"mode {v} is not shipped by this kit"
+    )
     with pytest.raises(modes.ModeError) as e:
         t.check("turbo")
     assert str(e.value) == "mode turbo is not shipped by this kit"

@@ -1,4 +1,5 @@
-"""The tree tests import the package without an install: opt/ on the path (the package tests' conftest does the same for their dir)."""
+"""Put opt/ on the path so tests can import the package without installing it."""
+
 import os
 import sys
 

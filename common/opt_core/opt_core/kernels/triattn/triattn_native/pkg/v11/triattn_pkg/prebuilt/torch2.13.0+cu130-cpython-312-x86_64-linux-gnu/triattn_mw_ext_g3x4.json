@@ -17,7 +17,7 @@
  },
  "module": "triattn_mw",
  "module_sha256": {
-  "triattn_mw.py": "0cb032c69fad3ac08ebc141a8b1e91cd7a3c7b1f6efcd9bb3607092262f0b70f"
+  "triattn_mw.py": "9becad2c27f814bacee6974744eac1e6e3b830bdd9635b45171ba02533ee8ba4"
  },
  "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
  "ptxas": {
@@ -30,8 +30,8 @@
  "so_sha256": "39c4861285f409f9157db16c73dbae19b290d16423689eae151fe8413db82be1",
  "soabi": "cpython-312-x86_64-linux-gnu",
  "source_sha256": {
-  "mw_ptx.h": "aa22a8a237f1915f467b2091de84c7060790c1641f6c4d8b3758c33172cf1e33",
-  "triattn_mw.cu": "d18e4ad1e6d60fd24be57f075a303b7adfc7f373bb4a41c40cc6150747af0709"
+  "mw_ptx.h": "3a25f8d2c471b82c2b894fa2806aa98f11f4256ac4f540ef6b99668402f38c12",
+  "triattn_mw.cu": "838e806b5b2ed1c7187aba02ae0e53f9ebcd91ddd09c7623d33f00ce7a4fd6a8"
  },
  "stack_tag": "torch2.13.0+cu130-cpython-312-x86_64-linux-gnu",
  "torch": "2.13.0+cu130",

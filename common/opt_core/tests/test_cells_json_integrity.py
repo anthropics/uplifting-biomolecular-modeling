@@ -1,5 +1,5 @@
-"""Every JSON table shipped in this package parses, carries no duplicate object keys (json keeps the last silently), and no file under the
-package carries merge-conflict markers."""
+"""Check for invalid JSON, duplicate JSON keys and merge-conflict markers."""
+
 import json, pathlib, re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -26,7 +26,7 @@ def test_every_json_table_parses_and_has_no_duplicate_keys():
     for p in list((ROOT / "opt_core").rglob("*.json")) + list((ROOT / "tests" / "fixtures").glob("*.json")):
         try:
             d = _load_reporting_duplicates(p)
-        except Exception as exc:  # a table that does not parse is a release blocker
+        except Exception as exc:
             bad[str(p.relative_to(ROOT))] = f"does not parse: {exc}"
             continue
         if d:

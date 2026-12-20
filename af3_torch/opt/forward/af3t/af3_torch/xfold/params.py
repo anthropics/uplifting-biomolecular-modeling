@@ -8,6 +8,10 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# From xfold's xfold/params.py.
+# Modified by Anthropic PBC (first published 2026-09-17): loads the OpenFold3
+# weights, and changes how weight files are found and checked.
+
 """Model param loading."""
 
 from enum import Enum

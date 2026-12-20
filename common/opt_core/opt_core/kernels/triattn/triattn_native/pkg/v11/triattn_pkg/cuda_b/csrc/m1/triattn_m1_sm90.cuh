@@ -1,30 +1,8 @@
-// Triangle attention forward, sm_90a, consumer design "M1": max-free chunk streaming with narrow chunks and three consumer warpgroups.
-//   CTA = (batch b, head h, one q-tile of 128 queries, R = 3 consecutive pair rows); 512 threads = 1 producer warpgroup (one TMA thread)
-//   + 3 consumer warpgroups, consumer warpgroup w owns pair row i0 + w for all 128 queries (two m64 halves h = 0, 1).
-//   K/V tiles of 128 keys stream through a 2-tile ring per row (stage = (tile & 1) * 3 + w); the pair-bias tile (128 q x 128 keys,
-//   shared by the 3 rows) arrives as four 16 KB fp32 slots, one per 32-key chunk column c, holding bias / scale in MMA-FRAGMENT ORDER
-//   (written once per call by stage_bias_m1) so a chunk's S accumulator is initialised with 4 LDS.128 per thread and the QK wgmma
-//   accumulates on top: no per-logit bias instruction, no bias MMA.
-//   Per consumer warpgroup the keys of its row form ONE stream of chunks k = 8*tile + 2*c + h (64 q x 32 keys): S(k) = bias/scale +
-//   Q_h K_c^T (m64n32k16 x2, issued two chunks ahead), p = 2^(S*c_l2 + nm[h]) with a FIXED per-row shift nm seeded from the first
-//   chunk column (max-free: no running max, no rescale), bf16 pack + PV wgmma over [V | 1] (m64n40k16 x2, the ones columns
-//   accumulate the row sum) one chunk late and committed LAST in each chunk body (so ptxas cannot hoist the next wgmma wait above the
-//   exponentials); every wgmma retired once per 16-chunk period (= the 2-tile ring, so every smem stage index is compile-time).
-//   Key masks: keys dead in every row of the batch element are -inf columns of the staged bias; the CTA's tile stream covers the union of
-//   its rows' live 32-key column ranges; a row whose mask differs from the batch OR ("irregular") consumes only the tiles of its own range
-//   (its K/V ring carries only those; for the other tiles of the CTA stream its warpgroup just takes part in the shared bias ring's
-//   protocol) and applies its mask words only on the tiles that can hold a boundary. The period body exists in two instantiations: the
-//   STEADY body (no mask-word code: the body an unmasked call runs everywhere) and the GENERAL body (mask words on the flagged tiles of
-//   the period), which a warpgroup with an irregular row runs for its first period and its last one or two (a ragged row: for all).
-//   Bias half-slot releases are exact in both (no arrival for the chunks the schedule runs past a row's last tile).
-//   Fully-masked rows get the uniform mean of v from uniform_rows_kernel (m1_binding.cu), whatever this kernel stores for them: a CTA tile
-//   whose rows are ALL fully masked (sequence padding) therefore streams nothing -- producer and consumers leave right after the row kinds
-//   are read (the tile's Q load, issued ahead of them, is awaited first); a fully-masked row that shares its tile with a live row is
-//   computed like a regular one and not validated.
+// Triangle attention forward kernel for Hopper (sm_90a).
 //
-//   out[b,i,h,q,:] = softmax_k( scale * q[b,i,h,q,:].k[b,i,h,k,:] + bias[b,h,q,k] (-inf where mask[b,i,k] == 0) ) @ v[b,i,h,k,:]
-//
-// Grid x = q-tiles, y = row triples, z = b*H + h.
+// Each CTA computes a 128-query tile of 3 consecutive pair rows for one (batch, head), with one
+// consumer warpgroup per row. The main pass computes softmax without a running max, and the `kSafe`
+// instantiation recomputes flagged tiles with a running max.
 #pragma once
 
 #include <cute/tensor.hpp>
@@ -45,8 +23,7 @@ namespace triattn_m1 {
 
 using namespace cute;
 
-// Ring of smem stages filled by TMA and drained by consumers. full[s]: transaction barrier (1 producer arrival + the stage's bytes);
-// empty[s]: `empty_arrivals` consumer arrivals per use. Use u of a stage has phase u & 1.
+// Smem stage ring filled by TMA and drained by consumer warps.
 template <int Stages>
 struct Pipe {
     struct SharedStorage {
@@ -58,77 +35,65 @@ struct Pipe {
     CUTLASS_DEVICE static void init(SharedStorage& s, int empty_arrivals, int full_arrivals = 1) {
         for (int i = 0; i < Stages; ++i) { s.full[i].init(full_arrivals); s.empty[i].init(empty_arrivals); }
     }
-    // NOTE: cutlass::arch::ClusterBarrier::wait() carries no "memory" clobber, so the compiler may hoist ordinary shared-memory loads
-    // (the bias-fragment init) ABOVE a wait -- reading a stage before its TMA bytes land. Every wait here is followed by a compiler barrier.
+    // Each wait adds a compiler barrier so that smem loads are not hoisted above it.
     CUTLASS_DEVICE void producer_wait_empty(int stage, uint32_t phase) { st.empty[stage].wait(phase ^ 1); asm volatile("" ::: "memory"); }
     CUTLASS_DEVICE void producer_expect(int stage, uint32_t bytes) { st.full[stage].arrive_and_expect_tx(bytes); }
     CUTLASS_DEVICE uint64_t* full_barrier(int stage) { return reinterpret_cast<uint64_t*>(&st.full[stage]); }
     CUTLASS_DEVICE void wait_full(int stage, uint32_t phase) { st.full[stage].wait(phase); asm volatile("" ::: "memory"); }
-    CUTLASS_DEVICE bool test_full(int stage, uint32_t phase) { return st.full[stage].test_wait(phase); }   // non-blocking probe: consume the result later
+    CUTLASS_DEVICE bool test_full(int stage, uint32_t phase) { return st.full[stage].test_wait(phase); }
     CUTLASS_DEVICE void release(int stage, bool elected) { if (elected) { st.empty[stage].arrive(); } }
-    // arrive whose ADDRESS depends on `dep` (a value derived from registers loaded out of the stage): the arrive cannot issue before those
-    // loads have RETURNED. A plain arrive after an ld.shared is not enough: the load may still sit in the MIO queue when the arrive
-    // (and the producer's refill) take effect.
-    CUTLASS_DEVICE void release_dep(int stage, bool elected, uint32_t dep, int rt_zero) {   // rt_zero: a kernel parameter that is 0 (opaque to ptxas)
-        uint32_t const addr = cute::cast_smem_ptr_to_uint(&st.empty[stage]) + dep * uint32_t(rt_zero);   // IMAD on the loaded registers: the arrive cannot ISSUE before the loads returned
+    // Release a stage only after the loads that produced `dep` have finished.
+    // rt_zero is a kernel parameter that is always 0.
+    // It must stay a runtime value so the compiler keeps the arrive dependent on the loads.
+    CUTLASS_DEVICE void release_dep(int stage, bool elected, uint32_t dep, int rt_zero) {
+        uint32_t const addr = cute::cast_smem_ptr_to_uint(&st.empty[stage]) + dep * uint32_t(rt_zero);
         if (elected) { asm volatile("{\n\t.reg .b64 state;\n\tmbarrier.arrive.shared::cta.b64 state, [%0];\n\t}" :: "r"(addr) : "memory"); }
     }
-    CUTLASS_DEVICE void release2(int stage, bool elected, uint32_t peer) { if (elected) { st.empty[stage].arrive(); st.empty[stage].arrive(peer, 1u); } }   // + the cluster peer's barrier
+    CUTLASS_DEVICE void release2(int stage, bool elected, uint32_t peer) { if (elected) { st.empty[stage].arrive(); st.empty[stage].arrive(peer, 1u); } }
 };
 
 template <int kFlags_ = 0>
 struct Traits {
-    // kFlags bit 4 (16): clock64 trace stamps of CTA (1,1,0); bit 0 (1): ABLATION zero bias init (timing); bit 1 (2): ABLATION replay
-    // (after the first ring fill no barrier or TMA traffic at all, stale tiles recomputed)
+    // Some flags, including 1 (`kNoBias`), 2 (`kReplay`) and 128 (`kReplayOps`), are for timing
+    // only and give wrong outputs.
     static constexpr int kFlags = kFlags_;
-    // bit 10 (1024): SAFE instantiation -- exact running max with per-chunk rescale (every wgmma drained per chunk), looping over the
-    // fix list written by the hot instantiation; same tile routine otherwise (one source of truth for the recompute)
+    // Running-max instantiation that recomputes the tiles on the fix list.
     static constexpr bool kSafe = (kFlags_ & 1024) != 0;
-    static constexpr bool kList = kSafe;                         // persistent over a list of CTA tiles (else: one grid tile per CTA)
-    // bit 8 (256): thread-block cluster of 2 CTAs along y (row triples 2m, 2m+1 of the same q-tile) sharing every bias slot by TMA
-    // multicast (each CTA issues half a slot; halves the pair-bias L2->SMEM traffic per row)
+    static constexpr bool kList = kSafe;
     static constexpr int CR = (kFlags_ & 256) ? 2 : 1;
     using ClusterShape = Shape<_1, Int<CR>, _1>;
     using Element = cutlass::bfloat16_t;
     static constexpr int kHeadDim = 32, kBlockM = 128, kBlockN = 128, CW = 32, R = 3, kRingKV = 2, kSlotsB = kBlockN / CW;
     static constexpr int kStagesKV = kRingKV * R;
-    static constexpr int kNumMmaWG = R;                          // consumer warpgroup w <-> pair row i0 + w
+    static constexpr int kNumMmaWG = R;
     static constexpr int kNumMmaThreads = kNumMmaWG * 128;
     static constexpr int kNumThreads = kNumMmaThreads + 128;
-    static constexpr int kChunksPerTile = 2 * (kBlockN / CW);    // per warpgroup: (c, h) pairs
+    static constexpr int kChunksPerTile = 2 * (kBlockN / CW);
     static_assert(kChunksPerTile == 8 && kSlotsB == 4);
 
-    using AtomLayout = Layout<Shape<_1, _1, _1>>;                // every tiled MMA here is ONE warpgroup
+    using AtomLayout = Layout<Shape<_1, _1, _1>>;
     using TiledMmaQK = decltype(make_tiled_mma(GMMA::ss_op_selector<Element, Element, float, Shape<_64, Int<CW>, Int<kHeadDim>>>(), AtomLayout{}));
-    // flag 1048576: Q as the REGISTER operand of the QK wgmma (loaded once per tile by LDSM; 16 registers): the tensor core reads only K from shared memory
     static constexpr bool kQinRegs = (kFlags_ & 1048576) != 0;
-    // flag 4194304: schedule W = two S buffers (chunk parity), QK issued one chunk ahead at the top of the body, E then pack + PV of the
-    // SAME chunk (PV the last commit), S(k+2) initialised at the end of the body into the buffer E just freed: 32 fewer live registers
     static constexpr bool kW = (kFlags_ & 4194304) != 0;
     using TiledMmaQKr = decltype(make_tiled_mma(GMMA::rs_op_selector<Element, Element, float, Shape<_64, Int<CW>, Int<kHeadDim>>>(), AtomLayout{}));
-    using TiledMmaPV = decltype(make_tiled_mma(SM90_64x32x16_F32BF16BF16_RS<GMMA::Major::K, GMMA::Major::MN>{}, AtomLayout{}));   // O += P V (B = V^T view, MN-major)
-    using TiledMmaL  = decltype(make_tiled_mma(SM90_64x8x16_F32BF16BF16_RS<GMMA::Major::K, GMMA::Major::K>{}, AtomLayout{}));     // l += P 1 (B = all-ones 8x32 tile)
+    using TiledMmaPV = decltype(make_tiled_mma(SM90_64x32x16_F32BF16BF16_RS<GMMA::Major::K, GMMA::Major::MN>{}, AtomLayout{}));
+    using TiledMmaL  = decltype(make_tiled_mma(SM90_64x8x16_F32BF16BF16_RS<GMMA::Major::K, GMMA::Major::K>{}, AtomLayout{}));
 
     using SmemLayoutAtomQ = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element, Int<kBlockM>, Int<kHeadDim>>());
-    using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, make_shape(Int<kBlockM>{}, Int<kHeadDim>{}, Int<R>{})));          // (M, D, R)
+    using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, make_shape(Int<kBlockM>{}, Int<kHeadDim>{}, Int<R>{})));
     using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element, Int<kBlockN>, Int<kHeadDim>>());
-    using SmemLayoutK = decltype(tile_to_shape(SmemLayoutAtomK{}, make_shape(Int<kBlockN>{}, Int<kHeadDim>{}, Int<kStagesKV>{})));   // (BN, D, st)
+    using SmemLayoutK = decltype(tile_to_shape(SmemLayoutAtomK{}, make_shape(Int<kBlockN>{}, Int<kHeadDim>{}, Int<kStagesKV>{})));
     static constexpr int kStageElemsK = kBlockN * kHeadDim;
     static_assert(cosize(SmemLayoutK{}) == kStageElemsK * kStagesKV);
-    // V stage = (BN, D) exactly like a K stage (D-contiguous rows, 64B swizzle, TMA box rows = 64 B = 2 full sectors); the PV B operand reads it
-    // through the transposed (D, BN) view = MN-major swizzled descriptors (as FlashAttention-3 does)
-    using SmemLayoutV = SmemLayoutK;                                                                                                  // (BN, D, st)
-    using SmemLayoutVt = decltype(cute::composition(SmemLayoutV{}, make_ordered_layout(make_shape(Int<kHeadDim>{}, Int<kBlockN>{}, Int<kStagesKV>{}), Step<_2, _1, _3>{})));  // (D, BN, st)
+    // The PV wgmma reads V through a transposed MN-major view, as FlashAttention-3 does.
+    using SmemLayoutV = SmemLayoutK;
+    using SmemLayoutVt = decltype(cute::composition(SmemLayoutV{}, make_ordered_layout(make_shape(Int<kHeadDim>{}, Int<kBlockN>{}, Int<kStagesKV>{}), Step<_2, _1, _3>{})));
     static constexpr int kStageElemsV = kStageElemsK;
-    // all-ones B tile (8 x 32 bf16) for the row-sum MMA l += P 1: K-major 8x8 core matrices (values are layout-invariant anyway)
-    using SmemLayoutOnes = decltype(tile_to_shape(GMMA::Layout_K_INTER_Atom<Element>{}, make_shape(_8{}, Int<CW>{})));            // (8, CW)
-    // bias slot c (keys 32c..32c+31 of the tile, all 128 q): 4096 fp32 = bias/scale in fragment order [h(2)][u(4)][thread(128)][4]:
-    // thread t's u-th float4 = accumulator elements 4u..4u+3 of its m64n32 S chunk (h) = rows 16*(t/32) + (t%32)/4 (+8), keys 8u + 2*(t%4) (+1).
-    // The pipeline unit is the HALF slot m = 2c + h (2048 fp32 = one chunk's bias): its own full/empty barrier pair, released by each
-    // warp right after its init loads, so the producer refills it while the other half and the other columns are still in use.
+    using SmemLayoutOnes = decltype(tile_to_shape(GMMA::Layout_K_INTER_Atom<Element>{}, make_shape(_8{}, Int<CW>{})));
+    // A bias slot holds `bias / scale` for 32 keys and two 64-query halves, in MMA fragment order.
     static constexpr int kSlotElems = 2 * 4 * 128 * 4, kHalfElems = kSlotElems / 2, kHalves = 2 * kSlotsB;
-    using SmemLayoutBiasHalf = Layout<Shape<_256, _8>, Stride<_1, _256>>;                                 // one half slot as the TMA box sees it
-    using ShapeB  = Shape<int32_t, int32_t, int32_t, int32_t, int32_t>;                                     // (256, 8, 8*nk, nq, B*H): block 8*tile + 2c + h
+    using SmemLayoutBiasHalf = Layout<Shape<_256, _8>, Stride<_1, _256>>;
+    using ShapeB  = Shape<int32_t, int32_t, int32_t, int32_t, int32_t>;
     using StrideB = Stride<_1, _256, int64_t, int64_t, int64_t>;
     using StrideQK = Stride<int64_t, _1, int64_t, int64_t, int64_t>;      // (S, D, H, N, B)
     using StrideV  = Stride<_1, int64_t, int64_t, int64_t, int64_t>;      // (D, S, H, N, B)
@@ -138,26 +103,25 @@ struct Traits {
                                         take<0, 2>(SmemLayoutQ{}), make_shape(Int<kBlockM>{}, Int<kHeadDim>{}), _1{}));
     using TMA_K = decltype(make_tma_copy(SM90_TMA_LOAD{}, make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQK{}, StrideQK{}),
                                         take<0, 2>(SmemLayoutK{}), make_shape(Int<kBlockN>{}, Int<kHeadDim>{}), _1{}));
-    using TMA_V = TMA_K;                                         // V is loaded exactly like K
+    using TMA_V = TMA_K;
     using GmemTiledCopyB = std::conditional_t<(CR > 1), SM90_TMA_LOAD_MULTICAST, SM90_TMA_LOAD>;
     using TMA_B = decltype(make_tma_copy(GmemTiledCopyB{}, make_tensor(make_gmem_ptr(static_cast<float const*>(nullptr)), ShapeB{}, StrideB{}),
                                         SmemLayoutBiasHalf{}, make_shape(_256{}, _8{}), Int<CR>{}));
-    // ABLATION (timing only, flag 512): the h = 1 halves are fetched with a 1 KB box (garbage bias for those chunks): halves the bias L2 stream
+    // Timing-only ablation: load just 1 KB of each bias slot's second half, giving wrong outputs.
     static constexpr bool kThinH1 = (kFlags_ & 512) != 0;
     using SmemLayoutBiasThin = Layout<Shape<_256, _1>, Stride<_1, _256>>;
     using TMA_BT = decltype(make_tma_copy(SM90_TMA_LOAD{}, make_tensor(make_gmem_ptr(static_cast<float const*>(nullptr)), ShapeB{}, StrideB{}),
                                         SmemLayoutBiasThin{}, make_shape(_256{}, _1{}), _1{}));
 
-    static constexpr uint32_t kBytesQ = kBlockM * kHeadDim * sizeof(Element);          // per row
-    static constexpr uint32_t kBytesK = kBlockN * kHeadDim * sizeof(Element), kBytesV = kBytesK;   // K, V of one stage (separate transactions)
+    static constexpr uint32_t kBytesQ = kBlockM * kHeadDim * sizeof(Element);
+    static constexpr uint32_t kBytesK = kBlockN * kHeadDim * sizeof(Element), kBytesV = kBytesK;
     static constexpr uint32_t kBytesHalf = kHalfElems * sizeof(float);
 
-    using PipeKV = Pipe<kStagesKV>;                              // full: K and V transactions (2 arrivals); empty = V free (after the tile's last PV)
-    using PipeK = Pipe<kStagesKV>;                               // empty only: K free (after the tile's last QK retired); its full barriers are unused
-    using PipeB = Pipe<kHalves>;                                 // empty[m]: half slot m = 2c + h free; full[c] (c < 4 used): both halves of slot c landed (2 transactions)
-    static constexpr int kArrivalsKV = 4;                        // one per WARP of the owning consumer warpgroup, each after its own wgmma wait: wgmma completion
-                                                                 // (wgmma.wait_group) is tracked per warp, so one warp's wait says nothing about a lagging sibling's operand reads
-    static constexpr int kArrivalsB = kNumMmaWG * 4 * CR;        // one per consumer WARP of every CTA of the cluster (lane 0 after __syncwarp, once its lanes' init loads have completed)
+    using PipeKV = Pipe<kStagesKV>;
+    using PipeK = Pipe<kStagesKV>;
+    using PipeB = Pipe<kHalves>;
+    static constexpr int kArrivalsKV = 4;  // One arrival per warp, since wgmma completion is tracked per warp.
+    static constexpr int kArrivalsB = kNumMmaWG * 4 * CR;
 
     struct SharedStorage {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, 1024> smem_q;
@@ -168,54 +132,52 @@ struct Traits {
         typename PipeKV::SharedStorage pipe_kv;
         typename PipeK::SharedStorage pipe_k;
         typename PipeB::SharedStorage pipe_b;
-        int bad;                                                     // some row of this CTA tile failed validation (hot pass)
+        int bad;
         cutlass::arch::ClusterTransactionBarrier barrier_q;
     };
 
     struct Params {
         TMA_Q tma_q; TMA_K tma_k; TMA_V tma_v; TMA_B tma_b; TMA_BT tma_bt;
         ShapeQK shape_qk; ShapeB shape_b;
-        Element* out; int64_t so_b, so_n, so_h, so_s;                 // out [B,N,H,S,D] element strides (d stride 1)
+        Element* out; int64_t so_b, so_n, so_h, so_s;
         int S, N, H, n_qtiles, n_ktiles;
         float scale;
-        unsigned long long* trace;                                     // kFlags & 16: clock64 stamps of CTA (1,1,0), [wg][chunk<32][8]
-        int zero;                                                      // always 0: multiplies the period counter into operand bases (defeats LICM, stays uniform)
-        int* fix;                                                      // fix list: fix[0] = count (atomic), then (qtile, rowgroup, bh) triples; hot pass appends, SAFE pass consumes
-        int* fix_total;                                                // device census: the SAFE pass adds this call's count (FALLBACKS['fix_tiles'])
-        int force_fix;                                                 // debug: every CTA tile goes on the fix list (everything recomputed by the SAFE pass)
-        // key masks (all null when the call has no mask): see stage_mask in m1_binding.cu
-        uint32_t const* maskw;                                         // [B, N, 4 * n_ktiles] attended-key bits per row (bit k%32 of word k/32), zero-padded
-        uint8_t const* rowkind;                                        // [B, N]: 0 = row mask == batch OR (folded into -inf bias columns), 1 = irregular INTERVAL (one contiguous run of
-                                                                       // attended keys: mask words only on its boundary tiles), 3 = irregular RAGGED (words on every tile), 2 = fully masked (uniform mean of v)
-        int const* kcend;                                              // [B]: 32-key columns up to the batch's last attended key (dead trailing columns skipped)
-        int const* kcstart;                                            // [B]: first 32-key column holding an attended key
-        int wpr;                                                       // mask words per row = 4 * (n_ktiles + 1)
-        int const* rowkc0;                                             // [B, N]: the row's first 32-key column holding an attended key
-        int const* rowkc1;                                             // [B, N]: one past the row's last such column (0, 0 for a fully-masked row)
+        unsigned long long* trace;
+        int zero;  // Always 0, but opaque to the compiler.
+        int* fix;  // fix[0] = count, then (qtile, rowgroup, bh) triples of tiles to recompute.
+        int* fix_total;
+        int force_fix;
+        uint32_t const* maskw;
+        // [B, N] mask kind: 0 regular (mask equals the union over all rows), 1 or 3 irregular, 2 fully masked.
+        uint8_t const* rowkind;
+        int const* kcend;
+        int const* kcstart;
+        int wpr;
+        int const* rowkc0;
+        int const* rowkc1;
     };
 };
 
 __device__ __forceinline__ float ex2_approx(float x) { float y; asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 
-// ---------------------------------------------------------------------------------------------------------------------
 template <class T>
 __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID_CONSTANT typename T::Params const params) {
     using Element = typename T::Element;
     constexpr int R = T::R, kBlockM = T::kBlockM, kBlockN = T::kBlockN, kHeadDim = T::kHeadDim, CW = T::CW;
-    constexpr bool kCheckB = (T::kFlags & 65536) != 0;           // DEBUG: re-read each bias fragment just before its half-slot release and count mismatches vs the init registers in fix_total[1]
-    constexpr int kStagger = (T::kFlags & 8388608) ? 200 : ((T::kFlags & 16777216) ? 400 : 0);   // A/B: one-time de-phasing of the 3 consumer warpgroups after the start sync (WG w spins w*kStagger cycles), never re-aligned
-    constexpr bool kQK1 = (T::kFlags & 2097152) != 0;            // flag 2097152: QK issued ONE chunk ahead (wait<1>) instead of two: -1..-2 % sustained at S <= 2048, +2.4..+3.7 % at 4096 (power-bound) -> not the default
-    constexpr bool kNoProbe = (T::kFlags & 524288) == 0;         // default: blocking waits at the point of use; flag 524288 = the older early test_wait probes + ready tokens (+8 instr/chunk, measured 0.7 % slower)
-    constexpr bool kRelAlways = (T::kFlags & 262144) == 0;       // default: bias half-slot release site unconditional, its electing predicate exact (no arrival for a chunk past the range); flag = the release wrapped in a per-chunk branch (ablation)
-    constexpr bool kReplayOps = (T::kFlags & 128) != 0;          // ABLATION (timing only): replay (no traffic after the first fill) but consumers still execute every barrier probe/arrive (on completed phases)
-    constexpr bool kSafe = T::kSafe;                             // the exact running-max instantiation that recomputes the CTA tiles listed by the hot pass (fix list)
+    constexpr bool kCheckB = (T::kFlags & 65536) != 0;
+    constexpr int kStagger = (T::kFlags & 8388608) ? 200 : ((T::kFlags & 16777216) ? 400 : 0);
+    constexpr bool kQK1 = (T::kFlags & 2097152) != 0;
+    constexpr bool kNoProbe = (T::kFlags & 524288) == 0;
+    constexpr bool kRelAlways = (T::kFlags & 262144) == 0;
+    constexpr bool kReplayOps = (T::kFlags & 128) != 0;
+    constexpr bool kSafe = T::kSafe;
     constexpr bool kList = T::kList;
     constexpr bool kTrace = (T::kFlags & 16) != 0, kNoBias = (T::kFlags & 1) != 0, kReplay = (T::kFlags & 2) != 0 || kReplayOps;
-    constexpr bool kNoWait = (T::kFlags & 4) != 0;              // ABLATION (timing only): consumers never wait on full barriers inside the loop (races; producer keeps streaming)
-    constexpr bool kPrmtPack = (T::kFlags & 8) != 0;             // P -> bf16 by truncation (PRMT, ALU pipe) instead of round-to-nearest (F2FP, XU pipe)
-    constexpr bool kSyncPeriod = (T::kFlags & 64) != 0;          // re-align the 3 consumer warpgroups at every period drain (bounds their skew to keep the shared bias ring's slack usable)
-    constexpr bool kRing = (T::kFlags & 32) != 0;                // the 3 consumer warpgroups take turns on the exponential phase (named-barrier token ring 0 -> 1 -> 2 -> 0):
-                                                                 // one warp per SM sub-partition owns the MUFU pipe at a time instead of three sharing it at 1/3 rate each
+    // Timing-only ablation: consumers skip full-barrier waits in the loop, which races with TMA loads.
+    constexpr bool kNoWait = (T::kFlags & 4) != 0;
+    constexpr bool kPrmtPack = (T::kFlags & 8) != 0;
+    constexpr bool kSyncPeriod = (T::kFlags & 64) != 0;
+    constexpr bool kRing = (T::kFlags & 32) != 0;
     using SharedStorage = typename T::SharedStorage;
     extern __shared__ char smem_buf[];
     SharedStorage& shared = *reinterpret_cast<SharedStorage*>(smem_buf);
@@ -227,15 +189,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     int const lane = tid % 32;
 
     constexpr int CR = T::CR;
-    uint32_t const self_rank = (CR > 1) ? cute::block_rank_in_cluster() : 0u;   // cluster (1, CR, 1): rank = y parity
+    uint32_t const self_rank = (CR > 1) ? cute::block_rank_in_cluster() : 0u;
     uint32_t const peer_rank = self_rank ^ 1u;
     uint16_t const b_mask = (CR > 1) ? uint16_t(3) : uint16_t(1);
     int const S = params.S;
-    // hot pass: this CTA's tile straight from the grid, decoded here (before the producer's register budget shrinks)
     int const g_qtile = int(blockIdx.x), g_rg = int(blockIdx.y), g_bh = int(blockIdx.z);
     int const g_b = g_bh / params.H, g_h = g_bh % params.H;
 
-    auto init_barriers = [&]() {                                 // (one elected thread) fresh pipeline state for one CTA tile
+    auto init_barriers = [&]() {  // Initialize the barriers for a new CTA tile. Call from one thread.
         shared.barrier_q.init(1);
         T::PipeKV::init(shared.pipe_kv, T::kArrivalsKV, 2);
         T::PipeK::init(shared.pipe_k, T::kArrivalsKV);
@@ -256,16 +217,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     typename T::PipeB pipe_b(shared.pipe_b);
 
     if (wg_idx != 0) {
-        // the all-ones tile of the row-sum MMA
+        // All-ones B operand for the row-sum MMA.
         for (int idx = tid - 128; idx < int(cute::cosize_v<typename T::SmemLayoutOnes>); idx += T::kNumMmaThreads) { shared.smem_ones[idx] = Element(1.f); }
-        cutlass::arch::fence_view_async_shared();                  // generic-proxy smem writes -> visible to wgmma (async proxy)
+        cutlass::arch::fence_view_async_shared();  // Make the generic-proxy smem writes visible to wgmma.
     }
-    if constexpr (CR > 1) { cute::cluster_arrive(); cute::cluster_wait(); } else { __syncthreads(); }   // barrier inits visible cluster-wide before any multicast / remote arrive
+    // Make barrier inits visible cluster-wide before any multicast or remote arrive.
+    if constexpr (CR > 1) { cute::cluster_arrive(); cute::cluster_wait(); } else { __syncthreads(); }
 
-    // ================================================= CTA TILES: (q-tile, row triple rg, b*H + h) ===================================
-    // The hot pass runs exactly one tile (its grid position); the SAFE pass is persistent over the fix list the hot pass wrote. Producer and consumer warpgroups each run their OWN copy of the tile loop inside their role branch (the two
-    // branches never reconverge, so the register reallocation holds in every pass); between list entries all 512 threads meet at a named
-    // barrier, one thread re-initialises the pipeline barriers, and they meet again.
+    // Between fix-list entries, all threads sync while one thread resets the barriers.
     constexpr uint32_t kBarReinit = uint32_t(cutlass::arch::ReservedNamedBarriers::FirstUserBarrier) + 4;
     int const* const list = params.fix;
     int const idx0 = kList ? int(blockIdx.x) : 0;
@@ -275,7 +234,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             if (idx >= count) { return false; }
             qtile = list[1 + 3 * idx]; rg = list[2 + 3 * idx]; bh = list[3 + 3 * idx];
             b = bh / params.H; h = bh % params.H;
-            if (idx != idx0) {                                       // fresh pipeline state for this entry
+            if (idx != idx0) {
                 cutlass::arch::NamedBarrier::sync(T::kNumThreads, kBarReinit);
                 if (warp_idx == 0 && lane_predicate) { init_barriers(); }
                 cutlass::arch::NamedBarrier::sync(T::kNumThreads, kBarReinit);
@@ -286,29 +245,21 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             return idx == 0;
         }
     };
-    // per-tile facts every thread derives identically: first row i0, the 3 row kinds (2 bits each), the CTA's tile stream (key origin
-    // key0 = 32 * kc0, n_tiles tiles), each row's tile range [jb[r], je[r]) inside it and its first live key column f[r].
-    // A row's live key-column range [f, e): a regular row (kind 0) or a fully-masked one (kind 2) takes the batch's attended range (a
-    // fully-masked batch: 1 column of -inf), an irregular row (kinds 1, 3) its own. The CTA stream covers the union over the rows sharing
-    // its bias ring (its R rows, and the peer CTA's R rows when the bias is multicast across a row-group pair); row r consumes only tiles
-    // [jb[r], je[r]) of it (jb even, so tile parity inside the row's own stream equals the CTA stream's): the producer loads row r's K/V for
-    // those tiles only and warpgroup r runs the chunk loop over them, taking part in the shared bias ring's protocol for the tiles before
-    // and after (follow_tile). A regular / uniform row's range is the whole stream. No mask: every range is the whole key axis.
-    // lockstep: the E-token ring / per-period sync ablations and schedule W need the three warpgroups on the same tiles (every row takes the whole stream)
+    // `kRing`, `kSyncPeriod` and `kW` need all rows to cover the same key tiles.
     constexpr bool kLockstep = (T::kFlags & (32 | 64)) != 0 || T::kW;
-    // dead: every row sharing the tile's bias stream (its R rows, clamped at N - 1, and the cluster peer's) is fully masked (kind 2). Their
-    // output is written by uniform_rows_kernel whatever this kernel stores, so such a tile streams and computes nothing: both roles leave it
-    // right after derive (CTA-uniform; with CR > 1 both CTAs of the pair see the same 2R kinds and leave together).
+    // Compute each row's mask kind and tile range, and the CTA's key range.
+    //
+    // `dead` means all rows here and in any cluster peer are fully masked.
     auto derive = [&](int rg, int b, int& i0, int& kind3, int& kc0, int& n_tiles, int (&jb)[R], int (&je)[R], int (&f)[R], bool& dead) __attribute__((always_inline)) {
-        i0 = rg * R;                                             // rows >= N (incl. cluster padding): loaded clamped, never stored
+        i0 = rg * R;  // Rows >= N are clamped on load and never stored.
         kind3 = 0;
         dead = false;
         int const kcmax = 4 * params.n_ktiles - 1;
-        kc0 = 0; int kc1 = kcmax + 1;                            // no mask: every range is the whole key axis
-        bool anyirr = false;                                     // some row sharing the stream is irregular (else every range is the whole stream: the short path below)
+        kc0 = 0; int kc1 = kcmax + 1;
+        bool anyirr = false;
         int e[R];
-        if (params.rowkind != nullptr) {                         // masked call: every load issued together (one round trip ahead of the first TMA / the prologue)
-            constexpr int RR = R * CR;                           // this CTA's rows, then the bias-pair peer's (they share the stream)
+        if (params.rowkind != nullptr) {
+            constexpr int RR = R * CR;
             int kd[RR], r0[RR], r1[RR];
             #pragma unroll
             for (int r = 0; r < RR; ++r) {
@@ -316,14 +267,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
                 int64_t const row = (int64_t)b * params.N + min(i, params.N - 1);
                 kd[r] = int(params.rowkind[row]); r0[r] = params.rowkc0[row]; r1[r] = params.rowkc1[row];
             }
-            kc0 = min(params.kcstart[b], kcmax); kc1 = max(params.kcend[b], kc0 + 1);   // the batch's attended range (a fully-masked batch: 1 column of -inf)
+            kc0 = min(params.kcstart[b], kcmax); kc1 = max(params.kcend[b], kc0 + 1);
             int kinds = 0;
             #pragma unroll
             for (int r = 0; r < RR; ++r) { kinds |= kd[r] << (2 * r); }
             kind3 = kinds & ((1 << (2 * R)) - 1);
-            dead = kinds == (0xAAA & ((1 << (2 * RR)) - 1));    // every 2-bit kind == 2
+            dead = kinds == (0xAAA & ((1 << (2 * RR)) - 1));
             anyirr = (kinds & 0x555) != 0 && !kLockstep;
-            if (anyirr) {                                        // an irregular row takes its own attended range, a regular / fully-masked one the batch's; the stream is their union
+            if (anyirr) {
                 int const bk0 = kc0, bk1 = kc1;
                 kc0 = INT_MAX; kc1 = 0;
                 #pragma unroll
@@ -342,27 +293,23 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             else { f[r] = kc0; jb[r] = 0; je[r] = n_tiles; }
         }
     };
-    // irregular rows (their own mask words differ from the batch OR) are masked per chunk inside the loop (+0.8 % time on every call, A/B);
-    // flag 4096 = the lean loop without it, which sends a CTA tile with an irregular row to the fix list instead
+    // Outside `kSafe`, flag 4096 sends tiles with irregular rows to the fix list instead of masking them.
     constexpr bool kMaskInKernelC = kSafe || (T::kFlags & 4096) == 0;
 
     if (wg_idx == 0) {
-        // =============================================== PRODUCER =====================================================
         cutlass::arch::warpgroup_reg_dealloc<32>();              // 128*32 + 384*160 = 65536
         for (int idx = idx0; ; idx += int(gridDim.x)) {
         int qtile, rg, bh, b, h, i0, kind3, kc0, n_tiles; int jb[R], je[R], fr[R]; bool dead;
         if (!decode(idx, qtile, rg, bh, b, h)) { break; }
         int const warp_idx_in_wg = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
-        // Q of the R rows (independent of the mask facts): issued FIRST, so its latency covers the round trip of derive's loads that the
-        // K/V and bias coordinates wait for (the lean loop issues it after the fix-list decision: a tile it hands to the SAFE pass loads nothing)
         auto issue_q = [&]() __attribute__((always_inline)) {
             if (warp_idx_in_wg == 1 && lane_predicate) {
                 Tensor sQ = make_tensor(make_smem_ptr(shared.smem_q.data()), typename T::SmemLayoutQ{});
-                Tensor mQ = params.tma_q.get_tma_tensor(params.shape_qk)(_, _, h, _, b);                 // (S, D, N)
-                Tensor gQ = local_tile(mQ, make_shape(Int<kBlockM>{}, Int<kHeadDim>{}), make_coord(qtile, _0{}, _));      // (M, D, N)
+                Tensor mQ = params.tma_q.get_tma_tensor(params.shape_qk)(_, _, h, _, b);
+                Tensor gQ = local_tile(mQ, make_shape(Int<kBlockM>{}, Int<kHeadDim>{}), make_coord(qtile, _0{}, _));
                 auto block_tma_q = params.tma_q.get_slice(_0{});
-                Tensor tQgQ = group_modes<0, 3>(block_tma_q.partition_S(gQ));      // (TMA, N)
-                Tensor tQsQ = group_modes<0, 3>(block_tma_q.partition_D(sQ));      // (TMA, R)
+                Tensor tQgQ = group_modes<0, 3>(block_tma_q.partition_S(gQ));
+                Tensor tQsQ = group_modes<0, 3>(block_tma_q.partition_D(sQ));
                 shared.barrier_q.arrive_and_expect_tx(T::kBytesQ * R);
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
@@ -373,14 +320,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         };
         if constexpr (kMaskInKernelC) { issue_q(); }
         derive(rg, b, i0, kind3, kc0, n_tiles, jb, je, fr, dead); (void)fr;
-        if constexpr (kSafe) { if (idx == idx0 && idx == 0 && tid == 0 && params.fix_total != nullptr) { atomicAdd(params.fix_total, *reinterpret_cast<int const volatile*>(list)); } }   // census, once per call
-        if (dead) {                                              // every row fully masked (uniform_rows_kernel writes them): no K/V/bias stream; the consumers await the Q load and leave too
-            if constexpr (!kSafe && (T::kFlags & 2048) == 0) {   // force_fix keeps its meaning (every tile listed; the SAFE pass leaves the tile the same way)
+        if constexpr (kSafe) { if (idx == idx0 && idx == 0 && tid == 0 && params.fix_total != nullptr) { atomicAdd(params.fix_total, *reinterpret_cast<int const volatile*>(list)); } }
+        if (dead) {  // The caller must run `uniform_rows_kernel` to fill in fully masked rows.
+            if constexpr (!kSafe && (T::kFlags & 2048) == 0) {
                 if (params.force_fix != 0 && tid == 0) { int const slot = atomicAdd(params.fix, 1); params.fix[1 + 3 * slot] = qtile; params.fix[2 + 3 * slot] = rg; params.fix[3 + 3 * slot] = bh; }
             }
             if constexpr (!kList) { break; } else { continue; }
         }
-        if constexpr (!kMaskInKernelC) {                         // lean loop: a CTA tile with an irregular row goes straight to the fix list (SAFE pass)
+        if constexpr (!kMaskInKernelC) {
             if ((kind3 & 0x15) != 0) {
                 if (tid == 0) { int const slot = atomicAdd(params.fix, 1); params.fix[1 + 3 * slot] = qtile; params.fix[2 + 3 * slot] = rg; params.fix[3 + 3 * slot] = bh; }
                 break;
@@ -389,28 +336,27 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         int const key0 = 32 * kc0;
         if constexpr (!kMaskInKernelC) { issue_q(); }
         if (warp_idx_in_wg == 1 && lane_predicate) {
-            // ---- the K/V stream: tile j, row w -> stage (j & 1) * R + w (use = the tile's index among row w's own tiles >> 1); K waits for the K-free barrier, V for V-free
             Tensor sK = make_tensor(make_smem_ptr(shared.smem_k.data()), typename T::SmemLayoutK{});
             Tensor sV = make_tensor(make_smem_ptr(shared.smem_v.data()), typename T::SmemLayoutV{});
-            Tensor mK = params.tma_k.get_tma_tensor(params.shape_qk)(_, _, h, _, b);                 // (S, D, N)
-            Tensor mV = params.tma_v.get_tma_tensor(params.shape_qk)(_, _, h, _, b);                 // (S, D, N)
-            // the key stream starts at key0 (a multiple of 32): tile j covers keys key0 + 128 j .. +127 (TMA zero-fills keys >= S)
-            Tensor gK = local_tile(domain_offset(make_coord(key0, _0{}, _0{}), mK), make_shape(Int<kBlockN>{}, Int<kHeadDim>{}), make_coord(_, _0{}, _));   // (BN, D, ktile, N)
-            Tensor gV = local_tile(domain_offset(make_coord(key0, _0{}, _0{}), mV), make_shape(Int<kBlockN>{}, Int<kHeadDim>{}), make_coord(_, _0{}, _));   // (BN, D, ktile, N)
+            Tensor mK = params.tma_k.get_tma_tensor(params.shape_qk)(_, _, h, _, b);
+            Tensor mV = params.tma_v.get_tma_tensor(params.shape_qk)(_, _, h, _, b);
+            // Tile j starts at key key0 + 128 * j. TMA zero-fills keys >= S.
+            Tensor gK = local_tile(domain_offset(make_coord(key0, _0{}, _0{}), mK), make_shape(Int<kBlockN>{}, Int<kHeadDim>{}), make_coord(_, _0{}, _));
+            Tensor gV = local_tile(domain_offset(make_coord(key0, _0{}, _0{}), mV), make_shape(Int<kBlockN>{}, Int<kHeadDim>{}), make_coord(_, _0{}, _));
             auto block_tma_k = params.tma_k.get_slice(_0{});
-            Tensor tKgK = group_modes<0, 3>(block_tma_k.partition_S(gK));      // (TMA, ktile, N)
-            Tensor tKsK = group_modes<0, 3>(block_tma_k.partition_D(sK));      // (TMA, st)
+            Tensor tKgK = group_modes<0, 3>(block_tma_k.partition_S(gK));
+            Tensor tKsK = group_modes<0, 3>(block_tma_k.partition_D(sK));
             auto block_tma_v = params.tma_v.get_slice(_0{});
-            Tensor tVgV = group_modes<0, 3>(block_tma_v.partition_S(gV));      // (TMA, ktile, N)
-            Tensor tVsV = group_modes<0, 3>(block_tma_v.partition_D(sV));      // (TMA, st)
+            Tensor tVgV = group_modes<0, 3>(block_tma_v.partition_S(gV));
+            Tensor tVsV = group_modes<0, 3>(block_tma_v.partition_D(sV));
 
             for (int j = 0; j < n_tiles; ++j) {
-                if (kReplay && j >= 2) { break; }                                  // ABLATION (timing only): first ring fill, no traffic afterwards
+                if (kReplay && j >= 2) { break; }
                 int const set = (j & 1) * R;
                 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    if (j < jb[r] || j >= je[r]) { continue; }                      // row r does not consume this tile (outside its live range)
-                    uint32_t const kph = ((j - jb[r]) >> 1) & 1;                    // use parity of stage (set, r): counted over row r's own tiles
+                    if (j < jb[r] || j >= je[r]) { continue; }
+                    uint32_t const kph = ((j - jb[r]) >> 1) & 1;
                     int const i = min(i0 + r, params.N - 1);
                     int const st = set + r;
                     pipe_k.producer_wait_empty(st, kph);
@@ -429,12 +375,11 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
                 }
             }
         } else if (warp_idx_in_wg == 0 && lane_predicate) {
-            // ---- the bias stream: tile j, half slot m = 2c + h <- staged block 2*kc + h = 2*kc0 + 8j + m (use j: phase j & 1)
             int const blk0 = 2 * kc0;
             auto sB_half = [&](int mm) { return make_tensor(make_smem_ptr(shared.smem_bias.data() + mm * T::kHalfElems), typename T::SmemLayoutBiasHalf{}); };
-            Tensor gB = params.tma_b.get_tma_tensor(params.shape_b)(_, _, _, qtile, bh);             // (256, 8, 8*nk)
-            auto block_tma_b = params.tma_b.get_slice(int(self_rank));      // CR > 1: this CTA's half of every box, multicast to both
-            Tensor tBgB = group_modes<0, 3>(block_tma_b.partition_S(gB));      // (TMA, 8*nk)
+            Tensor gB = params.tma_b.get_tma_tensor(params.shape_b)(_, _, _, qtile, bh);
+            auto block_tma_b = params.tma_b.get_slice(int(self_rank));
+            Tensor tBgB = group_modes<0, 3>(block_tma_b.partition_S(gB));
             auto tBsB = [&](int mm) { return group_modes<0, 3>(block_tma_b.partition_D(sB_half(mm))); };
             Tensor gBt = params.tma_bt.get_tma_tensor(params.shape_b)(_, _, _, qtile, bh);
             auto block_tma_bt = params.tma_bt.get_slice(_0{});
@@ -446,6 +391,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
                 #pragma unroll
                 for (int mm = 0; mm < T::kHalves; ++mm) {
                     pipe_b.producer_wait_empty(mm, bph);
+                    cutlass::arch::fence_view_async_shared();  // Order the consumers' reads of this slot before the TMA refill.
                     if (T::kThinH1 && (mm & 1)) {
                         pipe_b.producer_expect(mm >> 1, 1024u);
                         copy(params.tma_bt.with(*pipe_b.full_barrier(mm >> 1), 0), tBgBt(_, blk0 + 8 * j + mm), tBsBt(mm));
@@ -457,31 +403,31 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             }
         }
         if constexpr (!kList) { break; }
-        }   // producer tile loop
-        if constexpr (CR > 1) { cute::cluster_arrive(); cute::cluster_wait(); }   // smem (barriers, multicast destinations) outlives the peer's traffic
+        }
+        // Keep smem alive until the peer CTA's traffic is done.
+        if constexpr (CR > 1) { cute::cluster_arrive(); cute::cluster_wait(); }
         return;
     }
     {
-    // ================================================= CONSUMERS ======================================================
     cutlass::arch::warpgroup_reg_alloc<160>();
     for (int idx = idx0; ; idx += int(gridDim.x)) {
     int qtile, rg, bh, b, h, i0, kind3, kc0, n_tiles; int jb_[R], je_[R], fr_[R]; bool dead;
     if (!decode(idx, qtile, rg, bh, b, h)) { break; }
     derive(rg, b, i0, kind3, kc0, n_tiles, jb_, je_, fr_, dead);
-    if (dead) {                                                  // every row fully masked: nothing to compute (uniform_rows_kernel writes these rows; the producer streams nothing)
-        if constexpr (kMaskInKernelC) { shared.barrier_q.wait(0); asm volatile("" ::: "memory"); }   // the tile's Q load was issued ahead of the row kinds: it must land before the CTA retires / the barriers are re-initialised
+    if (dead) {  // All rows are fully masked, so nothing is computed.
+        // The Q load must land before the CTA exits or the barriers are reset.
+        if constexpr (kMaskInKernelC) { shared.barrier_q.wait(0); asm volatile("" ::: "memory"); }
         if constexpr (!kList) { break; } else { continue; }
     }
-    if constexpr (!kMaskInKernelC) { if ((kind3 & 0x15) != 0) { break; } }   // -> fix list (the producer thread appended the tile)
-    int const thread_idx = tid - 128;                            // 0..383
-    int const cwg = int(__reduce_max_sync(0xffffffffu, unsigned(thread_idx) / 128u));   // uniform register: this warpgroup's row
+    if constexpr (!kMaskInKernelC) { if ((kind3 & 0x15) != 0) { break; } }
+    int const thread_idx = tid - 128;
+    int const cwg = int(__reduce_max_sync(0xffffffffu, unsigned(thread_idx) / 128u));
     int const t128 = thread_idx % 128;
     bool const wg_leader = t128 == 0;
     bool const warp_leader = lane == 0;
-    // this warpgroup's row consumes tiles [jb_w, jb_w + n_w) of the CTA stream (derive), n_trail tiles follow them; its first live key column is f_w (absolute)
     int const jb_w = (cwg == 0) ? jb_[0] : ((cwg == 1) ? jb_[1] : jb_[2]);
     int const n_w = ((cwg == 0) ? je_[0] : ((cwg == 1) ? je_[1] : je_[2])) - jb_w;
-    int const n_trail = n_tiles - jb_w - n_w;                   // 0 for a regular / uniform row (range = the whole stream)
+    int const n_trail = n_tiles - jb_w - n_w;
     int const f_w = (cwg == 0) ? fr_[0] : ((cwg == 1) ? fr_[1] : fr_[2]);
     bool const tracer = kTrace && wg_leader && params.trace != nullptr && qtile == 1 && rg == 1 && bh == 0;
     auto stamp = [&](int it, int k) __attribute__((always_inline)) {
@@ -489,7 +435,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     };
     float const scale = params.scale;
     constexpr float kLog2e = 1.4426950408889634f;
-    float const c_l2 = scale * kLog2e;                           // x (log2 units) = S * c_l2 + nm, S = q.k + bias/scale
+    float const c_l2 = scale * kLog2e;
 
     typename T::TiledMmaQK tiled_mma_qk;
     typename T::TiledMmaQKr tiled_mma_qkr;
@@ -502,15 +448,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     auto thr_mma_pv = tiled_mma_pv.get_thread_slice(t128);
     auto thr_mma_l = tiled_mma_l.get_thread_slice(t128);
     Tensor sOnes = make_tensor(make_smem_ptr(shared.smem_ones.data()), typename T::SmemLayoutOnes{});
-    Tensor tOnes = wg_mma_l.partition_fragment_B(sOnes);          // (frag, 1, 2 (k-block))
-    int const kv0 = cwg;                                         // this warpgroup's K/V stage of set 0 (set s -> stage kv0 + s*R)
+    Tensor tOnes = wg_mma_l.partition_fragment_B(sOnes);
+    int const kv0 = cwg;
 
     Tensor sQ = make_tensor(make_smem_ptr(shared.smem_q.data()), typename T::SmemLayoutQ{});
-    Tensor tQ = wg_mma_qk.partition_fragment_A(local_tile(sQ, make_shape(_64{}, Int<kHeadDim>{}), make_coord(_, _0{}, _)));   // (frag, 1, 2 (k-block), 2 (h), R) smem descriptors
+    Tensor tQ = wg_mma_qk.partition_fragment_A(local_tile(sQ, make_shape(_64{}, Int<kHeadDim>{}), make_coord(_, _0{}, _)));
     static_assert(decltype(size<2>(tQ))::value == 2 && decltype(size<3>(tQ))::value == 2 && decltype(size<4>(tQ))::value == R);
-    // register copies of this warpgroup's two 64 x 32 Q halves (kQinRegs): A fragments of the RS wgmma, filled by LDSM after the Q barrier
     auto thr_mma_qkr = tiled_mma_qkr.get_thread_slice(t128);
-    Tensor tQr0 = thr_mma_qkr.partition_fragment_A(local_tile(sQ(_, _, 0), make_shape(_64{}, Int<kHeadDim>{}), make_coord(0, 0)));   // (frag, 1, 2 (k-block))
+    Tensor tQr0 = thr_mma_qkr.partition_fragment_A(local_tile(sQ(_, _, 0), make_shape(_64{}, Int<kHeadDim>{}), make_coord(0, 0)));
     Tensor tQr1 = make_fragment_like(tQr0);
     auto load_q_regs = [&]() __attribute__((always_inline)) {
         if constexpr (kQinRegs) {
@@ -525,66 +470,53 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             }
         }
     };
-    // K / V operand descriptor tensors over (k-block, chunk column c, stage of set 0|1), based at this warpgroup's stage of set 0 and
-    // offset by params.zero * p per period (== 0; keeps the per-period descriptors out of loop-invariant hoisting, on the uniform path)
+    // K and V descriptors. Loops offset them by `params.zero * p`, which is always 0, to prevent hoisting.
     auto mk_K = [&](int zoff) {
         Tensor sKz = make_tensor(make_smem_ptr(shared.smem_k.data() + cwg * T::kStageElemsK + zoff), typename T::SmemLayoutK{});
         if constexpr (kQinRegs) { return tiled_mma_qkr.get_slice(0).partition_fragment_B(local_tile(sKz, make_shape(Int<CW>{}, Int<kHeadDim>{}), make_coord(_, _0{}))); }
-        else { return wg_mma_qk.partition_fragment_B(local_tile(sKz, make_shape(Int<CW>{}, Int<kHeadDim>{}), make_coord(_, _0{}))); }        // (frag, 1, 2, c, st)
+        else { return wg_mma_qk.partition_fragment_B(local_tile(sKz, make_shape(Int<CW>{}, Int<kHeadDim>{}), make_coord(_, _0{}))); }
     };
     auto mk_V = [&](int zoff) {
-        Tensor sVz = make_tensor(make_smem_ptr(shared.smem_v.data() + cwg * T::kStageElemsV + zoff), typename T::SmemLayoutVt{});    // (D, BN, st) view
-        return wg_mma_pv.partition_fragment_B(local_tile(sVz, make_shape(Int<kHeadDim>{}, Int<CW>{}), make_coord(_0{}, _)));       // (frag, 1, 2, c, st)
+        Tensor sVz = make_tensor(make_smem_ptr(shared.smem_v.data() + cwg * T::kStageElemsV + zoff), typename T::SmemLayoutVt{});
+        return wg_mma_pv.partition_fragment_B(local_tile(sVz, make_shape(Int<kHeadDim>{}, Int<CW>{}), make_coord(_0{}, _)));
     };
     using OpK = decltype(mk_K(0)); using OpV = decltype(mk_V(0));
 
     Tensor cO = make_identity_tensor(make_shape(_64{}, Int<kHeadDim>{}));
     Tensor tOcO = thr_mma_pv.partition_C(cO);
     Tensor tOcO_rc = make_tensor(tOcO.data(), flash::convert_layout_acc_rowcol(tOcO.layout()));
-    using AccC = decltype(partition_fragment_C(tiled_mma_qk, make_shape(_64{}, Int<CW>{})));                  // 16 fp32
-    using AccO = decltype(partition_fragment_C(tiled_mma_pv, make_shape(_64{}, Int<kHeadDim>{})));            // 16 fp32
-    using AccL = decltype(partition_fragment_C(tiled_mma_l, make_shape(_64{}, _8{})));                         // 4 fp32: rows (mi) x 2 equal columns
+    using AccC = decltype(partition_fragment_C(tiled_mma_qk, make_shape(_64{}, Int<CW>{})));
+    using AccO = decltype(partition_fragment_C(tiled_mma_pv, make_shape(_64{}, Int<kHeadDim>{})));
+    using AccL = decltype(partition_fragment_C(tiled_mma_l, make_shape(_64{}, _8{})));
     static_assert(decltype(size(AccC{}))::value == 16 && decltype(size(AccO{}))::value == 16 && decltype(size(AccL{}))::value == 4);
-    constexpr int kNRows = 2, kNC = CW / 4, kNKB = CW / 16;      // accumulator rows / rowcol columns per thread per chunk, PV k-blocks
+    constexpr int kNRows = 2, kNC = CW / 4, kNKB = CW / 16;
     constexpr int kNColsO = kHeadDim / 4;
-    AccO acc_o[2];                                               // per q half h
-    AccL acc_l[2];                                               // row sums per half
-    AccC accC[4];                                                // S chunk k in accC[k & 3] (QK issued two chunks ahead)
+    AccO acc_o[2];  // Output per 64-query half.
+    AccL acc_l[2];  // Row sums per q half.
+    AccC accC[4];  // Score accumulators for the key chunks in flight.
     auto p_proto = make_tensor_like<Element>(make_tensor(accC[0].data(), flash::convert_layout_acc_Aregs<typename T::TiledMmaPV>(accC[0].layout())));
-    decltype(p_proto) PCb[2];                                    // bf16 P of chunk k in PCb[k & 1]
+    decltype(p_proto) PCb[2];  // Double-buffered attention weights (P) in bf16.
     static_assert(decltype(size<2>(p_proto))::value == kNKB);
-    float nm[2][kNRows];                                         // per (h, accumulator row) offset, log2 units (see seeding below)
-    int const kind = (kind3 >> (2 * cwg)) & 3;                   // this warpgroup's row: 0 regular, 1 / 3 irregular (apply its mask words), 2 fully masked (output = mean of v, written by uniform_rows_kernel; next to a live row it is computed here as a regular row and not validated -- a tile of only such rows was left above)
-    // irregular rows (mask != the batch OR): their mask words are applied per chunk inside the loop (kMaskInKernel, the default; the lean
-    // flag-4096 build sends their CTA tile to the fix list instead)
+    float nm[2][kNRows];  // Exponent offset per (half, accumulator row), in log2 units.
+    int const kind = (kind3 >> (2 * cwg)) & 3;
     constexpr bool kMaskInKernel = kMaskInKernelC;
-    bool const irregular = ((kind & 1) != 0) && kMaskInKernel, ragged = (kind == 3) || kLockstep, uniform = kind == 2;   // kind 1: one contiguous run (mask words only on its boundary tiles), 3: ragged (words on every tile; lockstep builds treat every irregular row so)
-    bool bad = (((kind & 1) != 0) && !kMaskInKernel) || (!kSafe && params.force_fix != 0);   // this thread has a row the hot pass cannot finish: the CTA tile goes on the fix list
-    uint32_t const* maskrow = irregular ? params.maskw + ((int64_t)b * params.N + min(i0 + cwg, params.N - 1)) * params.wpr + kc0 + 4 * jb_w : nullptr;   // word of this warpgroup's chunk column x (relative to its first tile) at maskrow[x]
-    // Which of this warpgroup's tiles apply the row's mask words: an interval row needs them only in the tile holding its first live
-    // column (tile jf01 in {0, 1} of its range; tile 0 before it is dead and takes the words too) and in its last tile; a ragged row in all.
-    // Evaluated per GENERAL period into 3 bits (tiles 2p, 2p+1, 2p+2: word_tiles), tested per chunk with a compile-time tile index
-    // (the SAFE pass applies an irregular row's words on every tile instead: nothing of this stays live there).
+    bool const irregular = ((kind & 1) != 0) && kMaskInKernel, ragged = (kind == 3) || kLockstep, uniform = kind == 2;
+    // If true, this tile goes on the fix list.
+    bool bad = (((kind & 1) != 0) && !kMaskInKernel) || (!kSafe && params.force_fix != 0);
+    // maskrow[x] is the 32-bit mask of keys 32x to 32x + 31, counted from this row's first tile.
+    uint32_t const* maskrow = irregular ? params.maskw + ((int64_t)b * params.N + min(i0 + cwg, params.N - 1)) * params.wpr + kc0 + 4 * jb_w : nullptr;
     int const jf01 = ragged ? (1 << 28) : (f_w - kc0) / 4 - jb_w;
-    auto word_tiles = [&](int p2) __attribute__((always_inline)) -> uint32_t {   // p2 = 2p
+    auto word_tiles = [&](int p2) __attribute__((always_inline)) -> uint32_t {
         return uint32_t(p2 <= jf01 || p2 == n_w - 1) | (uint32_t(p2 + 1 <= jf01 || p2 + 1 == n_w - 1) << 1) | (uint32_t(p2 + 2 <= jf01 || p2 + 2 == n_w - 1) << 2);
     };
     uint32_t wt = word_tiles(0);
-    // Bias half-slot releases are EXACT: one arrival per half slot per tile of this warpgroup's range, none for the chunks the schedule runs
-    // past its last tile (their arrival would count into an open phase of a slot the longer rows still stream through). The electing
-    // predicate of a chunk's release is picked by its tile offset in the period (compile-time): lead0 for tile 2p (always inside), lead1 /
-    // lead2 for tiles 2p+1 / 2p+2 = the warp leader AND that tile being inside the range, evaluated once per period.
     bool const lead0 = warp_leader; bool lead1 = warp_leader, lead2 = warp_leader;
-    // Period kinds of this warpgroup: a regular / uniform row (range = the whole CTA stream) runs the STEADY body everywhere; an interval row
-    // runs the GENERAL body in period 0 (first-live-tile words) and from period g_from on (the periods touching its last tile: last-tile
-    // words); a ragged row and the SAFE pass run it everywhere.
     int const g_from = (kSafe || ragged) ? 0 : max((n_w - 2) >> 1, 0);
     clear(acc_o[0]); clear(acc_o[1]); clear(acc_l[0]); clear(acc_l[1]);
-    warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);   // pin the zeroing here
+    warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
 
-    // ---- per-chunk primitives (h, c, st, slot compile-time) ----
-    float const* bias_thread = shared.smem_bias.data() + t128 * 4;           // + slot*4096 + (h*4+u)*512 floats
-    auto check_chunk = [&](AccC const& acc, int c, int hh) __attribute__((always_inline)) {   // DEBUG (kCheckB): does the slot still hold what init loaded?
+    float const* bias_thread = shared.smem_bias.data() + t128 * 4;
+    auto check_chunk = [&](AccC const& acc, int c, int hh) __attribute__((always_inline)) {
         int bad_ = 0;
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -594,7 +526,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
         if (bad_) { atomicAdd(params.fix_total + 1, 1); }
     };
-    auto init_chunk = [&](AccC& acc, auto cc, auto hc) __attribute__((always_inline)) {     // acc <- bias/scale fragment (4 x LDS.128)
+    auto init_chunk = [&](AccC& acc, auto cc, auto hc) __attribute__((always_inline)) {
         constexpr int c = decltype(cc)::value, hh = decltype(hc)::value;
         if constexpr (kNoBias) {
             #pragma unroll
@@ -607,7 +539,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             }
         }
     };
-    auto issue_qk = [&](AccC& acc, OpK const& tK, auto hc, auto cc, auto stc) __attribute__((always_inline)) {   // S += Q_h K_c^T (accumulates onto the bias init)
+    auto issue_qk = [&](AccC& acc, OpK const& tK, auto hc, auto cc, auto stc) __attribute__((always_inline)) {
         constexpr int hh = decltype(hc)::value, c = decltype(cc)::value, st = decltype(stc)::value;
         warpgroup_fence_operand(acc);
         warpgroup_arrive();
@@ -621,9 +553,9 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             #pragma unroll
             for (int kb = 0; kb < 2; ++kb) { cute::gemm(tiled_mma_qk, tQ(_, _, kb, hh, cwg), tK(_, _, kb, c, st), acc); }
         }
-        warpgroup_commit_batch();                                    // no fence here: the accumulator is in flight until the next wait
+        warpgroup_commit_batch();
     };
-    auto issue_pv = [&](decltype(p_proto)& tP, OpV const& tV, auto hc, auto cc, auto stc) __attribute__((always_inline)) {   // no fence on acc_o (chained PVs)
+    auto issue_pv = [&](decltype(p_proto)& tP, OpV const& tV, auto hc, auto cc, auto stc) __attribute__((always_inline)) {
         constexpr int hh = decltype(hc)::value, c = decltype(cc)::value, st = decltype(stc)::value;
         warpgroup_fence_operand(tP);
         warpgroup_arrive();
@@ -631,14 +563,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         #pragma unroll
         for (int kb = 0; kb < kNKB; ++kb) { cute::gemm(tiled_mma_pv, tP(_, _, kb), tV(_, _, kb, c, st), acc_o[hh]); }
         #pragma unroll
-        for (int kb = 0; kb < kNKB; ++kb) { cute::gemm(tiled_mma_l, tP(_, _, kb), tOnes(_, _, kb), acc_l[hh]); }     // same commit group: l over the same bf16 P
+        for (int kb = 0; kb < kNKB; ++kb) { cute::gemm(tiled_mma_l, tP(_, _, kb), tOnes(_, _, kb), acc_l[hh]); }
         warpgroup_commit_batch();
     };
     auto pack_chunk = [&](AccC& acc, decltype(p_proto)& tP) __attribute__((always_inline)) {
         auto dst32 = recast<uint32_t>(tP);
         #pragma unroll
         for (int pr = 0; pr < CW / 4; ++pr) {
-            if constexpr (kPrmtPack) {   // high halves of the two floats: bf16 truncation; the ones-column row sum sees the same values
+            if constexpr (kPrmtPack) {
                 uint32_t u; asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(u) : "r"(__float_as_uint(acc(2 * pr))), "r"(__float_as_uint(acc(2 * pr + 1))));
                 dst32(pr) = u;
             } else {
@@ -647,7 +579,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             }
         }
     };
-    auto chunk_rowmax = [&](AccC& a, int mi) __attribute__((always_inline)) {               // max over this chunk's 32 keys of accumulator row mi (quad shuffles)
+    auto chunk_rowmax = [&](AccC& a, int mi) __attribute__((always_inline)) {
         Tensor s0 = make_tensor(a.data(), flash::convert_layout_acc_rowcol(a.layout()));
         float mx = s0(mi, 0);
         #pragma unroll
@@ -655,21 +587,16 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
         return max(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
     };
-    // ---- per-chunk numerics ahead of the exponentials: irregular rows put -inf on their masked keys (mask word of the chunk, this
-    //      thread's 8 key columns 8u + 2(t%4) + e); rows not yet seeded take their offset from the first chunk holding a finite logit
-    //      (nm = -(max * c_l2) - kShift, ONCE per row; unseeded rows have seen only -inf so far, p = 0 with nm = 0); uniform rows skip both.
-    // Operating point (hot pass): the offset sits kShift = 64 log2 units ABOVE the row max seen at seeding, so the seed key has
-    // p = 2^-64 exactly (a bf16 value: the dominant p is unrounded) and a later logit may exceed the seed by ~190 log2 units before
-    // ex2 overflows; keys > ~62 units below flush to 0 (invisible in fp32). The SAFE pass runs at shift 0 with a running max.
+    // Without a running max, leave headroom for logits above the first chunk's max.
     constexpr float kShift = kSafe ? 0.f : 64.f;
-    uint32_t seeded = 0;                                         // bit 2*hh + mi
-    bool need_seed = true;                                       // warp-uniform: some row of this warp is unseeded
+    uint32_t seeded = 0;
+    bool need_seed = true;
     #pragma unroll
     for (int hh = 0; hh < 2; ++hh) { nm[hh][0] = 0.f; nm[hh][1] = 0.f; }
-    auto prep_chunk = [&](AccC& acc, int hh, int kc, bool words, auto seedc) __attribute__((always_inline)) {   // words (warpgroup-uniform): this chunk's tile applies the row's mask words
-        constexpr bool kSeedHere = decltype(seedc)::value;      // hot pass: only the prologue chunks (this warpgroup's first key column) seed; a row still unseeded afterwards -> fix list. SAFE: every chunk
+    auto prep_chunk = [&](AccC& acc, int hh, int kc, bool words, auto seedc) __attribute__((always_inline)) {
+        constexpr bool kSeedHere = decltype(seedc)::value;
         Tensor s_rc = make_tensor(acc.data(), flash::convert_layout_acc_rowcol(acc.layout()));
-        if (words) {                                             // (interval row: its first-live and last tiles; ragged row: all; never in a STEADY period)
+        if (words) {
             uint32_t const word = maskrow[kc] >> (2 * (t128 % 4));
             #pragma unroll
             for (int ni = 0; ni < kNC; ++ni) {
@@ -690,18 +617,18 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
         }
     };
-    auto exp_chunk = [&](AccC& acc, int hh, int kc, bool words, auto seedc) __attribute__((always_inline)) {   // p = 2^(S * c_l2 + nm) in place (fp32)
+    // Compute 2^(acc * c_l2 + nm) in place.
+    auto exp_chunk = [&](AccC& acc, int hh, int kc, bool words, auto seedc) __attribute__((always_inline)) {
         Tensor s_rc = make_tensor(acc.data(), flash::convert_layout_acc_rowcol(acc.layout()));
         prep_chunk(acc, hh, kc, words, seedc);
         if constexpr (kSafe) {
-            // exact running max (every wgmma of this warpgroup is retired here, so O and l may be rescaled): the offset follows the
-            // row max; chunk k-1 (the other half) is unaffected, chunk k-2 (this half) is already inside O
+            // All wgmmas that write this half's O and l must finish before rescaling.
             Tensor o_rc = make_tensor(acc_o[hh].data(), flash::convert_layout_acc_rowcol(acc_o[hh].layout()));
             Tensor l_rc = make_tensor(acc_l[hh].data(), flash::convert_layout_acc_rowcol(acc_l[hh].layout()));
             #pragma unroll
             for (int mi = 0; mi < kNRows; ++mi) {
                 float const cand = -(chunk_rowmax(acc, mi) * c_l2);
-                if (cand < nm[hh][mi]) {                                                 // the max grew: rescale O, l by 2^(cand - nm) < 1
+                if (cand < nm[hh][mi]) {  // Max grew: rescale O and l.
                     float const f = ex2_approx(cand - nm[hh][mi]);
                     #pragma unroll
                     for (int ni = 0; ni < kNColsO; ++ni) { o_rc(mi, ni) *= f; }
@@ -717,15 +644,11 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
         warpgroup_fence_operand(acc);
     };
-    // E-phase token ring: named barrier kRingBar0 + w has 256 participants = warpgroup w (sync = wait for the token) + warpgroup w-1
-    // (arrive = pass the token after its own E phase). Warpgroup 2 pre-arrives on barrier 0 once so warpgroup 0's first E can start.
     constexpr uint32_t kRingBar0 = uint32_t(cutlass::arch::ReservedNamedBarriers::FirstUserBarrier);
     auto ring_wait = [&]() __attribute__((always_inline)) { if constexpr (kRing) { cutlass::arch::NamedBarrier::sync(256, kRingBar0 + cwg); } };
     auto ring_pass = [&]() __attribute__((always_inline)) { if constexpr (kRing) { cutlass::arch::NamedBarrier::arrive(256, kRingBar0 + (cwg == R - 1 ? 0 : cwg + 1)); } };
     if constexpr (kRing) { if (cwg == R - 1) { cutlass::arch::NamedBarrier::arrive(256, kRingBar0); } }
-    // drained (hot pass): keep every row's sum inside [2^-84, 2^-44] by an INTEGER offset change k = floor(log2 l) + 64 (one unsigned
-    // compare per row; the rescale 2^-k is exact); `pend` = the p values of the one chunk (half h_pend) that is exp'd but not yet packed.
-    // Rows whose l is 0 / inf / NaN take an arbitrary k here and fail validation at the end (fix list).
+    // Rescale the accumulators by a power of two when a row sum leaves [2^-84, 2^-44].
     auto l_check = [&](AccC& pend, int h_pend) __attribute__((always_inline)) {
         if constexpr (!kSafe) {
         constexpr uint32_t kLo = uint32_t(127 - 84) << 23, kWidth = (uint32_t(127 - 44) << 23) - kLo;
@@ -743,9 +666,9 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
                 for (int mi = 0; mi < kNRows; ++mi) {
                     uint32_t const lb = __float_as_uint(l_rc(mi, 0));
                     bool const o_ = (lb - kLo) > kWidth;
-                    int k = int((lb >> 23) & 0xffu) - 127 + 64;                             // floor(log2 l) + 64
+                    int k = int((lb >> 23) & 0xffu) - 127 + 64;
                     k = o_ ? min(max(k, -126), 126) : 0;
-                    float const f = __uint_as_float(uint32_t(127 - k) << 23);               // 2^-k, exact
+                    float const f = __uint_as_float(uint32_t(127 - k) << 23);
                     nm[hh][mi] -= float(k);
                     #pragma unroll
                     for (int ni = 0; ni < kNColsO; ++ni) { o_rc(mi, ni) *= f; }
@@ -760,18 +683,10 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
         }
     };
-    // dep: OR of one register per LDS.128 of the init that read this half slot (all lanes: the shuffle-free __syncwarp + lane 0's own
-    // dependency covers lane 0; the other lanes' loads are covered by making dep warp-wide via __reduce_or_sync)
-    // The half slot may be re-filled by TMA as soon as the 12th warp arrives. An mbarrier arrive does NOT wait for this warp's earlier
-    // ld.shared of the slot to have RETURNED (the loads' only consumers are the QK wgmma much later; a compiler-level operand fence emits no
-    // instruction), so a plain arrive placed after the init loads races with the refill. The arrive's address is therefore made
-    // data-dependent on one register of each of the 4 LDS.128 (x params.zero == 0), OR-reduced over the warp: no lane's arrive can issue
-    // before every lane's loads have returned.
-    // (an LDS.128 is one warp instruction: its scoreboard clears for all lanes at once, so lane 0's own registers carry the dependency
-    // for the whole warp; __syncwarp keeps the lanes converged at the arrive)
-    constexpr bool kLateRel = (T::kFlags & 8192) == 0;           // default: release after the consuming QK issue (the HGMMA issue itself waits for the loads): plain arrive.
-                                                                 // 8192: release one QK earlier (top of the body) with the data-dependent arrive below
-    auto bias_release_by = [&](int c, bool leader, uint32_t dep) __attribute__((always_inline)) {   // leader: this warp's electing lane, false in every lane = no arrival (a chunk past the range)
+    // An mbarrier arrive does not wait for pending ld.shared, so the producer fences before it refills a bias slot.
+    // By default, release with a plain arrive after issuing the QK wgmma, which waits for the bias loads.
+    constexpr bool kLateRel = (T::kFlags & 8192) == 0;
+    auto bias_release_by = [&](int c, bool leader, uint32_t dep) __attribute__((always_inline)) {
         asm volatile("" ::: "memory"); __syncwarp();
         if constexpr (CR > 1) { pipe_b.release2(c, leader, peer_rank); (void)dep; }
         else if constexpr (kLateRel) { pipe_b.release(c, leader); (void)dep; }
@@ -780,80 +695,71 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     auto bias_release = [&](int c, uint32_t dep) __attribute__((always_inline)) { bias_release_by(c, warp_leader, dep); };
     auto dep_of = [&](AccC const& a) __attribute__((always_inline)) {
         return __float_as_uint(a(0)) | __float_as_uint(a(4)) | __float_as_uint(a(8)) | __float_as_uint(a(12));
-    };   // this warp's lanes have read slot c (values fenced into registers by the preceding issue_qk)
+    };
 
-    // ---- body for chunk dd (0..15) of period p: chunk k = 16p + 2 + dd, pair index e = dd + 2: h = e&1, c = (e>>1)&3, tile 2p + (e>>3)
-    //      (stage set (e>>3)&1). Body 0 follows a full drain (prologue or period end) and issues no wait; the others:
-    //      wait<2> -> QK(k), PV(k-3) retired (QK(k+1), PV(k-2) may pend) | K/V release of chunk k-3's tile if that was its last chunk |
-    //      chunk k+2: K/V wait at a tile start, QK issue (its S buffer was bias-initialised by body k-1) | E(k) | pack(k-1), PV(k-1)
-    //      = the LAST wgmma commit | chunk k+3: bias-slot wait (h = 0 chunks), S init by LDS into the buffer pack(k-1) just freed
-    //      (+ slot release after an h = 1 init): the loads have a whole body to land before QK(k+3) is issued.
-    //      Two instantiations: STEADY (kGen false: no tile of the period holds a boundary of the warpgroup's live range -> no mask-word
-    //      code) and GENERAL (kGen true: mask words on the tiles flagged in wt). Both guard the waits by the range end n_w and elect the
-    //      bias-slot releases exactly (lead0/1/2), as the last period of any row needs.
-    bool kv_tok = true;                                          // K/V stage of the next body's QK chunk known-ready (probed one body ahead); false -> that body waits
+    // `body` advances the pipeline by one chunk (64 queries by 32 keys). `kGen` enables per-row masks.
+    bool kv_tok = true;  // Whether the next K/V stage is known to be ready.
     auto body = [&](auto ddc, auto genc, int p, uint32_t pp, OpK const& tK, OpV const& tV) __attribute__((always_inline)) {
         constexpr bool kGen = decltype(genc)::value;
         constexpr int dd = decltype(ddc)::value, e = dd + 2;
         constexpr int hh = e & 1;
-        constexpr int e2 = e + (kQK1 ? 1 : 2), h2 = e2 & 1, c2 = (e2 >> 1) & 3, t2 = e2 >> 3;               // the chunk whose QK this body issues: k+2 (k+1 under kQK1; t2 == 2: tile 2p+2)
-        constexpr int e3 = e + 3, h3 = e3 & 1, c3 = (e3 >> 1) & 3, t3 = e3 >> 3;                             // chunk k+3
-        constexpr int ep = e - 1, hp = ep & 1, cp = (ep >> 1) & 3, tp = ep >> 3;                            // chunk k-1
-        constexpr int bq = e & 3, bn = e2 & 3, bp = (e - 1) & 3, pb = (e - 1) & 1;                           // bp == (e + 3) & 3: chunk k+3's buffer
+        constexpr int e2 = e + (kQK1 ? 1 : 2), h2 = e2 & 1, c2 = (e2 >> 1) & 3, t2 = e2 >> 3;
+        constexpr int e3 = e + 3, h3 = e3 & 1, c3 = (e3 >> 1) & 3, t3 = e3 >> 3;
+        constexpr int ep = e - 1, hp = ep & 1, cp = (ep >> 1) & 3, tp = ep >> 3;
+        constexpr int bq = e & 3, bn = e2 & 3, bp = (e - 1) & 3, pb = (e - 1) & 1;
         int const k = 16 * p + e;
         stamp(k, 0);
         if constexpr (kSafe) { warpgroup_wait<0>(); warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]); }
         else if constexpr (dd != 0) { warpgroup_wait<kQK1 ? 1 : 2>(); }
-        // Early release (default): fence chunk k+2's S buffer here and release its bias half slot at once = shortest slot hold time;
-        // the init loads issued at the end of the previous body must have completed here (some long-scoreboard stalls). Flag 8192
-        // (A/B, measured 1-3 % slower): let the loads complete under the barrier work below and release right after issue_qk.
         constexpr bool kEarlyRel = (T::kFlags & 8192) != 0;
         warpgroup_fence_operand(accC[bq]); warpgroup_fence_operand(PCb[pb]);
         if constexpr (kEarlyRel) { warpgroup_fence_operand(accC[bn]); }
-        int const j2 = 2 * p + t2, j3 = 2 * p + t3;                                                         // tiles of chunks k+2, k+3 (this warpgroup's own tile index)
-        bool const rel2 = j2 < n_w && (kRelAlways || !kReplay || kReplayOps || j2 < 1);                     // chunk k+2's tile is inside the range (debug check; the replay ablation's guarded form)
-        bool const leadk2 = (t2 == 0) ? lead0 : ((t2 == 1) ? lead1 : lead2);                              // its release's electing predicate (exact: no arrival past the range)
-        auto release2 = [&](uint32_t dep) __attribute__((always_inline)) {                              // chunk k+2's half slot may be refilled
+        int const j2 = 2 * p + t2, j3 = 2 * p + t3;
+        bool const rel2 = j2 < n_w && (kRelAlways || !kReplay || kReplayOps || j2 < 1);
+        bool const leadk2 = (t2 == 0) ? lead0 : ((t2 == 1) ? lead1 : lead2);
+        auto release2 = [&](uint32_t dep) __attribute__((always_inline)) {
             if constexpr (kRelAlways) { bias_release_by(e2 & 7, leadk2, dep); } else { if (rel2) { bias_release(e2 & 7, dep); } }
         };
-        uint32_t const dep2 = dep_of(accC[bn]);                                                             // chunk k+2's init registers (its QK is issued below)
+        uint32_t const dep2 = dep_of(accC[bn]);
         if constexpr (kCheckB) { if (rel2) { check_chunk(accC[bn], c2, h2); } }
         if constexpr (kEarlyRel) { release2(dep2); }
-        // early non-blocking probes (their latency overlaps the work below): bias slot of chunk k+3 (needed by the init at the end of
-        // this body) and the K/V stage of chunk k+3's tile (needed by QK(k+3) at the top of the next body)
         bool const need_b3 = (h3 == 0) && !kNoWait && j3 < n_w && (!kReplay || kReplayOps || j3 < 1);
         bool const need_kv3 = ((e3 & 7) == 0) && !kNoWait && j3 < n_w && (!kReplay || kReplayOps || j3 < 2);
-        uint32_t const bph3 = kReplayOps ? 0u : uint32_t(t3 & 1);                                          // replay-ops: probe the completed first-fill phase
+        uint32_t const bph3 = kReplayOps ? 0u : uint32_t(t3 & 1);
         uint32_t const kvph3 = kReplayOps ? 0u : ((t3 == 2) ? (pp ^ 1u) : pp);
-        bool b3_ready = !kNoProbe, kv3_ready = !kNoProbe;                                                  // kNoProbe: 'not known ready' -> blocking waits below
+        bool b3_ready = !kNoProbe, kv3_ready = !kNoProbe;
         if constexpr (h3 == 0 && !kNoProbe) { if (need_b3) { b3_ready = pipe_b.test_full(c3, bph3); } }
         if constexpr ((e3 & 7) == 0 && !kNoProbe) { if (need_kv3) { kv3_ready = pipe_kv.test_full(kv0 + (t3 & 1) * R, kvph3); } }
         stamp(k, 1);
         if (!kReplay || kReplayOps) {
-            if constexpr (dd == 0) { if (p > 0) { pipe_kv.release(kv0 + R, warp_leader); } }                    // V: chunk k-3 = 16p-1 = last chunk of tile 2p-1 (set 1), its PV retired
-            if constexpr (dd == 8) { pipe_kv.release(kv0, warp_leader); }                                     // V: chunk k-3 = 16p+7 = last chunk of tile 2p (set 0)
-            if constexpr (dd == 5) { pipe_k.release(kv0, warp_leader); }                                      // K: QK(k = 16p+7) = tile 2p's last QK retired at this wait
-            if constexpr (dd == 13) { pipe_k.release(kv0 + R, warp_leader); }                                 // K: tile 2p+1's last QK retired
+            // Release each V tile only after its last PV has finished.
+            if constexpr (dd == 0) { if (p > 0) { pipe_kv.release(kv0 + R, warp_leader); } }
+            if constexpr (dd == 8) { pipe_kv.release(kv0, warp_leader); }
+            // Release each K tile only after its last QK has finished.
+            if constexpr (dd == 5) { pipe_k.release(kv0, warp_leader); }
+            if constexpr (dd == 13) { pipe_k.release(kv0 + R, warp_leader); }
         }
-        if constexpr ((e2 & 7) == 0) { if (!kv_tok && !kNoWait && j2 < n_w && (!kReplay || kReplayOps || j2 < 2)) { pipe_kv.wait_full(kv0 + (t2 & 1) * R, kReplayOps ? 0u : ((t2 == 2) ? (pp ^ 1u) : pp)); } }   // first chunk of tile j2 (probed by the previous body)
+        if constexpr ((e2 & 7) == 0) { if (!kv_tok && !kNoWait && j2 < n_w && (!kReplay || kReplayOps || j2 < 2)) { pipe_kv.wait_full(kv0 + (t2 & 1) * R, kReplayOps ? 0u : ((t2 == 2) ? (pp ^ 1u) : pp)); } }
         stamp(k, 2);
-        issue_qk(accC[bn], tK, Int<h2>{}, Int<c2>{}, Int<(t2 & 1) * R>{});                                 // (its operand fence completes chunk k+2's init loads) phantom past the end: stale smem, result unused
-        if constexpr (!kEarlyRel) { release2(dep2); }                                                       // half slot of chunk k+2 may be refilled
+        // Issue QK for an upcoming chunk. Results past the last tile are unused.
+        issue_qk(accC[bn], tK, Int<h2>{}, Int<c2>{}, Int<(t2 & 1) * R>{});
+        // Release the bias half-slot of the chunk whose QK was just issued.
+        if constexpr (!kEarlyRel) { release2(dep2); }
         ring_wait();
         stamp(k, 3);
-        exp_chunk(accC[bq], hh, 4 * (2 * p + (e >> 3)) + ((e >> 1) & 3), kGen && irregular && (kSafe || ((wt >> (e >> 3)) & 1u)), cute::bool_constant<kSafe>{});   // (SAFE: words on every tile of an irregular row, no word-tile state)
+        exp_chunk(accC[bq], hh, 4 * (2 * p + (e >> 3)) + ((e >> 1) & 3), kGen && irregular && (kSafe || ((wt >> (e >> 3)) & 1u)), cute::bool_constant<kSafe>{});
         ring_pass();
         stamp(k, 4);
         pack_chunk(accC[bp], PCb[pb]);
         issue_pv(PCb[pb], tV, Int<hp>{}, Int<cp>{}, Int<(tp & 1) * R>{});
         stamp(k, 5);
-        if constexpr (h3 == 0) { if (need_b3 && !b3_ready) { pipe_b.wait_full(c3, bph3); } }               // slot c3 (both halves) holds tile j3's column: probed above, block only if it was not ready
-        init_chunk(accC[bp], Int<c3>{}, Int<h3>{});                                                         // S(k+3) <- bias (buffer of chunk k-1, packed above); released at the top of the next body
+        if constexpr (h3 == 0) { if (need_b3 && !b3_ready) { pipe_b.wait_full(c3, bph3); } }
+        init_chunk(accC[bp], Int<c3>{}, Int<h3>{});
         if constexpr ((e3 & 7) == 0 && !kNoProbe) { if (need_kv3 && !kv3_ready) { kv3_ready = pipe_kv.test_full(kv0 + (t3 & 1) * R, kvph3); } }
-        if constexpr (!kNoProbe) { kv_tok = kv3_ready; }                                                    // -> next body's QK(k+3); kNoProbe: kv_tok stays false = always wait there
+        if constexpr (!kNoProbe) { kv_tok = kv3_ready; }
         stamp(k, 6);
     };
-    // drained state: every wgmma retired; the exp'd, unpacked chunk (always an h = 1 chunk) sits in accC[buf]
+    // Wait for all pending wgmmas. accC[bufc] holds the chunk that still needs PV.
     auto drain = [&](auto bufc) __attribute__((always_inline)) {
         warpgroup_wait<0>();
         warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
@@ -865,8 +771,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
 
     if constexpr (T::kW) {
     OpK const tK0 = mk_K(0); OpV const tV0 = mk_V(0);
-    // one wgmma issue group per chunk body: QK(k+1) [+ PV(k-1) and its ones-MMA]: a single warpgroup arrive (which waits for every
-    // outstanding register write of the warpgroup, so it is placed where no MUFU/F2FP result is in flight) and a single commit
+    // Issue the next chunk's QK and, optionally, the previous chunk's PV as one wgmma group.
     auto issue_group = [&](auto with_pv, AccC& accq, OpK const& tK, auto h1c, auto c1c, auto st1c, decltype(p_proto)& tP, OpV const& tV, auto hpc, auto cpc, auto stpc) __attribute__((always_inline)) {
         constexpr bool kPV = decltype(with_pv)::value;
         constexpr int h1 = decltype(h1c)::value, c1 = decltype(c1c)::value, st1 = decltype(st1c)::value;
@@ -893,47 +798,43 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
         warpgroup_commit_batch();
     };
-    // =========================== schedule W: chunk k = 16p + e, body dd <-> e = dd + 2 (2..17; e >= 16: tile 2p+2) ===========================
-    //   top: wait<0> retires the previous body's group = QK(k) and PV(k-2) (body 0 of a period follows the drain and issues no wait) |
-    //   K/V releases | K/V stage wait when chunk k+1 opens a tile | ONE issue group: QK(k+1) into S buffer (k+1)&1 (initialised at the
-    //   end of body k-1) + PV(k-1) with its ones-MMA from P buffer (k-1)&1 (packed at the end of body k-1) | chunk k+1's half-slot
-    //   release | mask + E(k) in S buffer k&1 | pack(k) -> P buffer k&1 | bias-slot wait (h == 0 chunks) + init S(k+2) into S buffer k&1.
+    // The `kW` variant of `body`, with two score buffers instead of four.
     auto bodyW = [&](auto ddc, int p, uint32_t pp, OpK const& tK, OpV const& tV) __attribute__((always_inline)) {
         constexpr int dd = decltype(ddc)::value, e = dd + 2, hh = e & 1, c = (e >> 1) & 3, t = e >> 3;
-        constexpr int e1 = e + 1, h1 = e1 & 1, c1 = (e1 >> 1) & 3, t1 = e1 >> 3;                             // chunk k+1: its QK is issued here
-        constexpr int e2 = e + 2, h2 = e2 & 1, c2 = (e2 >> 1) & 3, t2 = e2 >> 3;                             // chunk k+2: its S buffer is initialised here
-        constexpr int ep = e - 1, hp = ep & 1, cp = (ep >> 1) & 3, tp = ep >> 3;                            // chunk k-1: its PV is issued here (dd > 0)
+        constexpr int e1 = e + 1, h1 = e1 & 1, c1 = (e1 >> 1) & 3, t1 = e1 >> 3;
+        constexpr int e2 = e + 2, h2 = e2 & 1, c2 = (e2 >> 1) & 3, t2 = e2 >> 3;
+        constexpr int ep = e - 1, hp = ep & 1, cp = (ep >> 1) & 3, tp = ep >> 3;
         constexpr int bq = e & 1, bn = e1 & 1;
         int const k = 16 * p + e;
         stamp(k, 0);
         if constexpr (dd != 0) { warpgroup_wait<0>(); }
         warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
         warpgroup_fence_operand(accC[bq]); warpgroup_fence_operand(accC[bn]); warpgroup_fence_operand(PCb[0]); warpgroup_fence_operand(PCb[1]);
-        if (!kReplay || kReplayOps) {                              // per-warp arrivals, each after this warp's own wgmma wait
-            if constexpr (e == 9) { pipe_kv.release(kv0, warp_leader); }                       // V set 0 (tile 2p): PV(16p+7), issued by body e=8, retired at this wait
-            if constexpr (e == 17) { pipe_kv.release(kv0 + R, warp_leader); }                  // V set 1 (tile 2p+1): PV(16p+15) retired
-            if constexpr (e == 7) { pipe_k.release(kv0, warp_leader); }                        // K set 0: QK(16p+7), issued by body e=6, retired at this wait
-            if constexpr (e == 15) { pipe_k.release(kv0 + R, warp_leader); }                   // K set 1: QK(16p+15) retired
+        if (!kReplay || kReplayOps) {
+            if constexpr (e == 9) { pipe_kv.release(kv0, warp_leader); }
+            if constexpr (e == 17) { pipe_kv.release(kv0 + R, warp_leader); }
+            if constexpr (e == 7) { pipe_k.release(kv0, warp_leader); }
+            if constexpr (e == 15) { pipe_k.release(kv0 + R, warp_leader); }
         }
         int const j1 = 2 * p + t1, j2 = 2 * p + t2;
         if constexpr ((e1 & 7) == 0) { if (!kNoWait && j1 < n_w && (!kReplay || kReplayOps || j1 < 2)) { pipe_kv.wait_full(kv0 + (t1 & 1) * R, kReplayOps ? 0u : ((t1 == 2) ? (pp ^ 1u) : pp)); } }
         stamp(k, 1);
         uint32_t const dep1 = dep_of(accC[bn]);
         issue_group(cute::bool_constant<dd != 0>{}, accC[bn], tK, Int<h1>{}, Int<c1>{}, Int<(t1 & 1) * R>{}, PCb[hp], tV, Int<hp>{}, Int<cp>{}, Int<(tp & 1) * R>{});
-        if constexpr (kRelAlways) { bias_release_by(e1 & 7, warp_leader && j1 < n_w, dep1); } else { if (j1 < n_w) { bias_release(e1 & 7, dep1); } }   // chunk k+1's half slot (exact: no arrival past the last tile): its init loads feed the HGMMA just issued
-        warpgroup_fence_operand(accC[bq]);                                                                  // E(k) stays below the issue group
+        if constexpr (kRelAlways) { bias_release_by(e1 & 7, warp_leader && j1 < n_w, dep1); } else { if (j1 < n_w) { bias_release(e1 & 7, dep1); } }
+        warpgroup_fence_operand(accC[bq]);
         stamp(k, 2);
         ring_wait();
-        exp_chunk(accC[bq], hh, 4 * (2 * p + t) + c, irregular, cute::bool_constant<kSafe>{});           // lockstep schedule: an irregular row applies its words on every tile
+        exp_chunk(accC[bq], hh, 4 * (2 * p + t) + c, irregular, cute::bool_constant<kSafe>{});
         ring_pass();
         stamp(k, 3);
-        pack_chunk(accC[bq], PCb[bq]);                                                                      // P(k): consumed by the next body's group
+        pack_chunk(accC[bq], PCb[bq]);
         stamp(k, 4);
         if constexpr (h2 == 0) { if (!kNoWait && j2 < n_w && (!kReplay || kReplayOps || j2 < 1)) { pipe_b.wait_full(c2, kReplayOps ? 0u : uint32_t(j2 & 1)); } }
-        init_chunk(accC[bq], Int<c2>{}, Int<h2>{});                                                         // S(k+2) <- bias; QK(k+2) in the next body's group
+        init_chunk(accC[bq], Int<c2>{}, Int<h2>{});
         stamp(k, 5);
     };
-    // drained state after the last processed chunk kk (always an h = 1 chunk, P in PCb[1]): its PV issued and every wgmma retired
+    // Issue PV for the last exponentiated chunk and retire all pending wgmma.
     auto drainW = [&](auto cc, auto stc) __attribute__((always_inline)) {
         constexpr int cl = decltype(cc)::value, stl = decltype(stc)::value;
         warpgroup_fence_operand(PCb[1]);
@@ -947,15 +848,14 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         warpgroup_wait<0>();
         warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
         warpgroup_fence_operand(accC[0]); warpgroup_fence_operand(accC[1]); warpgroup_fence_operand(PCb[0]); warpgroup_fence_operand(PCb[1]);
-        l_check(accC[0], -1);                                    // no exp'd-unpacked chunk exists at a drain in this schedule
+        l_check(accC[0], -1);  // Pass -1 because no chunk still needs PV.
         if constexpr (kSyncPeriod) { cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3); }
     };
-    // ---- prologue = chunks 0, 1 (column 0 of tile 0, both halves, with the seed) + PV(0), PV(1), QK(2) issued + S(3) initialised, ending DRAINED
     shared.barrier_q.wait(0); asm volatile("" ::: "memory");
     load_q_regs();
     if constexpr (kQinRegs) { warpgroup_fence_operand(tQr0); warpgroup_fence_operand(tQr1); }
     pipe_kv.wait_full(kv0, 0);
-    pipe_b.wait_full(0, 0);                                     // slot 0 (both halves)
+    pipe_b.wait_full(0, 0);
     init_chunk(accC[0], _0{}, _0{}); init_chunk(accC[1], _0{}, _1{});
     uint32_t const dep0 = dep_of(accC[0]), dep1p = dep_of(accC[1]);
     issue_qk(accC[0], tK0, _0{}, _0{}, _0{}); issue_qk(accC[1], tK0, _1{}, _0{}, _0{});
@@ -966,24 +866,25 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
     ring_wait(); exp_chunk(accC[0], 0, 0, irregular, cute::true_type{}); ring_pass();
     pack_chunk(accC[0], PCb[0]);
     issue_pv(PCb[0], tV0, _0{}, _0{}, _0{});
-    pipe_b.wait_full(1, 0);                                     // slot 1 (column 1 of tile 0)
-    init_chunk(accC[0], _1{}, _0{});                             // S(2)
+    pipe_b.wait_full(1, 0);
+    init_chunk(accC[0], _1{}, _0{});
     ring_wait(); exp_chunk(accC[1], 1, 0, irregular, cute::true_type{}); ring_pass();
     pack_chunk(accC[1], PCb[1]);
     issue_pv(PCb[1], tV0, _1{}, _0{}, _0{});
     uint32_t const dep2p = dep_of(accC[0]);
-    issue_qk(accC[0], tK0, _0{}, _1{}, _0{});                    // QK(2)
+    issue_qk(accC[0], tK0, _0{}, _1{}, _0{});
     bias_release(2, dep2p);
-    init_chunk(accC[1], _1{}, _1{});                             // S(3)
+    init_chunk(accC[1], _1{}, _1{});
     stamp(0, 3);
     warpgroup_wait<0>();
-    if constexpr (!kSafe) { bad |= need_seed && (seeded != 0xfu); }   // a row with no finite logit in key column 0 of the live window: exact recompute by the SAFE pass
-    cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3);   // the 3 warpgroups start the stream aligned
+    // Send the tile to the fix list if a row has no finite logit in its first key chunk.
+    if constexpr (!kSafe) { bad |= need_seed && (seeded != 0xfu); }
+    cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3);
     if constexpr (kStagger > 0) { long long const t0_ = clock64(); while (clock64() - t0_ < (long long)cwg * kStagger) { } }
     warpgroup_fence_operand(accC[0]); warpgroup_fence_operand(accC[1]); warpgroup_fence_operand(PCb[0]); warpgroup_fence_operand(PCb[1]);
     warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
 
-    // ---- the loop: period p = chunks 16p+2 .. 16p+17; exits drained after the last chunk K-1 = 8 n_w - 1 = body 5 (n_w odd) or 13 (even)
+    // Main loop, up to 16 chunks per iteration.
     int p = 0; uint32_t pp = 0;
     #pragma unroll 1
     for (;; ++p, pp ^= 1u) {
@@ -998,68 +899,66 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         bodyW(Int<14>{}, p, pp, tK, tV); bodyW(Int<15>{}, p, pp, tK, tV);
         drainW(_0{}, _0{});
     }
-    if (!kReplay) { pipe_kv.release(kv0 + ((n_w - 1) & 1) * R, warp_leader); }   // V stage of the last tile (its K stage was released in-loop)
+    if (!kReplay) { pipe_kv.release(kv0 + ((n_w - 1) & 1) * R, warp_leader); }
     } else {
-    // ---- prologue = chunks 0, 1 (tile 0, chunk column 0, both halves) with the seed, ending DRAINED in the period-end state:
-    //      S(2), S(3) landed in accC[2], accC[3]; chunk 1 exp'd (unpacked) in accC[1]; PV(0) retired.
     OpK const tK0 = mk_K(0); OpV const tV0 = mk_V(0);
     shared.barrier_q.wait(0); asm volatile("" ::: "memory");
     load_q_regs();
     if constexpr (kQinRegs) { warpgroup_fence_operand(tQr0); warpgroup_fence_operand(tQr1); }
-    // a tile of the CTA stream this warpgroup does not consume: observe each bias slot's fill (an empty-barrier arrival may never precede the
-    // completion of the fill it answers to, or the producer's next expect_tx would land in an unfinished phase; observing full(j) also bounds
-    // the follower to one use ahead, so its arrivals count into the phase they are meant for), then release both its halves
-    auto follow_tile = [&](uint32_t ph) __attribute__((always_inline)) {   // ph = the tile's index in the CTA stream & 1 (= its bias use parity)
+    // Release the bias slots of a tile this row skips. Wait for each fill first so the arrivals
+    // count toward the right phase.
+    auto follow_tile = [&](uint32_t ph) __attribute__((always_inline)) {
         #pragma unroll 1
         for (int c = 0; c < T::kSlotsB; ++c) {
             pipe_b.wait_full(c, ph); asm volatile("" ::: "memory");
             bias_release(2 * c, 0u); bias_release(2 * c + 1, 0u);
         }
     };
-    bool const lead_follow = (jb_[0] | jb_[1] | jb_[2]) != 0;        // some warpgroup's range starts later than the CTA stream (uniform over the CTA)
-    if (lead_follow) {                                           // then the warpgroups align BEFORE the stream (a follower needs the others' progress inside it); else after the prologue
+    bool const lead_follow = (jb_[0] | jb_[1] | jb_[2]) != 0;
+    // If any row skips leading tiles, sync here instead of just before the main loop, since that
+    // row depends on the other rows' progress.
+    if (lead_follow) {
         cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3);
         #pragma unroll 1
-        for (int j = 0; j < jb_w; ++j) { follow_tile(uint32_t(j & 1)); }   // leading tiles of the CTA stream outside this row's range
+        for (int j = 0; j < jb_w; ++j) { follow_tile(uint32_t(j & 1)); }
     }
     pipe_kv.wait_full(kv0, 0);
-    pipe_b.wait_full(0, 0);                                     // slot 0 (both halves)
+    pipe_b.wait_full(0, 0);
     init_chunk(accC[0], _0{}, _0{}); init_chunk(accC[1], _0{}, _1{});
     uint32_t const dep0 = dep_of(accC[0]), dep1 = dep_of(accC[1]);
     issue_qk(accC[0], tK0, _0{}, _0{}, _0{}); issue_qk(accC[1], tK0, _1{}, _0{}, _0{});
     bias_release(0, dep0); bias_release(1, dep1);
     warpgroup_wait<0>();
     warpgroup_fence_operand(accC[0]); warpgroup_fence_operand(accC[1]);
-    pipe_b.wait_full(1, 0);                                     // slot 1
+    pipe_b.wait_full(1, 0);
     init_chunk(accC[2], _1{}, _0{}); init_chunk(accC[3], _1{}, _1{});
     uint32_t const dep2p = dep_of(accC[2]), dep3p = dep_of(accC[3]);
     issue_qk(accC[2], tK0, _0{}, _1{}, _0{});
     if constexpr (!kQK1) { issue_qk(accC[3], tK0, _1{}, _1{}, _0{}); bias_release(2, dep2p); bias_release(3, dep3p); }
-    else { bias_release(2, dep2p); (void)dep3p; }                // kQK1: QK(3) (and half slot 3's release) belong to body 0
+    else { bias_release(2, dep2p); (void)dep3p; }
     stamp(0, 2);
-    ring_wait(); exp_chunk(accC[0], 0, 0, irregular, cute::true_type{}); ring_pass();   // tile 0 of an irregular row always applies its words (columns of the stream before its first live one)
+    ring_wait(); exp_chunk(accC[0], 0, 0, irregular, cute::true_type{}); ring_pass();
     pack_chunk(accC[0], PCb[0]);
     issue_pv(PCb[0], tV0, _0{}, _0{}, _0{});
     ring_wait(); exp_chunk(accC[1], 1, 0, irregular, cute::true_type{}); ring_pass();
-    pipe_b.wait_full(2, 0);                                     // slot 2
-    init_chunk(accC[0], _2{}, _0{});                             // S(4) <- bias (c = 2, h = 0; half slot 4): body 0 issues QK(4)
-    kv_tok = false;                                              // body 0's QK(4) is in tile 0 (no wait needed); generic: unknown -> wait path
+    pipe_b.wait_full(2, 0);
+    init_chunk(accC[0], _2{}, _0{});
+    kv_tok = false;
     stamp(0, 3);
-    warpgroup_wait<0>();                                        // (half slot 4 is released by body 0)
-    if constexpr (!kSafe) { bad |= need_seed && (seeded != 0xfu); }   // a row with no finite logit in this warpgroup's first key column (leading masked run): exact recompute by the SAFE pass
-    if (!lead_follow) { cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3); }   // the 3 warpgroups start the stream aligned (row 0's K/V lands first; the shared bias ring couples them, skew eats its slack)
+    warpgroup_wait<0>();
+    // Recompute the tile if a row's first key chunk is fully masked.
+    if constexpr (!kSafe) { bad |= need_seed && (seeded != 0xfu); }
+    if (!lead_follow) { cutlass::arch::NamedBarrier::sync(T::kNumMmaThreads, kRingBar0 + 3); }
     if constexpr (kStagger > 0) { long long const t0_ = clock64(); while (clock64() - t0_ < (long long)cwg * kStagger) { } }
     warpgroup_fence_operand(accC[0]); warpgroup_fence_operand(accC[1]); warpgroup_fence_operand(accC[2]); warpgroup_fence_operand(accC[3]);
     warpgroup_fence_operand(PCb[0]); warpgroup_fence_operand(PCb[1]); warpgroup_fence_operand(acc_o[0]); warpgroup_fence_operand(acc_o[1]); warpgroup_fence_operand(acc_l[0]); warpgroup_fence_operand(acc_l[1]);
 
-    // ---- the loop: period p = chunks 16p+2 .. 16p+17 (tiles 2p, 2p+1 and the first two chunks of 2p+2 of this warpgroup's range); exits
-    //      drained after the last chunk K-1 = 8 n_w - 1, which is body 5 (n_w odd) or body 13 (even) of the last period. One period
-    //      routine in two instantiations (STEADY / GENERAL, see body); per-period state (the exact-release predicates, GENERAL's word tiles) is hoisted to its head.
-    auto period = [&](auto genc, int p, uint32_t pp) __attribute__((always_inline)) -> bool {   // -> the stream ended in this period
+    auto period = [&](auto genc, int p, uint32_t pp) __attribute__((always_inline)) -> bool {
         constexpr bool kGen = decltype(genc)::value;
         int const zo = params.zero * p;
         OpK const tK = mk_K(zo); OpV const tV = mk_V(zo);
-        lead1 = warp_leader && (2 * p + 1 < n_w); lead2 = warp_leader && (2 * p + 2 < n_w);            // exact releases: tiles 2p+1, 2p+2 inside the range
+        // Chunks past this row's last tile must not release bias slots that other rows still use.
+        lead1 = warp_leader && (2 * p + 1 < n_w); lead2 = warp_leader && (2 * p + 2 < n_w);
         if constexpr (kGen && !kSafe) { wt = word_tiles(2 * p); }
         body(Int<0>{}, genc, p, pp, tK, tV);  body(Int<1>{}, genc, p, pp, tK, tV);  body(Int<2>{}, genc, p, pp, tK, tV);
         body(Int<3>{}, genc, p, pp, tK, tV);  body(Int<4>{}, genc, p, pp, tK, tV);  body(Int<5>{}, genc, p, pp, tK, tV);
@@ -1071,8 +970,8 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         drain(_1{});
         return false;
     };
-    constexpr bool kHasSteady = !kSafe, kHasGeneral = kMaskInKernel;   // the SAFE pass runs GENERAL periods only; the lean flag-4096 hot pass has no irregular rows (fix list) and STEADY periods only
-    int p = 0; uint32_t pp = 0;                                  // pp = p & 1 = K/V use parity of tile 2p's stages
+    constexpr bool kHasSteady = !kSafe, kHasGeneral = kMaskInKernel;
+    int p = 0; uint32_t pp = 0;  // `pp` is the K/V barrier phase.
     #pragma unroll 1
     for (;; ++p, pp ^= 1u) {
         bool ended;
@@ -1082,7 +981,7 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         else { ended = period(cute::false_type{}, p, pp); }
         if (ended) { break; }
     }
-    {   // last chunk K-1 (h = 1, c = 3, tile n_w-1, exp'd in accC[3]): pack + PV, then release that tile's K/V stage
+    {
         auto finish = [&](auto setc) __attribute__((always_inline)) {
             constexpr int set = decltype(setc)::value;
             pack_chunk(accC[3], PCb[1]);
@@ -1093,11 +992,12 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         };
         if ((n_w - 1) & 1) { finish(_1{}); } else { finish(_0{}); }
     }
+    // Keep releasing bias slots so rows that end later do not stall.
     #pragma unroll 1
-    for (int t = 0; t < n_trail; ++t) { follow_tile(uint32_t((n_w + t) & 1)); }   // the shared bias ring streams on for the longer rows: keep this warpgroup's arrivals coming (tile jb_w + n_w + t, jb_w even)
-    }   // !kW
+    for (int t = 0; t < n_trail; ++t) { follow_tile(uint32_t((n_w + t) & 1)); }
+    }
 
-    // ---- epilogue: O / l -> bf16 -> global; rows that fail validation put the CTA tile on the fix list -------------------
+    // Epilogue: store O / l as bf16 and flag failed tiles.
     int const i = i0 + cwg;
     if (i < params.N) {
         Element* obase = params.out + (int64_t)b * params.so_b + (int64_t)i * params.so_n + (int64_t)h * params.so_h;
@@ -1108,13 +1008,13 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
             #pragma unroll
             for (int mi = 0; mi < kNRows; ++mi) {
                 float const l = l_rc(mi, 0);
-                if constexpr (!kSafe && (T::kFlags & 2048) == 0) {                          // validation: l finite and > 0, O finite; else the CTA tile goes on the fix list
+                if constexpr (!kSafe && (T::kFlags & 2048) == 0) {
                     float chk = 0.f;
                     #pragma unroll
                     for (int ni = 0; ni < kNColsO; ++ni) { chk += o_rc(mi, ni); }
-                    chk = l + chk * 0.f;                                                     // NaN if any O is inf/NaN
+                    chk = l + chk * 0.f;  // NaN if any O value is inf or NaN.
                     int const qv = qtile * kBlockM + 64 * hh + get<0>(tOcO_rc(mi, _0{}));
-                    if (qv < S && !uniform && !(chk > 0.f && chk < INFINITY)) { bad = true; }
+                    if (qv < S && !uniform && !(chk > 7.888609e-31f && chk < 1.2676506e30f)) { bad = true; }   // Flag l outside (2^-100, 2^100), since fast math may flush 1 / l to zero.
                 }
                 float const inv = l > 0.f ? 1.f / l : 0.f;
                 int const q = qtile * kBlockM + 64 * hh + get<0>(tOcO_rc(mi, _0{}));
@@ -1139,8 +1039,8 @@ __global__ void __launch_bounds__(T::kNumThreads, 1) triattn_m1_kernel(CUTE_GRID
         }
     }
     if constexpr (!kList) { break; }
-    }   // consumer tile loop
-    }   // consumers
+    }  // End of consumer tile loop.
+    }
     if constexpr (CR > 1) { cute::cluster_arrive(); cute::cluster_wait(); }
 }
 

@@ -1,0 +1,202 @@
+# Patch: 17_pdb_reader.diff
+# In every mode, predict_pdb.py builds missing side chains, reads common modified residues and protonation states, and keeps residues that share a number apart.
+# Licence: MIT, same as upstream dl_binder_design
+#
+--- a/af2_initial_guess/predict_pdb.py
++++ b/af2_initial_guess/predict_pdb.py
+@@ -21,6 +21,8 @@
+ import uuid
+ import argparse
+ import collections
++import functools
++import itertools
+ import threading
+ 
+ import numpy as np
+@@ -189,6 +191,33 @@
+ 
+ timers = Timers(args.timers)
+ 
++def atom_records(fn):
++    """Yield (residue key, line) for ATOM records and modified residues within chains."""
++    joined = lambda a, b: a and b and a[-1][21] == b[0][21] and int(b[0][22:26]) - int(a[-1][22:26]) in (0, 1)
++    apart = lambda a, b: sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) > 2 ** 2
++    with open(fn) as fh:
++        models = fh.read().split("\nEND")
++    for model in models:
++        lines = [l for l in model.split("\n") if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in MODIFIED_RESIDUES)) and l[16] in (' ', 'A')]
++        runs = [list(run) for _, run in itertools.groupby(lines, lambda l: l[0] + l[21])]
++        lines = [l for before, run, after in zip([None] + runs, runs, runs[1:] + [None]) if run[0][:4] == "ATOM" or joined(before, run) or joined(run, after) for l in run]
++        chains = [chain for chain, _ in itertools.groupby(l[21] for l in lines if l[12:16] == ' CA ')]
++        if chains and chains[0] in chains[1:]:
++            raise Exception(f"{fn}: the binder's chain ID ({chains[0]}) appears again after another chain. Keep the binder's residues together, and use different IDs for the other chains")
++        atoms, uses = collections.defaultdict(dict), collections.Counter()
++        # Skip hydrogens, which may be out of order. If any line has an insertion code, keep them,
++        # since they can give the true order.
++        for l in lines if any(l[26:27].strip() for l in lines) else (l for l in lines if l[12:16].lstrip(' 123')[:1] != 'H'):
++            key, name = (l[21], l[22:27]), l[12:16].strip()
++            # Start a new residue when a residue number is reused.
++            if name in ('N', 'CA') and atoms[key].keys() >= {'N', 'CA', 'C'} and apart(l, atoms[key][name]):
++                atoms[key], uses[key] = {}, uses[key] + 1
++            atoms[key][name] = l
++            yield (*key, uses[key]), l
++
++
++MODIFIED_RESIDUES = {name: aa for aa, names in dict(C='CAS CME CSD CSO CSS CSX OCS SMC YCM', E='CGU', H='HIC', K='ALY KCX LLP M3L MLY MLZ', M='FME MSE', P='HYP', Q='PCA', S='SEP', T='TPO', Y='PTR TYS').items() for name in names.split()}
++
+ 
+ def read_pdb_structure(fn):
+     """Return (seq, chain_lengths, positions [L, 37, 3], mask [L, 37]) from a PDB file.
+@@ -196,32 +225,28 @@
+     Atom parsing mirrors af2_util.af2_get_atom_positions.
+     """
+     residues = collections.OrderedDict()
+-    with open(fn) as fh:
+-        for l in fh:
+-            if l[:4] != "ATOM":
+-                continue
+-            altloc = l[16]
+-            if altloc not in (' ', 'A'):
+-                continue
+-            key = (l[21], l[22:26], l[26])
+-            if key not in residues:
+-                residues[key] = [l[17:20], []]
+-            residues[key][1].append((l[12:16].strip(), [float(l[30:38]), float(l[38:46]), float(l[46:54])]))
++    for key, l in atom_records(fn):
++        if key not in residues:
++            residues[key] = [l[17:20], []]
++        residues[key][1].append((l[12:16].strip(), [float(l[30:38]), float(l[38:46]), float(l[46:54])]))
+ 
+     num_res = len(residues)
+     all_positions = np.zeros([num_res, residue_constants.atom_type_num, 3])
+     all_positions_mask = np.zeros([num_res, residue_constants.atom_type_num], dtype=np.int64)
++
++    other_names = {**dict.fromkeys(('HID', 'HIE', 'HIP', 'HSD', 'HSE', 'HSP'), 'H'), 'CYX': 'C', 'CYM': 'C', 'ASH': 'D', 'GLH': 'E', 'LYN': 'K', **MODIFIED_RESIDUES}
+ 
+     seq = []
+     chain_lengths = collections.OrderedDict()
+     for idx, (key, (resname, atoms)) in enumerate(residues.items()):
+         chain_lengths[key[0]] = chain_lengths.get(key[0], 0) + 1
+-        seq.append(residue_constants.restype_3to1.get(resname, 'X'))
++        seq.append(residue_constants.restype_3to1.get(resname) or other_names.get(resname, 'X'))
+ 
+         # Stage in float32 before copying, as af2_util does.
+         pos = np.zeros([residue_constants.atom_type_num, 3], dtype=np.float32)
+         mask = np.zeros([residue_constants.atom_type_num], dtype=np.float32)
+         for atom_name, xyz in atoms:
++            atom_name = 'CD1' if (resname, atom_name) == ('ILE', 'CD') else atom_name
+             if atom_name in residue_constants.atom_order.keys():
+                 pos[residue_constants.atom_order[atom_name]] = xyz
+                 mask[residue_constants.atom_order[atom_name]] = 1.0
+@@ -229,10 +254,86 @@
+                 # Put the coordinates of the selenium atom in the sulphur column.
+                 pos[residue_constants.atom_order['SD']] = xyz
+                 mask[residue_constants.atom_order['SD']] = 1.0
++        if resname in MODIFIED_RESIDUES:
++            mask[:36] *= residue_constants.restype_atom37_mask[residue_constants.restype_order[seq[-1]], :36]
++            pos[mask == 0] = 0
+         all_positions[idx] = pos
+         all_positions_mask[idx] = mask
+ 
+     return ''.join(seq), list(chain_lengths.values()), all_positions, all_positions_mask
++
++
++def residues_left_out(fn):
++    """Count modified residues dropped or read as unmodified, except MSE residues that are kept."""
++    count = lambda lines: sum(l[12:17] in (' CA  ', ' CA A', ' CA1 ', ' CA1A') and l[17:20].strip() != 'CA' for l in lines if l[:6] == 'HETATM' or (l[:4] == 'ATOM' and l[17:20] in MODIFIED_RESIDUES))
++    with open(fn) as fh:
++        in_file = count(fh)
++    return in_file and in_file - count(l for _, l in atom_records(fn) if l[17:20] == 'MSE')
++
++
++@functools.lru_cache(None)
++def ideal_residues(kind):
++    """Return [rotamers, 37, 3] ideal atom positions of a residue type in its backbone frame.
++
++    Don't use the returned O positions.
++    """
++    # Chi angles to try for a missing side chain, likeliest first. Keep this order, since scoring
++    # prefers earlier entries.
++    rotamers = {'A': [()], 'C': [(-60,), (180,), (60,)], 'S': [(60,), (-60,), (180,)], 'T': [(-60,), (60,)], 'V': [(180,), (-60,), (60,)], 'P': [(30, -30), (-30, 30)],
++                'I': [(-60, 180), (-60, -60), (60, 180)], 'L': [(-60, 180), (180, 60)], 'DN': [(-60, -30), (180, 0), (60, 0)], 'FHY': [(-60, -90), (180, 90), (60, -90)],
++                'W': [(-60, 90), (180, -90), (180, 90), (60, -90)], 'EQ': [(-60, 180, 0), (180, 180, 0), (-60, -60, -30)], 'M': [(-60, -60, -60), (-60, 180, 60), (180, 180, 60)],
++                'KR': [(-60, 180, 180, 180), (180, 180, 180, 180), (-60, -60, 180, 180)]}
++    rc = residue_constants
++    forms, = (chis for letters, chis in rotamers.items() if rc.restypes[kind] in letters)
++    residues = np.array([rc.restype_atom37_rigid_group_positions[kind]] * len(forms), float)
++    for atoms, chis in zip(residues, np.radians(forms)):
++        frame = np.eye(4)
++        for group, (c, s) in enumerate(zip(np.cos(chis), np.sin(chis)), 4):
++            frame = frame @ rc.restype_rigid_group_default_frame[kind, group] @ [[1, 0, 0, 0], [0, c, -s, 0], [0, s, c, 0], [0, 0, 0, 1]]
++            moved = rc.restype_atom37_to_rigid_group[kind] == group
++            atoms[moved] = atoms[moved] @ frame[:3, :3].T + frame[:3, 3]
++    return residues
++
++
++def build_side_chains(seq, positions, mask, target_start):
++    """Add missing O atoms, CB atoms and the target's side chains in place."""
++    # Atom 36 is OXT, not a side-chain atom, so leave it out of `past_cb`.
++    rc, (N, CA, C, CB, O), past_cb = residue_constants, range(5), slice(5, 36)
++    at_origin = (mask > 0) & ~positions.any(-1)
++    at_origin[:, [N, CA, C, O]] = False
++    if at_origin.sum() > 1:  # (0, 0, 0) marks an unplaced atom, but a single one may be real.
++        mask[at_origin] = 0
++    # Without O, the model ignores all of a residue's angles.
++    for i in np.flatnonzero((mask[:-1, O] == 0) & mask[:-1, CA] & mask[:-1, C] & mask[1:, N]):
++        bonds = positions[i, C] - [positions[i, CA], positions[i + 1, N]]
++        lengths = np.linalg.norm(bonds, axis=1)
++        if lengths.max() < 2 and np.cross(*bonds).any():
++            away = (1 / lengths) @ bonds
++            positions[i, O], mask[i, O] = positions[i, C] + 1.23 * away / np.linalg.norm(away), 1
++    kinds = [rc.restype_order.get(aa, 0) for aa in seq]
++    wanted = rc.restype_atom37_mask[kinds] > 0
++    wanted[:target_start, past_cb] = False
++    missing, choices = wanted & (mask == 0), {}
++    for i in np.flatnonzero((missing[:, CB] | missing[:, past_cb].any(1)) & mask[:, :CB].all(1)):
++        chis = ([rc.atom_order[name] for name in chi] for chi in rc.chi_angles_atoms[rc.restype_1to3[rc.restypes[kinds[i]]]])
++        *_, a, b, c = [(N, CA, C), *itertools.takewhile(lambda chi: mask[i, chi].all(), chis)][-1]
++        atoms = np.concatenate([ideal_residues(kinds[i]), positions[i, None]])
++        x = atoms[:, c] - atoms[:, b]
++        z = np.cross(x, atoms[:, a] - atoms[:, b])
++        if z[-1].any():
++            axes = np.stack([v / np.linalg.norm(v, axis=1, keepdims=True) for v in (x, np.cross(z, x), z)], 1)
++            choices[i] = ((atoms - atoms[:, [b]]) @ axes.swapaxes(1, 2) @ axes[-1])[:-1] + positions[i, b]
++            if missing[i, CB]:
++                positions[i, CB], mask[i, CB] = choices[i][0, CB], 1
++    given = mask > 0
++    for i in filter(missing[:, past_cb].any(1).__getitem__, choices):
++        new = past_cb.start + np.flatnonzero(missing[i, past_cb])
++        near = given & (np.linalg.norm(positions[:, CA] - positions[i, CA], axis=1) < 14)[:, None]
++        near[i, :CB + 1] = False
++        overlap = np.maximum(3.7 - np.linalg.norm(choices[i][:, new, None] - positions[near], axis=-1), 0)
++        # Pick the rotamer that best avoids clashes and fits the backbone, favoring likelier ones.
++        best = np.argmin((overlap ** 2).sum((1, 2)) + ((choices[i][:, N] - positions[i, N]) ** 2).sum(1) + 0.3 * np.arange(len(overlap)))
++        positions[i, new], mask[i, new] = choices[i][best, new], 1
+ 
+ 
+ def write_pdb(fn, aatype, atom_positions, atom_mask, binderlen, plddt):
+@@ -535,6 +636,7 @@
+         seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag = self.struct_manager.load_structure(tag)
+         t_loaded = time.time()
+         feat_holder = FeatureHolder(seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag)
++        feat_holder.left_out = residues_left_out(tag)
+         print(f'Processing struct with tag: {feat_holder.tag}')
+         feature_dict, initial_guess = self.featurize(feat_holder)
+         t_feat = time.time()
+@@ -629,6 +731,7 @@
+                     t_wait_inputs=t_feat - t_start, t_model=t_model - t_feat, t_output=t_out - t_out0, t_total=t_out - t_start,
+                     t_prefetch_wait=getattr(feat_holder, 't_prefetch_wait', None),
+                     t_main=(t_submit or t_out) - t_start, t_output_lag=(t_out0 - t_submit) if t_submit else None, output_overlapped=t_submit is not None,
++                    unknown_residues=feat_holder.seq.count('X'), residues_left_out=feat_holder.left_out,
+                     pae_interaction=float(feat_holder.score_dict['pae_interaction']),
+                     plddt_total=float(feat_holder.score_dict['plddt_total']), peak_bytes_in_use=_peak_bytes_in_use())
+ 
+@@ -754,6 +857,8 @@
+             else:
+                 monomer   = False
+                 binderlen = chain_lengths[0]
++
++        build_side_chains(seq, all_atom_positions, all_atom_masks, len(seq) if monomer else binderlen)
+         return seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag
+ 
+ ####################

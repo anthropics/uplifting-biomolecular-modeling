@@ -1,16 +1,7 @@
-"""attbwd_dkdv.py — the triangle-attention BACKWARD kernels re-cut (a contribution to the kit's lever `triatt`, whose owner keeps triatt_attn.py and
-integrates). Same mathematics, operands and rounding points as triatt_attn's K1/K2 (P and dS rounded to the input dtype before their products,
-fp32 accumulation, exp2 statistics from the forward's lse, dead-row dS = 0, masked keys p = 0, no atomics, run-to-run bitwise); what moves is
-WHICH kernel forms d(pair bias):
+"""Pallas backward kernels for triangle attention.
 
-  K1' (grid over key blocks)   dK, dV only — no dS partial sums, no partial store — computed KEY-MAJOR (_bwd_dkdv_kernel_t, FlashAttention-2's
-                               dK/dV orientation: Sᵀ = K·Qᵀ, Pᵀ, dV += Pᵀ·dO, dPᵀ = V·dOᵀ, dK += dSᵀ·Q): no register tile is ever transposed
-                               into an MMA (triatt's query-major K1 transposes P and dS every step).
-  K2' (grid over query blocks) dQ AND the G-summed dS tile of every (query block, key block) → d(bias) partials [ceil(B/G), H, S_q, S_kp].
-                               dQ's accumulator is ONE [bq, D] fp32 tile per row (16 registers at bq=64, D=32, 4 warps), so G = 8 rows per
-                               program fit where K1 could only hold 2: the partial-sum traffic (the write + XLA's fp32 group reduction), which
-                               was 2 x 2.2 GB per call at 800 tokens, drops 4x.
-`_bwd(...)` has triatt_attn._bwd's signature and returns (dq, dk, dv, dbias); `k1` / `k2` dicts carry the tiles (bq, bk, G, num_warps, num_stages).
+Kernel K1 computes dK and dV on transposed tiles (FlashAttention-2's dK/dV orientation). Kernel K2
+computes dQ and partial sums of the bias gradient.
 """
 from __future__ import annotations
 
@@ -24,18 +15,14 @@ from . import triatt_attn as T
 
 _load, _store, _dot, _pids, _grid, _full, _tiles, _scaled, _dyn = T._load, T._store, T._dot, T._pids, T._grid, T._full, T._tiles, T._scaled, T._dyn
 LOG2E, NEG, _CP = T.LOG2E, T.NEG, T._CP
-DEFAULTS_BWD = dict(k1=dict(bq=64, bk=64, G=2, num_warps=4, num_stages=3),  # K1': dK/dV, key-major (triatt's query-major orientation measured 11 % slower: tools/attbwd_dev.py)
-                    k2=dict(bq=64, bk=32, G=4, num_warps=4, num_stages=3),      # K2': dQ + d(bias) partials (219 regs, no spill; G=8 spills)
-                    resident=1)                                                 # K2' keeps its rows' q / dO tiles in registers across the key loop
+DEFAULTS_BWD = dict(k1=dict(bq=64, bk=64, G=2, num_warps=4, num_stages=3),
+                    k2=dict(bq=64, bk=32, G=4, num_warps=4, num_stages=3),
+                    resident=1)  # K2 keeps q and dO tiles in registers across the key loop.
 
 
-# =============================================================================================================== K1': dK, dV
-# =============================================================================================================== K1'ᵀ: dK, dV in the key-major domain
 def _bwd_dkdv_kernel_t(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref, dl_ref, dk_ref, dv_ref, *, scale2, scale, bq, bk, G, sq, sk, nb, D,
                        order, f32p, has_mask, bias_mma):
-    """K1' computed TRANSPOSED (key-major tiles, the FlashAttention-2 dK/dV form): Sᵀ = K·Qᵀ, Pᵀ = exp2(Sᵀ·log2e − lseᵀ), dV += Pᵀ·dO,
-    dPᵀ = V·dOᵀ, dSᵀ = Pᵀ⊙(dPᵀ − δᵀ), dK += dSᵀ·Q — every MMA's A operand is a tile in its natural register/SMEM layout and every transposed
-    operand is a LOADED tile (an SMEM descriptor), so no register tile is ever transposed. Same products and fp32 sums as _bwd_dkdv_kernel."""
+    """Compute dK and dV for one key block using the FlashAttention-2 dK/dV form."""
     pid = _pids(order)
     jb, h, bg = pid["i"], pid["h"], pid["b"]
     if sk >= bk:
@@ -51,7 +38,7 @@ def _bwd_dkdv_kernel_t(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref
         vs.append(_load(v_ref, (b0 + g, h, cols, slice(None)), mask=cmask, other=0.0))
         if has_mask:
             live = 1.0 - _load(d_ref, (b0 + g,)).astype(jnp.float32)
-            mcol = _load(m_ref, (b0 + g, cols))[:, None]                                  # [bk, 1]: the additive key mask along the KEY (row) axis here
+            mcol = _load(m_ref, (b0 + g, cols))[:, None]  # [bk, 1] additive key mask.
             pad_neg = None if cvec is None else (jnp.where(cvec, 0.0, NEG)[:, None] * (1.0 - live))
             madds.append((live, mcol, pad_neg))
     kneg = None if (cvec is None or has_mask) else jnp.where(cvec, 0.0, NEG)[:, None]
@@ -62,19 +49,19 @@ def _bwd_dkdv_kernel_t(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref
         rows = pl.dslice(r0, bq)
         rl = None if rin is None else rin[:, None]
         rt = None if rin is None else rin[None, :]
-        btile = _load(b_ref, (h, rows, cols), mask=rl, other=0.0)                          # [bq, bk] as stored
-        bias_t = _dot(eye, btile.T, f32p)                                                  # biasᵀ [bk, bq] in the accumulator layout (I·Bᵀ, Bᵀ an SMEM view; a plain
-        #                                                                                    transposed add costs a layout conversion = +12 %, and the I-MMA is free here)
+        btile = _load(b_ref, (h, rows, cols), mask=rl, other=0.0)
+        # The identity matmul avoids a layout conversion when adding the transposed bias.
+        bias_t = _dot(eye, btile.T, f32p)
         if kneg is not None:
             bias_t = bias_t + kneg
         out = []
         for g in range(G):
             dk, dv = carry[g]
-            q = _load(q_ref, (b0 + g, h, rows, slice(None)), mask=rl, other=0.0)            # [bq, D]
+            q = _load(q_ref, (b0 + g, h, rows, slice(None)), mask=rl, other=0.0)
             do = _load(do_ref, (b0 + g, h, rows, slice(None)), mask=rl, other=0.0)
-            lse = _load(lse_ref, (b0 + g, h, rows), mask=rin, other=0.0)[None, :]           # [1, bq]
+            lse = _load(lse_ref, (b0 + g, h, rows), mask=rin, other=0.0)[None, :]
             dl = _load(dl_ref, (b0 + g, h, rows), mask=rin, other=0.0)[None, :]
-            kq = _dot(ks[g], q.T, f32p)                                                    # Sᵀ [bk, bq]
+            kq = _dot(ks[g], q.T, f32p)
             if scale != 1.0:
                 kq = kq * scale
             st = kq + bias_t
@@ -82,15 +69,15 @@ def _bwd_dkdv_kernel_t(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref
                 st = (st + madds[g][1]) * madds[g][0]
                 if madds[g][2] is not None:
                     st = st + madds[g][2]
-            pt = jnp.exp2(st * LOG2E - lse)                                                # Pᵀ
+            pt = jnp.exp2(st * LOG2E - lse)
             if rt is not None:
                 pt = jnp.where(rt, pt, 0.0)
-            dv = dv + _dot(pt.astype(do.dtype), do, f32p)                                  # [bk, D]
-            dpt = _dot(vs[g], do.T, f32p)                                                  # dPᵀ [bk, bq]
+            dv = dv + _dot(pt.astype(do.dtype), do, f32p)
+            dpt = _dot(vs[g], do.T, f32p)
             dst = pt * (dpt - dl)
             if has_mask:
                 dst = dst * madds[g][0]
-            dk = dk + _dot(dst.astype(q.dtype), q, f32p)                                   # [bk, D]
+            dk = dk + _dot(dst.astype(q.dtype), q, f32p)
             out.append((dk, dv))
         return tuple(out)
 
@@ -105,12 +92,9 @@ def _bwd_dkdv_kernel_t(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref
         _store(dv_ref, (b0 + g, h, cols, slice(None)), dv.astype(dv_ref.dtype), mask=cmask)
 
 
-# =============================================================================================================== K2': dQ + d(bias) partials
 def _bwd_dqdb_kernel(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref, dl_ref, dq_ref, dbp_ref, *, scale2, scale, bq, bk, G, sq, sk, nb, D,
                      order, f32p, has_mask, bias_mma, resident):
-    """One program = G batch rows x one head x bq query rows; loops over key blocks; dQ of its rows and the G-summed dS tile of every
-    (its query block, key block) into its group's d(bias) partial [ceil(B/G), H, Sq, Skp]. `resident`: the rows' q / dO tiles stay in
-    registers across the key loop (1) or are re-read per key block (0: fewer live registers for large G; the re-reads are L1/L2 hits)."""
+    """Compute dQ and summed d(bias) partials for G batch rows and one query block."""
     pid = _pids(order)
     i, h, bg = pid["i"], pid["h"], pid["b"]
     if sq >= bq:
@@ -120,7 +104,8 @@ def _bwd_dqdb_kernel(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref, 
     b0 = jnp.minimum(bg * G, nb - G)
     rows = pl.dslice(r0, bq)
     nfull, rem = sk // bk, sk % bk
-    w = [None if nb % G == 0 else ((b0 + g) >= bg * G).astype(jnp.float32) for g in range(G)]   # dbias ownership of a clamped group's rows
+    # Avoid double-counting batch rows in d(bias) when the last two groups overlap.
+    w = [None if nb % G == 0 else ((b0 + g) >= bg * G).astype(jnp.float32) for g in range(G)]
     lses, dls = [], []
     for g in range(G):
         lses.append(_load(lse_ref, (b0 + g, h, rows), mask=rvec, other=0.0)[:, None])
@@ -163,14 +148,14 @@ def _bwd_dqdb_kernel(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref, 
             dp = _dot(do, v.T, f32p)
             ds = p * (dp - dls[g])
             if has_mask:
-                ds = ds * live[g]                                                 # dead row: dQ = 0 and no d(bias) (stock's clip)
+                ds = ds * live[g]  # Fully masked batch rows contribute no dQ or d(bias).
             if rmask is not None:
-                ds = jnp.where(rmask, ds, 0.0)                                    # rows beyond S_q (only when S_q < bq) carry no d(bias)
+                ds = jnp.where(rmask, ds, 0.0)  # Query rows beyond Sq contribute no d(bias).
             dq = dq + _dot(ds.astype(k.dtype), k, f32p)
             c = ds if w[g] is None else ds * w[g]
             dsum = c if dsum is None else dsum + c
             out.append(dq)
-        _store(dbp_ref, (bg, h, rows, cols), dsum.astype(dbp_ref.dtype), mask=rmask)       # padded / out-of-range key columns hold exact zeros (p = 0 there)
+        _store(dbp_ref, (bg, h, rows, cols), dsum.astype(dbp_ref.dtype), mask=rmask)
         return tuple(out)
 
     carry = tuple(jnp.zeros((bq, D), jnp.float32) for _ in range(G))
@@ -183,7 +168,7 @@ def _bwd_dqdb_kernel(q_ref, k_ref, v_ref, b_ref, m_ref, d_ref, do_ref, lse_ref, 
 
 
 def k1_call(q, k, v, bias2, madd, dead, do, lse, delta, *, scale, k1, order, f32p, has_mask, bias_mma, kernel=None):
-    """K1' launch: (dk, dv). `kernel`: an alternative kernel body with _bwd_dkdv_kernel_t's signature (dev A/B)."""
+    """Launch K1 and return (dk, dv). `kernel` overrides the kernel body."""
     B, H, Sq, D = q.shape; Sk = k.shape[2]
     ins = [_full(q), _full(k), _full(v), _full(bias2), _full(madd), _full(dead), _full(do), _full(lse), _full(delta)]
     base = dict(scale2=float(scale) * LOG2E, scale=float(scale), sq=Sq, sk=Sk, nb=B, D=D, order=order, f32p=f32p, has_mask=has_mask, bias_mma=bool(bias_mma))
@@ -200,7 +185,7 @@ def k1_call(q, k, v, bias2, madd, dead, do, lse, delta, *, scale, k1, order, f32
 
 
 def k2_call(q, k, v, bias2, madd, dead, do, lse, delta, *, scale, k2, order, f32p, has_mask, bias_mma, pdt, resident=0, kernel=None):
-    """K2' launch: (dq, dbias partials [ceil(B/G), H, Sq, Skp])."""
+    """Launch K2 and return (dq, dbias partials [ceil(B/G), H, Sq, Skp])."""
     B, H, Sq, D = q.shape; Sk = k.shape[2]; Skp = bias2.shape[-1]
     ins = [_full(q), _full(k), _full(v), _full(bias2), _full(madd), _full(dead), _full(do), _full(lse), _full(delta)]
     base = dict(scale2=float(scale) * LOG2E, scale=float(scale), sq=Sq, sk=Sk, nb=B, D=D, order=order, f32p=f32p, has_mask=has_mask, bias_mma=bool(bias_mma))
@@ -218,9 +203,14 @@ def k2_call(q, k, v, bias2, madd, dead, do, lse, delta, *, scale, k2, order, f32
 
 
 def _bwd(q, k, v, bias2, madd, dead, o, lse, do, *, scale, k1, k2, order, f32p, has_mask, bias_mma, pdt, skip=(), resident=1):
-    """triatt_attn._bwd's signature and results: (dq, dk, dv, dbias fp32 [H, Sq, Sk]). skip: ('k1',) / ('k2',) = that kernel's outputs as zeros (diagnostic)."""
+    """Return (dq, dk, dv, dbias), with dbias fp32 [H, Sq, Sk].
+
+    `skip` zeroes K1 or K2 outputs, for diagnostics.
+    """
     B, H, Sq, D = q.shape; Sk = k.shape[2]; Skp = bias2.shape[-1]
-    delta = jnp.einsum("bhqd,bhqd->bhq", o.astype(jnp.float32), do.astype(jnp.float32))
+    # Round dO to the precision the kernels read, since XLA may elide a plain cast.
+    do_as_read = jax.lax.reduce_precision(do.astype(jnp.float32), 8, jnp.finfo(do.dtype).nmant)
+    delta = jnp.einsum("bhqd,bhqd->bhq", o.astype(jnp.float32), do_as_read)
     if "k1" in skip:
         dk, dv = jnp.zeros((B, H, Sk, D), k.dtype), jnp.zeros((B, H, Sk, D), v.dtype)
     else:

@@ -9,6 +9,9 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10):
+# with the OpenFold3 weights, empty template slots are encoded as gaps.
+
 from dataclasses import dataclass
 
 import torch
@@ -132,7 +135,7 @@ def template_restype_for_one_hot(
     an empty slot. A slot with any atom present is unchanged (its restypes are
     the template's own); under the AlphaFold 3 weight layout nothing changes.
     The reference fork's statement (sokrypton/alphafold3
-    template_modules.SingleTemplateEmbedding, AF3_WEIGHT_PORT patch 04),
+    template_modules.SingleTemplateEmbedding, patch 04),
     mirrored one-to-one: the whole-slot predicate, the gap index, the select.
     Only the one-hot features read this value; pseudo_beta_fn and the backbone
     frames read templates.aatype as featurised, as in the fork.

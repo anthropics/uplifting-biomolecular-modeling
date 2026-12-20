@@ -1,20 +1,16 @@
-"""k10 -- triangle-attention forward (inference) in Triton for H100, the successor of opt_core's flash_triattn v9 kernel
-(opt_core/kernels/flash_triattn.py).
+"""Triangle-attention forward kernel in Triton.
 
-    out[b,i,h,q,:] = softmax_k( scale * q[b,i,h,q,:] . k[b,i,h,k,:] + bias[b,0,h,q,k] (+ -1e9 where mask[b,i,0,0,k]==0) ) @ v[b,i,h,k,:]
+q, k, v are [B, N, H, S, D], bias is [B, 1, H, S_q, S_k] and shared across N, and mask is
+[B, N, 1, 1, S_k] with True meaning keep. Each program handles ROWS consecutive indices along N for
+one query tile and loads each bias tile once for all of them. Triton has no arrays of register
+tiles, so the kernel source is generated for each ROWS value.
 
-q, k, v [B, N, H, S, D] (bf16 / fp16, any strides with stride(-1) == 1), bias [B, 1, H, S_q, S_k] (fp32, bf16 or fp16; shared by
-all N rows), mask [B, N, 1, 1, S_k] bool (True = keep), out [B, N, H, S_q, D] contiguous in q.dtype.
-
-One program owns ROWS pair rows x one BLOCK_M query tile of one (b, h) and loops over key tiles: per key tile it loads ONE bias
-tile (shared by its ROWS rows; converted to fp32 and scaled by log2(e) once) and ROWS K/V tiles, and keeps ROWS running
-softmax states (m, l, acc) in registers.  Logits live in the base-2 domain (scale*log2e folded into the QK^T scale, log2e into
-the bias tile) so the exponential is a bare ex2.  The kernel source is GENERATED per ROWS value (Triton has no arrays of
-register tiles): see _render().  Numerics otherwise follow v9 / FlashAttention: bf16 tensor-core products with fp32
-accumulation, fp32 online softmax, P rounded to v.dtype for the PV product, -1e9 select for masked keys (cuEquivariance
-semantics: a fully-masked row yields the uniform average of v).  No atomics; fixed reduction order per config -> run-to-run
-bitwise reproducible.
+Logits are in base 2. Numerics otherwise follow opt_core's flash_triattn / FlashAttention: bf16
+tensor-core products with fp32 accumulation, fp32 online softmax, P rounded to v.dtype for the PV
+product, -1e9 select for masked keys (cuEquivariance semantics: a fully-masked row yields the
+uniform average of v).
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -35,15 +31,18 @@ _LOG2E = 1.4426950408889634
 _GEN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_gen")
 
 
-# --------------------------------------------------------------------------------------------------------------------------
-# bias preparation (fp32 bias only): fp32 copy with unit key stride + 16-bit copy + per-program lossless flags (from v9)
-# --------------------------------------------------------------------------------------------------------------------------
 @triton.jit
-def _bias_prep(Bias, Out32, Out16, Flags, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, SKp, NQB, msent,
-               PB: tl.constexpr, PK: tl.constexpr, MAKE16: tl.constexpr, FOLD_MASK: tl.constexpr):
-    """Stage bias[b,0,h] as contiguous fp32 (Out32) and, if MAKE16, 16-bit (Out16) [SQ, SKp] tiles; Flags[bh, qblock] = 1 iff the
-    16-bit copy is lossless.  FOLD_MASK: keys kept by no pair row of the batch element (OrPat[b, k] == 0, masking.py) get the mask
-    logit `msent` (-2**30 for bf16 / fp32 tiles; -32768 when the 16-bit tiles are fp16, which cannot hold -2**30)."""
+def _bias_prep(
+    Bias, Out32, Out16, Flags, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, SKp, NQB, msent,
+    PB: tl.constexpr,
+    PK: tl.constexpr,
+    MAKE16: tl.constexpr,
+    FOLD_MASK: tl.constexpr,
+):
+    """Copy the bias to an fp32 buffer and optionally a 16-bit one, flagging lossless casts.
+
+    With FOLD_MASK, keys masked in every row get the bias `msent`, which is -2**30, or -32768 for fp16.
+    """
     pid_q = tl.program_id(0)
     pid_bh = tl.program_id(1)
     b = (pid_bh // H).to(tl.int64)
@@ -72,10 +71,6 @@ def _bias_prep(Bias, Out32, Out16, Flags, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, 
         tl.store(Flags + pid_bh * NQB + pid_q, ok)
 
 
-
-# --------------------------------------------------------------------------------------------------------------------------
-# generated attention kernel
-# --------------------------------------------------------------------------------------------------------------------------
 _HEADER = """
 import triton
 import triton.language as tl
@@ -174,11 +169,11 @@ def _fwd(
 """
 
 
-
 def _render(rows: int, pipe: bool, ws: bool = False) -> str:
-    """The kernel source for ROWS = rows (per-row register state unrolled by name).  pipe: issue row r+1's QK^T dot before
-    row r's softmax so the tensor core overlaps the FMA/MUFU work (the K/V/bias tiles are prefetched by Triton's pipeliner
-    either way)."""
+    """Return the kernel source for `rows` pair rows, with separate variables per row.
+
+    With `pipe`, row r+1's QK^T is issued before row r's softmax.
+    """
     R = range(rows)
     L = []
     ap = L.append
@@ -201,8 +196,14 @@ def _render(rows: int, pipe: bool, ws: bool = False) -> str:
     ap(f"{ind}    use16 = fmin != 0")
     ap(f"{ind}all_unmasked = True")
     ap(f"{ind}if HAS_MASK:")
-    ap(f"{ind}    # per-row key-tile table (masking.py): tiles to visit / first tile needing the per-key select; keys masked for every")
-    ap(f"{ind}    # row of the batch element already carry the sentinel in the staged bias, so rows equal to that pattern need no select")
+    ap(
+        f"{ind}    # per-row key-tile table (masking.py): tiles to visit / first tile needing the per-key "
+        "select; keys masked for every"
+    )
+    ap(
+        f"{ind}    # row of the batch element already carry the sentinel in the staged bias, so rows equal to "
+        "that pattern need no select"
+    )
     ap(f"{ind}    nt = tl.load(RowInfo + (b * N_ROWS + i0) * 2)")
     ap(f"{ind}    ns = tl.load(RowInfo + (b * N_ROWS + i0) * 2 + 1)")
     for r in R:
@@ -222,25 +223,36 @@ def _render(rows: int, pipe: bool, ws: bool = False) -> str:
         base = "hi" if tail else "start_n"
         if tail:
             w(f"{indent}kvm = (hi + offs_n) < SEQ_K")
-            w(f"{indent}s_bias = tl.load({bias_ptr} + hi + b_off, mask=kvm[None, :], other=0.0).to(tl.float32) * bias_scale")
+            w(
+                f"{indent}s_bias = tl.load({bias_ptr} + hi + b_off, mask=kvm[None, :], "
+                "other=0.0).to(tl.float32) * bias_scale"
+            )
         else:
             w(f"{indent}s_bias = tl.load({bias_ptr} + start_n + b_off).to(tl.float32) * bias_scale")
         w(f"{indent}k_lo = {base} * skk")
         w(f"{indent}v_lo = {base} * svk")
         w(f"{indent}m_lo = {base} * smk")
-        fin = (f"vb{{r}}, mb{{r}}, v_lo, m_lo, v_off, m_off, s_bias, {kvm}, qk_scale2, ones_kn, "
-               f"MASK_N={mask_n}, APPLY_MASK={apply_mask}, EXP2=EXP2, LSUM=LSUM)")
+        fin = (
+            f"vb{{r}}, mb{{r}}, v_lo, m_lo, v_off, m_off, s_bias, {kvm}, qk_scale2, ones_kn, "
+            f"MASK_N={mask_n}, APPLY_MASK={apply_mask}, EXP2=EXP2, LSUM=LSUM)"
+        )
         if pipe:
             w(f"{indent}s_nx = _qk(q0, kb0, k_lo, k_off, {kvm}, MASK_N={mask_n})")
             for r in R:
                 w(f"{indent}s_cu = s_nx")
                 if r + 1 < rows:
-                    w(f"{indent}s_nx = _qk(q{r+1}, kb{r+1}, k_lo, k_off, {kvm}, MASK_N={mask_n})")
-                w(f"{indent}acc{r}, m{r}, l{r}, lacc{r} = _finish(acc{r}, m{r}, l{r}, lacc{r}, s_cu, " + fin.format(r=r))
+                    w(f"{indent}s_nx = _qk(q{r + 1}, kb{r + 1}, k_lo, k_off, {kvm}, MASK_N={mask_n})")
+                w(
+                    f"{indent}acc{r}, m{r}, l{r}, lacc{r} = _finish(acc{r}, m{r}, l{r}, lacc{r}, s_cu, "
+                    + fin.format(r=r)
+                )
         else:
             for r in R:
                 w(f"{indent}s_cu = _qk(q{r}, kb{r}, k_lo, k_off, {kvm}, MASK_N={mask_n})")
-                w(f"{indent}acc{r}, m{r}, l{r}, lacc{r} = _finish(acc{r}, m{r}, l{r}, lacc{r}, s_cu, " + fin.format(r=r))
+                w(
+                    f"{indent}acc{r}, m{r}, l{r}, lacc{r} = _finish(acc{r}, m{r}, l{r}, lacc{r}, s_cu, "
+                    + fin.format(r=r)
+                )
         return o
 
     def attend(indent: str, apply_mask: str, bias_ptr: str):
@@ -276,15 +288,13 @@ _MODULES: Dict[Tuple[int, bool, bool], object] = {}
 
 
 def kernel_for(rows: int, pipe: bool = False, ws: bool = False):
-    """The generated Triton kernel (JITFunction) for this (ROWS, PIPE, WS) (source written under _gen/, imported once)."""
+    """Return the generated `_fwd` kernel for (rows, pipe, ws), building it once."""
     key = (rows, bool(pipe), bool(ws))
     mod = _MODULES.get(key)
     if mod is None:
         src = _render(rows, bool(pipe), bool(ws))
         tag = hashlib.sha1(src.encode()).hexdigest()[:10]
-        # the generated module: <this dir>/_gen/<name> on a writable install (unchanged); under a
-        # read-only tree _gen_file writes it under the kit's JIT root, else the temp dir; a file of
-        # that name already there is compared with src, never imported: _gen_exec runs src itself
+        # The file is written but never imported. `_gen_exec` runs `src` itself.
         path = _gen_file(
             f"k10_rows{rows}_pipe{int(bool(pipe))}_ws{int(bool(ws))}_{tag}.py",
             src,
@@ -298,43 +308,76 @@ def kernel_for(rows: int, pipe: bool = False, ws: bool = False):
     return mod._fwd
 
 
-# --------------------------------------------------------------------------------------------------------------------------
-# Python wrapper
-# --------------------------------------------------------------------------------------------------------------------------
-DEFAULT_CONFIG = dict(BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0, PIPE=0, LSUM=0, maxnreg=0, WS=0)
+DEFAULT_CONFIG = dict(
+    BLOCK_M=64, BLOCK_N=32, ROWS=2, num_warps=4, num_stages=3, ORDER=0, PIPE=0, LSUM=0, maxnreg=0, WS=0
+)
 _SUPPORTED_D = (16, 32, 64, 128)
-INFO: Dict = {}          # per-call notes of the last call (mask mode, verification flags)
-KERNEL_INFO: Dict[Tuple, Dict] = {}     # (rows, const tuple, warps, stages) -> {n_regs, n_spills, shared}
+INFO: Dict = {}  # Diagnostics from the last masked call.
+KERNEL_INFO: Dict[Tuple, Dict] = {}  # Registers, spills and shared memory of each compiled config.
 
 
-def _ensure_dims(t: torch.Tensor, n: int) -> torch.Tensor:
-    while t.dim() < n:
-        t = t.unsqueeze(0)
-    return t
+def _five_axes(t):
+    if t.dim() >= 5:
+        return t
+    return _five_axes(t[None])  # Put back a leading axis of size 1 that the caller left out.
+
+
+def _misfit_text(q, k, v, bias, mask):
+    """Say which tensor to change, going by the size that most of the tensors have on each axis."""
+    table = (
+        ("q", q, "batch, row, head, query, channel"),
+        ("k", k, "batch, row, head, key, channel"),
+        ("v", v, "batch, row, head, key, channel"),
+        ("bias", bias, "batch, 1, head, query, key"),
+        ("mask", mask, "batch, row, 1, 1, key"),
+    )
+    given = [(name, t.shape, axes) for name, t, axes in table if t is not None]
+    seen = {}
+    for _, shape, axes in given:
+        batch = shape[:-4].numel()  # Extra leading axes belong in the batch.
+        for axis, size in zip(axes.split(", "), (batch, *shape[-4:])):
+            seen.setdefault(axis, []).append(1 if axis == "1" else size)
+    for name, shape, axes in given:
+        wanted = tuple(max(seen[axis], key=seen[axis].count) for axis in axes.split(", "))
+        if shape != wanted:
+            return f"change the shape of {name} from {tuple(shape)} to {wanted}: its axes are ({axes})"
+
+
+def _axis_sizes(q, k, v, bias, mask):
+    """Return the batch, row, head, query, key and channel sizes, or raise if the tensors disagree on them."""
+    q_shape, k_shape = q.shape, k.shape
+    if len(q_shape) > 5:
+        raise ValueError(f"too many axes; {_misfit_text(q, k, v, bias, mask)}")
+    B, N, H, SQ, D = q_shape
+    SK = k_shape[3]
+    if (
+        k_shape == v.shape == (B, N, H, SK, D)
+        and bias.shape == (B, 1, H, SQ, SK)
+        and (mask is None or mask.shape == (B, N, 1, 1, SK))
+    ):
+        return B, N, H, SQ, SK, D
+    raise Unsupported(_misfit_text(q, k, v, bias, mask))
 
 
 def triattn_k10(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor,
-    mask: Optional[torch.Tensor] = None, scale: Optional[float] = None, *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    *,
     config: Optional[Dict[str, int]] = None,
     exp2: bool = True,
-    bias16: Optional[bool] = None,      # None: 16-bit tiles when the bias is 16-bit or losslessly castable (checked on device); True: force (lossy); False: fp32 tiles
+    bias16: Optional[bool] = None,  # None: 16-bit tiles if lossless, True: force 16-bit, False: fp32.
     out_dtype: Optional[torch.dtype] = None,
-    fold_mask: bool = True,             # fold the batch OR-mask into the staged bias (tile skipping for padding masks); False = one launch fewer
+    fold_mask: bool = True,  # Fold keys masked in every row into the staged bias.
 ) -> torch.Tensor:
-    q = _ensure_dims(q, 5); k = _ensure_dims(k, 5); v = _ensure_dims(v, 5); bias = _ensure_dims(bias, 5)
-    if mask is not None:
-        mask = _ensure_dims(mask, 5)
-        if mask.dtype != torch.bool:
-            mask = mask.to(torch.bool)
-    B, N, H, SQ, D = q.shape
-    SK = k.shape[3]
-    if k.shape != (B, N, H, SK, D) or v.shape != (B, N, H, SK, D):
-        raise Unsupported(f"k/v must be (B,N,H,S_kv,D); got {tuple(k.shape)} / {tuple(v.shape)}")
-    if bias.shape != (B, 1, H, SQ, SK):
-        raise Unsupported(f"bias must be (B,1,H,S_q,S_kv); got {tuple(bias.shape)}")
-    if mask is not None and mask.shape != (B, N, 1, 1, SK):
-        raise Unsupported(f"mask must be (B,N,1,1,S_kv); got {tuple(mask.shape)}")
+    q, k, v, bias = _five_axes(q), _five_axes(k), _five_axes(v), _five_axes(bias)
+    mask = None if mask is None else _five_axes(mask)
+    B, N, H, SQ, SK, D = _axis_sizes(q, k, v, bias, mask)
+    if mask is not None and mask.dtype != torch.bool:
+        mask = mask.to(torch.bool)
     if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise Unsupported(f"q/k/v must all be bf16 or fp16; got {q.dtype}/{k.dtype}/{v.dtype}")
     if D not in _SUPPORTED_D:
@@ -357,9 +400,13 @@ def triattn_k10(
         cfg.update(config)
     bm, bn, rows, order = int(cfg["BLOCK_M"]), int(cfg["BLOCK_N"]), int(cfg["ROWS"]), int(cfg.get("ORDER", 0))
     nw, ns = int(cfg["num_warps"]), int(cfg["num_stages"])
-    pipe, lsum, maxnreg, ws = bool(cfg.get("PIPE", 0)), bool(cfg.get("LSUM", 0)), int(cfg.get("maxnreg", 0) or 0), bool(cfg.get("WS", 0))
+    pipe, lsum, maxnreg, ws = (
+        bool(cfg.get("PIPE", 0)),
+        bool(cfg.get("LSUM", 0)),
+        int(cfg.get("maxnreg", 0) or 0),
+        bool(cfg.get("WS", 0)),
+    )
 
-    # ---- mask tables + bias staging -------------------------------------------------------------------------------------
     dev = q.device
     has_mask = mask is not None
     fold = has_mask and fold_mask
@@ -367,7 +414,9 @@ def triattn_k10(
         mask_u8 = mask.view(torch.uint8)
         if mask_u8.stride(-1) != 1:
             mask_u8 = mask_u8.contiguous()
-        orpat, rowinfo, n_all = mask_tables(mask_u8.view(B, N, SK) if mask_u8.is_contiguous() else mask_u8[:, :, 0, 0, :], bn, fold=fold_mask)
+        orpat, rowinfo, n_all = mask_tables(
+            mask_u8.view(B, N, SK) if mask_u8.is_contiguous() else mask_u8[:, :, 0, 0, :], bn, fold=fold_mask
+        )
         INFO["mask_census"] = lambda: census(rowinfo, n_all)
         smb, smi, smk = mask_u8.stride(0), mask_u8.stride(1), mask_u8.stride(4)
     else:
@@ -393,16 +442,26 @@ def triattn_k10(
             bias_mode = 1 if (bias16 is True or bias.dtype == q.dtype) else 2
         else:
             bias16_t, flags, n_flags, bias_mode = bias32_t, _ones(dev), 1, 0
-        if SQ * SKp >= 2 ** 31:
+        if SQ * SKp >= 2**31:
             raise ValueError("bias plane too large for int32 offsets in the prep kernel")
-        _bias_prep[(nqb, B * H)](biasf, bias32_t, bias16_t, flags, orpat if fold else biasf,
-                                 biasf.stride(0), biasf.stride(2), biasf.stride(3), biasf.stride(4),
-                                 H, SQ, SK, SKp, nqb, -32768.0 if (make16 and q.dtype == torch.float16) else -1073741824.0,
-                                 PB=PB, PK=PK, MAKE16=make16, FOLD_MASK=fold, num_warps=4, num_stages=2)
+        _bias_prep[(nqb, B * H)](
+            biasf, bias32_t, bias16_t, flags, orpat if fold else biasf,
+            biasf.stride(0), biasf.stride(2), biasf.stride(3), biasf.stride(4),
+            H, SQ, SK, SKp, nqb, -32768.0 if (make16 and q.dtype == torch.float16) else -1073741824.0,
+            PB=PB,
+            PK=PK,
+            MAKE16=make16,
+            FOLD_MASK=fold,
+            num_warps=4,
+            num_stages=2,
+        )
         sbb, sbh, sbq = bias32_t.stride(0), bias32_t.stride(2), bias32_t.stride(3)
 
-    # int32 in-tile offset guards (row / batch / head bases are int64 in the kernel)
-    if bn * max(k.stride(3), v.stride(3), 1) + D >= 2 ** 31 or bm * max(q.stride(3), out.stride(3), sbq, 1) + max(bn, D) >= 2 ** 31:
+    # In-tile offsets are int32 in the kernel.
+    if (
+        bn * max(k.stride(3), v.stride(3), 1) + D >= 2**31
+        or bm * max(q.stride(3), out.stride(3), sbq, 1) + max(bn, D) >= 2**31
+    ):
         raise ValueError("tile offsets exceed int32")
     n_q, n_r = triton.cdiv(SQ, bm), triton.cdiv(N, rows)
     grid = (n_q, n_r, B * H) if order == 0 else (n_r, n_q, B * H)
@@ -420,14 +479,26 @@ def triattn_k10(
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
         N, SQ, SK, H, n_flags, rowinfo if has_mask else flags,
         qk_scale2, bias_scale,
-        HEAD_DIM=D, BLOCK_M=bm, BLOCK_N=bn, HAS_MASK=has_mask, EXP2=bool(exp2), BIAS_MODE=bias_mode, ORDER=order,
-        NFLAG=max(1024, triton.next_power_of_2(n_flags)), LSUM=lsum,
-        num_warps=nw, num_stages=ns, **extra,
+        HEAD_DIM=D,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        HAS_MASK=has_mask,
+        EXP2=bool(exp2),
+        BIAS_MODE=bias_mode,
+        ORDER=order,
+        NFLAG=max(1024, triton.next_power_of_2(n_flags)),
+        LSUM=lsum,
+        num_warps=nw,
+        num_stages=ns,
+        **extra,
     )
     key = (rows, bm, bn, D, has_mask, bool(exp2), bias_mode, order, nw, ns, str(q.dtype), pipe, lsum, maxnreg, ws)
     if key not in KERNEL_INFO and ck is not None:
-        KERNEL_INFO[key] = dict(n_regs=getattr(ck, "n_regs", None), n_spills=getattr(ck, "n_spills", None),
-                                shared=getattr(getattr(ck, "metadata", None), "shared", None))
+        KERNEL_INFO[key] = dict(
+            n_regs=getattr(ck, "n_regs", None),
+            n_spills=getattr(ck, "n_spills", None),
+            shared=getattr(getattr(ck, "metadata", None), "shared", None),
+        )
     return out
 
 
@@ -443,10 +514,7 @@ def _ones(dev):
 
 
 def _gen_dirs():
-    """Where a generated kernel module is written, in order: ``_GEN_DIR`` (<this directory>/_gen — a writable install: unchanged); under a
-    read-only tree (a container image's file system, a shared read-only checkout) the kit's JIT root
-    ``<MODEL_OPT_JIT_ROOT>[/<MODEL_OPT_STACK_KEY>]/opt_core_gen/triattn_pkg/triton/triattn/_gen``, then ``<tempdir>/opt_core_gen-uid<uid>/triattn_pkg/triton/triattn/_gen``.  The generated
-    source is byte-identical wherever it lands (the Triton cache keys on the source text, not the path)."""
+    """Return candidate directories for generated kernel source, in order of preference."""
     rel = os.path.join("triattn_pkg", "triton", "triattn", "_gen")
     dirs = [_GEN_DIR]
     root = os.environ.get("MODEL_OPT_JIT_ROOT")
@@ -454,15 +522,13 @@ def _gen_dirs():
         key = os.environ.get("MODEL_OPT_STACK_KEY")
         dirs.append(os.path.join(root, key, "opt_core_gen", rel) if key else os.path.join(root, "opt_core_gen", rel))
     import tempfile
+
     dirs.append(os.path.join(tempfile.gettempdir(), "opt_core_gen-uid%d" % os.getuid(), rel))
     return dirs
 
 
 def _gen_file(fname: str, src: str) -> str:
-    """The generated module's path: the first directory of ``_gen_dirs()`` that may hold generated source (``_gen_why_not``) and that holds
-    ``src`` under ``fname`` byte for byte when this returns.  A file already there is compared with ``src``: equal bytes are kept, anything
-    else is refused by name and replaced (atomically); a directory where it cannot be replaced is skipped as if absent.  The bytes on disk
-    are never imported -- ``kernel_for`` runs ``src`` itself (``_gen_exec``)."""
+    """Write `src` as `fname` in the first usable directory and return its path."""
     data = src.encode()
     err = None
     for d in _gen_dirs():
@@ -479,11 +545,15 @@ def _gen_file(fname: str, src: str) -> str:
                 tmp = path + f".tmp{os.getpid()}"
                 if os.path.lexists(tmp):
                     os.unlink(tmp)
-                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:   # O_EXCL: never through a link left at that name
+                # O_EXCL so the write never follows a symlink.
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
                     f.write(data)
                 os.replace(tmp, path)
                 if found is False:
-                    _gen_say(f"file {path}", "its bytes were not the generated source; replaced by the generated source (nothing to fix)")
+                    _gen_say(
+                        f"file {path}",
+                        "its bytes were not the generated source; replaced by the generated source (nothing to fix)",
+                    )
             return path
         except OSError as e:
             err = e
@@ -491,26 +561,35 @@ def _gen_file(fname: str, src: str) -> str:
             if found is True:
                 return path
             if found is False:
-                _gen_say(f"file {path}", f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
-                                         "skipped as if absent, the next location serves; to use this location delete that file")
+                _gen_say(
+                    f"file {path}",
+                    f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
+                    "skipped as if absent, the next location serves; to use this location delete that file",
+                )
     raise err
 
 
 def _gen_why_not(d: str):
-    """Why directory ``d`` may not hold generated source, else None -- the cache directories' rule: group or others can write it, or its
-    owner is neither this user nor root (uid 0 accepts any owner: in a container the bound directories belong to the host user)."""
+    """Return the reason directory `d` cannot be used for generated source, or None.
+
+    When running as root, accept any owner because container bind mounts belong to the host user.
+    """
     st = os.stat(d)
     if st.st_mode & 0o022:
         return f"group or others can write it (mode {st.st_mode & 0o7777:04o}; to use it: chmod go-w)"
     uid = os.getuid()
     if uid != 0 and st.st_uid not in (0, uid):
-        return f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it a directory of this user)"
+        return (
+            f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it "
+            "a directory of this user)"
+        )
     return None
 
 
 def _gen_found(path: str, data: bytes):
-    """What is at ``path``: None -- nothing; True -- a regular file (not a link) whose bytes are exactly ``data``; False -- anything else."""
+    """Return None if `path` is missing, True if it is a regular file holding `data`, else False."""
     import stat
+
     try:
         mode = os.lstat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
@@ -530,7 +609,7 @@ _GEN_SAID = set()
 
 
 def _gen_say(what: str, why: str) -> None:
-    """One stderr line per refused directory or file, once per process."""
+    """Warn on stderr once per rejected directory or file."""
     if what not in _GEN_SAID:
         _GEN_SAID.add(what)
         sys.stderr.write(f"[opt_core] GENERATED-SOURCE refused {what}: {why}\n")
@@ -538,9 +617,11 @@ def _gen_say(what: str, why: str) -> None:
 
 
 def _gen_exec(mod, src: str, path: str) -> None:
-    """Run the generated source in ``mod``.  The code object is compiled from ``src`` -- the text this process generated -- with ``path`` as
-    its file name: neither the bytes at ``path`` nor a cached .pyc beside it are read.  The line cache is primed with ``src`` first, so
-    inspect.getsourcelines (how the Triton JIT reads a kernel's text) returns it without reading ``path`` either."""
+    """Execute `src` in `mod` without reading `path` or a cached .pyc.
+
+    The line cache is primed so Triton's inspect.getsourcelines returns `src`.
+    """
     import linecache
+
     linecache.cache[path] = (len(src), None, src.splitlines(True), path)
     exec(compile(src, path, "exec", dont_inherit=True), mod.__dict__)

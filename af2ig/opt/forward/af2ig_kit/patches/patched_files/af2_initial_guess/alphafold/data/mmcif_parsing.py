@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Modified by Anthropic PBC (first published 2026-09-17, last changed
+# 2026-12-10): falls back to PDBData where Biopython has no SCOPData.
+
 """Parses the mmCIF file format."""
 import collections
 import io
@@ -20,8 +23,8 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 from absl import logging
 from Bio import PDB
 try:
-  from Bio.Data import SCOPData  # Biopython < 1.80
-except ImportError:  # Biopython >= 1.80 moved the table; same dictionary content
+  from Bio.Data import SCOPData
+except ImportError:  # Newer Biopython replaces SCOPData with PDBData.
   from Bio.Data import PDBData as SCOPData
 import dataclasses
 

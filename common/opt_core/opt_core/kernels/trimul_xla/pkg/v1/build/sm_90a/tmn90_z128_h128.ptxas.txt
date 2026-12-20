@@ -1,197 +1,179 @@
-$ nvcc -cubin -arch=sm_90a -O3 -std=c++17 -DNDEBUG --expt-relaxed-constexpr -Xptxas -v -I csrc -o /tmp/tn_build_fp7hb51m/tmn90_z128_h128.cubin csrc/tmn90_z128_h128.cu
-ptxas info    : (C7517) warpgroup.wait is injected in around line 99558 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l3'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 92811 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l2'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 86514 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l1'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 63359 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_f_t2x64_s8k2_m1_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 59889 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_f_t2x64_s8k2_m0_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 56450 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v1'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 52840 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 48707 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 44613 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 41064 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 37545 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v1'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 33941 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 29818 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 25724 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 22159 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 18622 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v1'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 15016 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 10891 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l2_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 6795 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v0'
-ptxas info    : (C7517) warpgroup.wait is injected in around line 3228 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l1_v0'
+$ nvcc -cubin -arch=sm_90a -O3 -std=c++17 -DNDEBUG --expt-relaxed-constexpr -Xptxas -v -I csrc -o /tmp/tn_build_vm6ib9fk/tmn90_z128_h128.cubin csrc/tmn90_z128_h128.cu
+ptxas info    : (C7517) warpgroup.wait is injected in around line 82273 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l3'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 76520 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l2'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 70847 by compiler to allow use of registers defined by GMMA in function 'tmn_k3_z128_h128_b_t2x64_s8a2_l1'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 49445 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_f_t2x64_s8k2_m1_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 46039 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_f_t2x64_s8k2_m0_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 42664 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 38964 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 35303 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 31818 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 28363 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 24669 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 21004 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 17503 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 14030 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 10334 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l2_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 6667 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v0'
+ptxas info    : (C7517) warpgroup.wait is injected in around line 3164 by compiler to allow use of registers defined by GMMA in function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l1_v0'
 ptxas info    : 0 bytes gmem
 ptxas info    : Compiling entry function 'tmn_info' for 'sm_90a'
 ptxas info    : Function properties for tmn_info
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 26 registers, used 0 barriers
-ptxas info    : Compile time = 2.866 ms
+ptxas info    : Compile time = 2.622 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_f_t1x64_s8a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_f_t1x64_s8a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 152.840 ms
+ptxas info    : Compile time = 179.676 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_f_t2x64_s8a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_f_t2x64_s8a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 153.616 ms
+ptxas info    : Compile time = 191.877 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x64_s8a1_l3' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x64_s8a1_l3
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 195.935 ms
+ptxas info    : Compile time = 213.339 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x64_s8a1_l2' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x64_s8a1_l2
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 174.366 ms
+ptxas info    : Compile time = 204.403 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x64_s8a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x64_s8a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 147.074 ms
+ptxas info    : Compile time = 188.047 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s4a1_l3' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s4a1_l3
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 183.290 ms
+ptxas info    : Compile time = 226.728 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s4a1_l2' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s4a1_l2
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 171.514 ms
+ptxas info    : Compile time = 215.585 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s4a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s4a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 147.824 ms
+ptxas info    : Compile time = 175.071 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x128_s8a1_l3' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x128_s8a1_l3
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 184.474 ms
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 227.527 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x128_s8a1_l2' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x128_s8a1_l2
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 165.780 ms
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 8 bytes cumulative stack size
+ptxas info    : Compile time = 220.426 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t1x128_s8a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t1x128_s8a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 143.564 ms
+ptxas info    : Compile time = 175.406 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a2_l3' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a2_l3
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 233.199 ms
+ptxas info    : Compile time = 237.859 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a2_l2' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a2_l2
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 223.414 ms
+ptxas info    : Compile time = 252.430 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a2_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a2_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 171.857 ms
+ptxas info    : Compile time = 211.994 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a1_l3' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a1_l3
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 183.772 ms
+ptxas info    : Compile time = 228.215 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a1_l2' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a1_l2
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 173.665 ms
+ptxas info    : Compile time = 200.759 ms
 ptxas info    : Compiling entry function 'tmn_k3_z128_h128_b_t2x64_s8a1_l1' for 'sm_90a'
 ptxas info    : Function properties for tmn_k3_z128_h128_b_t2x64_s8a1_l1
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 1 barriers
-ptxas info    : Compile time = 149.779 ms
+ptxas info    : Compile time = 173.324 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_f_t2x64_s8k2_m1_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_f_t2x64_s8k2_m1_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 127.423 ms
+ptxas info    : Compile time = 159.714 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_f_t2x64_s8k2_m0_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_f_t2x64_s8k2_m0_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 124.843 ms
-ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v1' for 'sm_90a'
-ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v1
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 130.822 ms
+ptxas info    : Compile time = 148.361 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s4k2_m1_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 142.043 ms
+ptxas info    : Compile time = 172.006 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s4k2_m0_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 136.448 ms
+ptxas info    : Compile time = 173.478 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s4k2_m1_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 120.116 ms
+ptxas info    : Compile time = 155.066 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s4k2_m0_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s4k2_m0_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 117.431 ms
-ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v1' for 'sm_90a'
-ptxas info    : Function properties for tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v1
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 120.314 ms
+ptxas info    : Compile time = 157.721 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t1x128_s8k2_m1_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 135.198 ms
+ptxas info    : Compile time = 180.606 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t1x128_s8k2_m0_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 135.074 ms
+ptxas info    : Compile time = 171.423 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t1x128_s8k2_m1_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 121.470 ms
+ptxas info    : Compile time = 158.167 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t1x128_s8k2_m0_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t1x128_s8k2_m0_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 117.554 ms
-ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v1' for 'sm_90a'
-ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v1
-    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
-ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 121.062 ms
+ptxas info    : Compile time = 127.776 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s8k2_m1_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 137.909 ms
+ptxas info    : Compile time = 146.956 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l2_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s8k2_m0_l2_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 132.701 ms
+ptxas info    : Compile time = 175.106 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s8k2_m1_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 118.065 ms
+ptxas info    : Compile time = 137.555 ms
 ptxas info    : Compiling entry function 'tmn_k1_z128_h128_b_t2x64_s8k2_m0_l1_v0' for 'sm_90a'
 ptxas info    : Function properties for tmn_k1_z128_h128_b_t2x64_s8k2_m0_l1_v0
     0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
 ptxas info    : Used 168 registers, used 16 barriers
-ptxas info    : Compile time = 115.960 ms
+ptxas info    : Compile time = 140.890 ms

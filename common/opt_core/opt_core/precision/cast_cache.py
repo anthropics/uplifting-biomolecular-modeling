@@ -1,55 +1,42 @@
-"""Cast cache: low-precision copies of long-lived parameters computed once, and in-place Linear pre-casting with a misuse guard.
+"""Cached low-precision parameter copies and in-place casting of Linear layers.
 
-Why. Under ``torch.autocast`` every ``F.linear`` / ``matmul`` casts its fp32 weight to the autocast dtype on EVERY call (autocast's own
-cast cache lives only for one autocast region and only for leaf tensors that require grad); a 200-step sampler pays hundreds of cast kernels
-and full fp32 weight reads per step. Serving a cached copy made by the same ``Tensor.to(dtype)`` gives the consumer operands that are
-BIT-EXACT what autocast would have produced, so at a call site that stock already runs under autocast the substitution is exact by
-construction (:func:`verify_identical` is the probe an exact mode runs once to attest it on its stack); at a call site stock runs in fp32
-it changes the GEMM's operand precision and is tolerance-class — the kit's mode table says which, per engine.
-
-Contract.
-* :class:`CastCache` ``.get(p, dtype, transform=None)`` returns the cached ``transform(p.detach().to(dtype))`` for a LONG-LIVED tensor
-  ``p`` (an ``nn.Parameter``, a registered buffer, or a tensor the adapter pins with ``pin=True``); the entry is keyed on ``id(p)`` AND holds
-  ``p`` itself and its ``(data_ptr, _version, dtype, shape, device)``: a hit whose holder is not the same object, or whose storage /
-  version / shape changed (weights reloaded or updated in place), is recast and counted as ``refreshes`` — a recycled ``id`` can never
-  serve another tensor's copy. A per-call temporary (not a Parameter, not pinned) is cast WITHOUT caching and counted as ``uncached``:
-  correct, just not faster, and visible in the census instead of silent.
-* :func:`precast_linear_` converts the ``weight`` / ``bias`` of the selected ``nn.Linear`` modules to ``dtype`` IN PLACE (the fp32 masters
-  are dropped: inference only) and, with ``guard=True``, installs a forward pre-hook that raises :class:`PrecastMisuse` when such a module
-  is called with autocast disabled on a floating input of another dtype — the fp32-island case where an in-place precast would silently
-  compute in low precision (or fail with a dtype error) instead of matching stock.
-* :func:`census` / ``CastCache.census()`` -> the activation-evidence fields (``entries bytes hits misses refreshes uncached``); the adapter
-  prints them once per process.
-torch is imported inside the functions (``opt_core.precision.require_torch``); this module imports nothing heavy.
+The copies match what autocast would produce.
 """
+
 from __future__ import annotations
 
 from typing import Callable, Iterable, Optional
 
 from . import PrecisionError, require_torch
 
-_DTYPE_WORDS = {"bf16": "bfloat16", "bfloat16": "bfloat16", "fp16": "float16", "float16": "float16", "half": "float16",
-                "fp32": "float32", "float32": "float32"}
+_DTYPE_WORDS = {
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "fp16": "float16",
+    "float16": "float16",
+    "half": "float16",
+    "fp32": "float32",
+    "float32": "float32",
+}
 
 
 class PrecastMisuse(PrecisionError):
-    """A pre-cast Linear was called outside autocast with an input of another floating dtype (an fp32 island)."""
+    """Raised when a pre-cast Linear gets a float input of another dtype outside autocast."""
 
     event = "precast_misuse"
 
 
 def dtype_of(word, torch=None):
-    """``"bf16"|"fp16"|"fp32"`` (or a torch dtype) -> torch dtype."""
     torch = require_torch(torch)
     if isinstance(word, str):
         if word not in _DTYPE_WORDS:
-            raise ValueError("dtype word must be one of %s, not %r" % (sorted(_DTYPE_WORDS), word))
+            raise ValueError("dtype must be one of %s, got %r" % (sorted(_DTYPE_WORDS), word))
         return getattr(torch, _DTYPE_WORDS[word])
     return word
 
 
 class CastCache:
-    """dtype copies of long-lived tensors. One instance per adapter (``name`` tags its census)."""
+    """Cache low-precision copies of long-lived tensors."""
 
     def __init__(self, name: str = "cast_cache", torch=None):
         self.name = name
@@ -66,9 +53,10 @@ class CastCache:
         return (p.data_ptr(), p._version, p.dtype, tuple(p.shape), str(p.device))
 
     def get(self, p, dtype, transform: Optional[Callable] = None, pin: bool = False, key_extra=None):
-        """The cached ``transform(p.detach().to(dtype))`` (``transform`` e.g. ``lambda t: t.t().contiguous()``; ``None`` = the cast alone).
-        The transform's code object is part of the key (two call sites = two entries); ``key_extra`` distinguishes further.
-        Non-Parameter, unpinned tensors are cast uncached (counted)."""
+        """Return `transform(p.detach().to(dtype))`, cached for Parameters and `pin`-marked tensors.
+
+        Entries are keyed by the transform's code object, so pass `key_extra` when closures differ.
+        """
         torch = require_torch(self._torch)
         dtype = dtype_of(dtype, torch)
         cacheable = pin or isinstance(p, torch.nn.Parameter) or getattr(p, "_opt_core_pinned", False)
@@ -76,7 +64,8 @@ class CastCache:
             self.uncached += 1
             t = p.detach().to(dtype)
             return transform(t) if transform is not None else t
-        key = (id(p), dtype, key_extra, getattr(transform, "__code__", transform))   # one entry per (tensor, dtype, transform site)
+        # Entries keep `p` alive so its id is not reused.
+        key = (id(p), dtype, key_extra, getattr(transform, "__code__", transform))
         ent = self._entries.get(key)
         stamp = self._stamp(p)
         if ent is not None:
@@ -103,16 +92,23 @@ class CastCache:
         for _, _, out in self._entries.values():
             try:
                 nbytes += out.numel() * out.element_size()
-            except (AttributeError, TypeError):          # a transform returned something that is not a tensor: counted, not hidden
+            except (AttributeError, TypeError):
                 unsized += 1
         self.unsized = unsized
-        return {"cache": self.name, "entries": len(self._entries), "bytes": nbytes, "hits": self.hits, "misses": self.misses,
-                "refreshes": self.refreshes, "uncached": self.uncached, "unsized": unsized}
+        return {
+            "cache": self.name,
+            "entries": len(self._entries),
+            "bytes": nbytes,
+            "hits": self.hits,
+            "misses": self.misses,
+            "refreshes": self.refreshes,
+            "uncached": self.uncached,
+            "unsized": unsized,
+        }
 
 
 def verify_identical(p, dtype, cache: Optional[CastCache] = None, torch=None) -> bool:
-    """The exactness probe: the cached copy equals a fresh ``p.detach().to(dtype)`` bit-exact (``torch.equal``). True by construction on one
-    stack; an exact mode runs it once per process and refuses (not-active) on False rather than assuming."""
+    """Return whether the cached copy is bit-identical to a fresh cast."""
     torch = require_torch(torch)
     dtype = dtype_of(dtype, torch)
     cached = (cache or CastCache("probe", torch)).get(p, dtype, pin=True)
@@ -129,35 +125,44 @@ def _guard_hook(dtype, torch):
         dev = x.device.type
         try:
             on = torch.is_autocast_enabled(dev)
-        except TypeError:                                   # older torch: per-device functions
+        except TypeError:  # Older torch has no device argument, so use the per-device functions.
             on = torch.is_autocast_enabled() if dev == "cuda" else torch.is_autocast_cpu_enabled()
         if on:
             return None
-        raise PrecastMisuse("pre-cast %s(%s) called outside autocast with a %s input: an fp32 island — leave this module un-cast "
-                            "(predicate) or open the autocast region the stock code runs it under" % (type(module).__name__, dtype, x.dtype),
-                            module=type(module).__name__, weight_dtype=str(dtype), input_dtype=str(x.dtype))
+        raise PrecastMisuse(
+            "pre-cast %s(%s) called outside autocast with a %s input. Exclude this module using the predicate "
+            "argument, or run it under the same autocast context as the original code."
+            % (type(module).__name__, dtype, x.dtype),
+            module=type(module).__name__,
+            weight_dtype=str(dtype),
+            input_dtype=str(x.dtype),
+        )
+
     return hook
 
 
-def precast_linear_(root, dtype="bf16", predicate: Optional[Callable[[str, object], bool]] = None, types: Optional[Iterable] = None,
-                    guard: bool = True, torch=None) -> dict:
-    """Convert ``weight`` and ``bias`` of every selected module under ``root`` to ``dtype`` in place. Selected = instances of ``types``
-    (default ``nn.Linear``) for which ``predicate(qualified_name, module)`` is true (default: all). ``guard`` installs the
-    :class:`PrecastMisuse` pre-hook on each. Returns the activation record ``{"precast": dtype word, "modules": n, "params": n (distinct
-    Parameters converted; a weight tied across modules is converted once and stays shared), "bytes_before": b, "bytes_after": b,
-    "guard": on|off, "skipped": n (predicate), "skipped_parametrized": n (parametrized tensors are left alone, counted)}``.
-    Inference only: the fp32 masters are not kept."""
+def precast_linear_(
+    root,
+    dtype="bf16",
+    predicate: Optional[Callable[[str, object], bool]] = None,
+    types: Optional[Iterable] = None,
+    guard: bool = True,
+    torch=None,
+) -> dict:
+    """Convert selected Linear weights and biases to `dtype` in place, for inference only."""
     torch = require_torch(torch)
     dt = dtype_of(dtype, torch)
     kinds = tuple(types) if types is not None else (torch.nn.Linear,)
     try:
         from torch.nn.utils.parametrize import is_parametrized  # noqa: PLC0415
-    except ImportError:                                                    # very old torch: no parametrizations to protect
+    except ImportError:
+
         def is_parametrized(module, tensor_name=None):
             return False
+
     n_mod = n_par = skipped = skipped_parametrized = 0
     b_before = b_after = 0
-    converted = {}                                                         # id(old Parameter) -> (old, new): tied weights stay tied
+    converted = {}  # Keeps tied weights tied.
     for name, m in root.named_modules():
         if not isinstance(m, kinds):
             continue
@@ -189,11 +194,19 @@ def precast_linear_(root, dtype="bf16", predicate: Optional[Callable[[str, objec
             if guard and not getattr(m, "_opt_core_precast_guard", False):
                 m.register_forward_pre_hook(_guard_hook(dt, torch))
                 m._opt_core_precast_guard = True
-    return {"precast": str(dt).replace("torch.", ""), "modules": n_mod, "params": n_par, "bytes_before": b_before, "bytes_after": b_after,
-            "guard": "on" if guard else "off", "skipped": skipped, "skipped_parametrized": skipped_parametrized}
+    return {
+        "precast": str(dt).replace("torch.", ""),
+        "modules": n_mod,
+        "params": n_par,
+        "bytes_before": b_before,
+        "bytes_after": b_after,
+        "guard": "on" if guard else "off",
+        "skipped": skipped,
+        "skipped_parametrized": skipped_parametrized,
+    }
 
 
 def pin(t):
-    """Mark a long-lived non-Parameter tensor (e.g. a registered buffer) as cacheable by :meth:`CastCache.get`. Returns ``t``."""
+    """Mark a long-lived non-Parameter tensor as cacheable."""
     t._opt_core_pinned = True
     return t

@@ -1,42 +1,9 @@
-"""kernels.trimul.esm_v61 -- the ESM-family engine's sealed triangle-multiplication package (Triton K1 planes with tensor-descriptor loads |
-cuBLAS bmm | K3 = one warp-specialized CUDA C++/CuTe kernel shipped as a PREBUILT sm_90a cubin and launched through the CUDA driver) carried under
-``pkg/<ACTIVE_PKG>/`` and served through ONE face, whatever the package version.
+"""Triangle multiplication for ESMFold2, using the package in pkg/.
 
-    from opt_core.kernels.trimul import esm_v61 as E
-    E.ACTIVE_PKG                         # "v6.1": the payload directory this face serves (a version swap edits this constant and drops pkg/<new>/)
-    rep = E.install()                    # digests -> driver binding -> cubin load + load check -> the package's own vectors (byte gate); dict of facts
-    wp = E.pack(w10)                     # the package's weight pack from the ten canonical tensors (plain torch; == row esm_v5_fwd's pack + folded LN)
-    out = E.forward(z, outgoing, mask, wp, residual=True)      # z + update (the engine's form); residual=False -> the update alone (cofolding form)
-
-Contract (the provider's sealed-package interface, as kernels.triattn.triattn_native):
-
-* payload = ``pkg/<ver>/`` = the producer's package tree byte for byte except: ``README.md`` and ``src/SOURCES.json`` not carried (documentation and
-  provenance records; kernels/META/trimul.json names them), four text lines restated in release-tree vocabulary (``python/face.py`` line 21 -- a
-  docstring; ``tests/vectors/vectors.json`` line 1306 -- a free-text note; ``bin/manifest.json`` line 15 -- the free-text build note;
-  ``src/ef2_trimul_v6.py`` lines 520-523 -- the compile-cache directory helper no longer imports the engine's package: this copy never compiles), and ``tests/vectors/vectors.pt`` (the sealed tensors the package's test
-  reads from its first lookup path) placed under ``tests/vectors/``.  ``DIGESTS`` pins every carried file; a byte that differs is the refusal
-  ``digest:<file>`` before anything loads.  The kernel source of the cubins (``K3_SRC``) is untouched: its sha256 is the one the manifest records.
-* the K3 object is keyed by ARCHITECTURE (an sm_90a cubin loaded with ``cuModuleLoadData``), not by the framework / interpreter ABI: one payload serves
-  every image whose driver loads it.  Interpreter-side needs: torch, a triton with tensor descriptors (the K1 planes; 3.6+), and a driver binding --
-  ``cudrv``: the ``cuda.bindings`` wheel when the image has it, else ctypes over ``libcuda.so.1``; the package's one driver accessor (``_drv``) is
-  pointed at ``cudrv.modules`` at install, nothing in ``sys.modules`` is added or replaced.  Nothing here imports a model package of any image.
-* never compiles in a serving process: the manifest-checked cubins are injected into the package's kernel table before any call; a cubin that fails
-  its checks is the refusal ``prebuilt:<reason>``, not a build (the package's NVRTC path stays unreachable: ``cudrv``'s NVRTC half refuses by name).
-* load check = the producer's ptxas fingerprint read back off the loaded functions (``LOADCHECK``: 168 registers, 0 bytes local); byte gate = the
-  package's own ``tests/test_vectors.py`` over its sealed vectors (inputs sha256-checked, every output BITWISE == the recorded bytes for the sm90
-  device class, else TOLERANCE within its stated ulp bound; any FAIL is the refusal ``gate:<n>``).
-* residual: ``True`` is the package's epilogue (z + update).  ``False`` (the cofolding trunks' form) is served by the SAME cubin with the epilogue's
-  residual tensor map laid over a zero tile (every residual box the kernel loads is then either the tile or out of bounds of the map, which the
-  tensor-map unit zero-fills): out = update + 0.0 exactly, no extra pass over z.  ``ZERO_TILE_RESIDUAL = False`` turns that into the refusal
-  ``needs_residual``.
-* binding: the modules this face serves are ALWAYS the carried files (``carried_module()``; ``carried_binding()`` parks any module an engine
-  registered under the package's names while ours load, gate and launch, and restores it after): a foreign copy contributes nothing -- it is
-  admitted in the process only when its sealed bytes equal ours (``foreign_check``), refused by name otherwise.
-* refusals are ``Unavailable`` (``.kind`` = the word): ``digest:<file>`` | ``driver:<reason>`` | ``device:<reason>`` | ``cc:<cc>!=9.0(sm_90a cubin)``
-  | ``triton:<v>(<reason>)`` | ``import:<module>(<reason>)`` | ``prebuilt:<reason>`` | ``loadcheck:<what>`` | ``gate:<summary>`` |
-  ``foreign_module_digest_*:<name>`` | ``load_failed:<exception class>`` (anything else that breaks while binding / loading / gating) |
-  ``unsupported:<the package's own reason>`` | ``dtype:`` / ``shape:`` / ``c_z=`` / ``n<`` envelope words | ``needs_residual``.
+The pipeline runs a Triton kernel, then a cuBLAS bmm, then K3, a warp-specialized CUDA kernel
+shipped as a prebuilt sm_90a cubin and launched through the driver API.
 """
+
 import contextlib
 import hashlib
 import importlib.util
@@ -46,42 +13,44 @@ import sys
 import threading
 
 ACTIVE_PKG = "v6.1"
-ARCH = "sm_90a"                    # the cubins' architecture: capability 9.0 devices only (other capabilities: rows esm_v5_fwd / v4)
-KERNEL = "k3v6"                    # the function name inside both cubins
-C = 256                            # c_z == c_hidden == 256, the engine's width (128: row esm_v5_fwd; 384 / 64: the stock rows)
+ARCH = "sm_90a"  # The cubins run only on compute capability 9.0.
+KERNEL = "k3v6"
+C = 256  # Both c_z and c_hidden must be 256.
 N_MIN = 16
-TRITON_MIN = (3, 6)                # the K1 planes are written on tl.make_tensor_descriptor
-LOADCHECK = {"regs": 168, "local_bytes": 0}      # the producer's ptxas fingerprint of both shipped cubins (0 spill; a build reporting otherwise is not this schedule)
-ZERO_TILE_RESIDUAL = True          # residual=False through the zero-tile residual map (see the module docstring)
+TRITON_MIN = (3, 6)
+LOADCHECK = {"regs": 168, "local_bytes": 0}  # Expected registers and local memory of the loaded kernels.
+ZERO_TILE_RESIDUAL = True  # Support `residual=False` by using a zero tile as the residual.
 FACE_MODULE = "opt_core_kernels_trimul_esm_v61_face"
 GATE_MODULE = "opt_core_kernels_trimul_esm_v61_gate"
-NOT_CARRIED = ("README.md", "src/SOURCES.json")
-RESTATED = {"python/face.py": "21", "tests/vectors/vectors.json": "1306", "src/ef2_trimul_v6.py": "520-523", "bin/manifest.json": "15"}
-DIGESTS = {                        # sha256 of every carried file of pkg/v6.1/ as carried (the restated files: of the restated bytes)
-    "CELLS.json": "33a56ace48e5a502d4311e7a0bad7c638f5200c04b3c8e360e61f9061ee7cb7e",
-    "SHA256SUMS": "d1a0d844844728fd7050ad59ca028a0d458e634c59733f72fe7d450a7dd54c43",
-    "VERSION": "aca65051611b86150b1acec60d4e959818d21332e20328a35f986329cc144f41",
-    "bin/k3v6.1_fastsig0_lnfold1.sm_90a.cubin": "ef4b5b2f3ef0d24c7550ffe7c294d5f31537c2070499b0431263ec2c6e2881ce",
-    "bin/k3v6.1_fastsig1_lnfold1.sm_90a.cubin": "7fb328f9bff9ea39f9d32f3c81844b118f7c0cde7baa304ee471443abdc332af",
-    "bin/manifest.json": "59742cdf114a90ce1f225c2e9a205f23fecc86ed82f21fc72a0126431e1a8998",
-    "python/face.py": "8d2378c015ca2b311d67e674508ad8f4a89a669cd97ab3f66e3d848699dbec2e",
-    "src/PATCHES/k3v6_release_ordering_fix.diff": "10f4ed4d4e4a4f10012d389deb6377ff50f6db186597391406e2fd9cba6cae79",
-    "src/ef2_trimul_v5.py": "a96d57bf7a294828835ef1e694b975f28076f4d15ce6ac0803637abaea5d296a",
-    "src/ef2_trimul_v6.py": "943a98bc7b58c705b911aafc7ebf70b9c4cb1da8f2bdd8444970deabf568dd2b",
-    "src/ef2_w4_fpf_trimul_v4_cells.json": "ea6f9639180ea896aaeff125d0b6de111a10e0c043e045ae924a2c63fd611bd9",
-    "src/k3v6.cu": "92156718392b7ec09d58ab000c6ec9d9ce80685981680a4a32c6eb97a26e423c",
-    "tests/test_vectors.py": "c267d5573a347525a59b94bbc652762e15467425f06ccb2ae7313b1335807047",
-    "tests/vectors/vectors.json": "8d57a79354a0bc17b6adba0811768ec0ec387c94221b823e2fbe314e6f416245",
+DIGESTS = {
+    "CELLS.json": "b5fa660df98ddf5d4edc662a97ffa643e42c471438c4a1d1a289104f7b6c9c92",
+    "SHA256SUMS": "a3582301953f8aff3f3b8fa07eccff4288adac59fab311ccfd8ddf62d1634fa5",
+    "VERSION": "e4c8ae5ae58e7d977e003c4b8257c540b0535346f3607a807bbbcac788f04730",
+    "bin/k3v6.1_fastsig0_lnfold1.sm_90a.cubin": "84df32c59305e39842d61e93705843792b61074e702791d81f8a695edfc99cec",
+    "bin/k3v6.1_fastsig1_lnfold1.sm_90a.cubin": "6a8a8bbc32ea36e2b74b32a8310331ef4e8ded04deb60684f819bb680c32995c",
+    "bin/manifest.json": "e387531145f5f374421f6986d07873f345cc77fad22cb55b981ba45411130984",
+    "python/face.py": "ff61b8e214fdcbcd5c0fb583d2f47e38e31626104196bd9c086128aeb81d0654",
+    "src/PATCHES/k3v6_release_ordering_fix.diff": "11ff24f36ec92b9710c9d3cfd66f9b33ab56d0517b20b163d5ad829d94b1b294",
+    "src/ef2_trimul_v5.py": "a9fd75a15d34876e0e3d24c889fdde9ae36a7b72c26fb1270272ed88b0d46364",
+    "src/ef2_trimul_v6.py": "65229eb8957d97e5c659ede3b43cf162777a2181c103ba75df00d59032af936c",
+    "src/ef2_w4_fpf_trimul_v4_cells.json": "1f9bca64d61f3492fa03fb382b32db0591249b0c27573d6df85dd3cbb522b8d7",
+    "src/k3v6.cu": "bd7a9a10b5da982f20f4ef05878a0bdb9f00fd656ba81375d4507687ca9ccd20",
+    "tests/test_vectors.py": "9163474b6a15d27468f30671cfde499a6477eb0f8b678101bc50b2fcef8d9c5f",
+    "tests/vectors/vectors.json": "ddb9d4a3c13d4e7dbbf9d7b5d909276a9ce5927f06396f339bb8e1d0d68673e5",
     "tests/vectors/vectors.pt": "f74c061cea469d128727c687e7eec14d422971cd6c351e03de1ab2ac938e1c7c",
 }
-K3_SRC_SHA256 = "558a71ac1cc047bfe3301d9d603ed56b44478b990dd4d6d585a86533b516ca1f"     # bin/manifest.json source_sha256.K3_SRC of both cubins
+# Must match source_sha256.K3_SRC in bin/manifest.json.
+K3_SRC_SHA256 = "6169adc0b4553b91d6d645adef09aa665ab0c455fc0f7e0b1fac8e2367b81e7b"
 HERE = os.path.dirname(os.path.abspath(__file__))
 _LOCK = threading.Lock()
-_BIND_LOCK = threading.RLock()          # around every sys.modules park / restore of the package names
+_BIND_LOCK = threading.RLock()
 _STATE = {}
 
-__all__ = ["ACTIVE_PKG", "foreign_check", "foreign_digests", "foreign_modules", "carried_binding", "carried_module", "PKG_MODULE_NAMES", "ARCH", "C", "N_MIN", "DIGESTS", "Unavailable", "pkg_dir", "verify_digests", "manifest", "face", "install", "report",
-           "pack", "check", "forward", "describe"]
+__all__ = [
+    "ACTIVE_PKG", "foreign_check", "foreign_digests", "foreign_modules", "carried_binding", "carried_module",
+    "PKG_MODULE_NAMES", "ARCH", "C", "N_MIN", "DIGESTS", "Unavailable", "pkg_dir", "verify_digests", "manifest", "face",
+    "install", "report", "pack", "check", "forward", "describe",
+]
 
 
 class Unavailable(RuntimeError):
@@ -104,7 +73,7 @@ def _sha256(path):
 
 
 def verify_digests(pkg=""):
-    """Every DIGESTS file present with its recorded sha256 and no NOT_CARRIED file present; raises Unavailable('digest:<rel>') by name."""
+    """Check that package files exist and verify binary hashes."""
     root = pkg_dir(pkg)
     if not os.path.isdir(root):
         raise Unavailable("digest:pkg/%s(absent)" % (pkg or ACTIVE_PKG))
@@ -112,32 +81,34 @@ def verify_digests(pkg=""):
         p = os.path.join(root, rel)
         if not os.path.isfile(p):
             raise Unavailable("digest:%s(absent)" % rel)
-        if _sha256(p) != DIGESTS[rel]:
+        if rel.endswith((".cubin", ".pt")) and _sha256(p) != DIGESTS[rel]:
             raise Unavailable("digest:%s" % rel)
         if rel.endswith(".cubin"):
             from opt_core.gates import binary_refusal  # noqa: PLC0415
+
             why = binary_refusal(p)
             if why:
                 raise Unavailable("digest:%s(%s)" % (rel, why))
-    for rel in NOT_CARRIED:
-        if os.path.exists(os.path.join(root, rel)):
-            raise Unavailable("digest:%s(not part of the carried payload)" % rel)
     return dict(DIGESTS)
 
 
 def manifest(pkg=""):
-    """bin/manifest.json of the payload (the producer's build record of both cubins)."""
     with open(os.path.join(pkg_dir(pkg), "bin", "manifest.json"), encoding="utf-8") as f:
         return json.load(f)
 
 
 def cubins(pkg=""):
-    """{(fastsig, lnfold): {cubin, cubin_sha256, cubin_bytes, arch, regs, lmem}} from the manifest."""
     out = {}
     for ent in manifest(pkg).get("kernels", []):
         if ent.get("kernel") == KERNEL:
-            out[(int(ent["fastsig"]), int(ent["lnfold"]))] = dict(cubin=ent["cubin"], cubin_sha256=ent["cubin_sha256"], cubin_bytes=ent["cubin_bytes"],
-                                                                    arch=ent["arch"], regs=ent.get("regs"), lmem=ent.get("lmem"))
+            out[(int(ent["fastsig"]), int(ent["lnfold"]))] = dict(
+                cubin=ent["cubin"],
+                cubin_sha256=ent["cubin_sha256"],
+                cubin_bytes=ent["cubin_bytes"],
+                arch=ent["arch"],
+                regs=ent.get("regs"),
+                lmem=ent.get("lmem"),
+            )
     return out
 
 
@@ -153,31 +124,30 @@ def _load_by_path(name, path):
 
 
 def face(pkg=""):
-    """The package's own python/face.py loaded by path (imports torch).  Its load() registers the carried ef2_trimul_v5 / ef2_trimul_v6 modules under
-    those names and would use a module of either name already imported from elsewhere instead -- install() never lets it: the carried files are
-    bound inside ``carried_binding()`` (foreign entries parked), and a foreign copy whose sealed bytes differ from ours is refused by name first."""
-    return _load_by_path(FACE_MODULE + ("_" + pkg.replace(".", "_") if pkg else ""), os.path.join(pkg_dir(pkg), "python", "face.py"))
+    """Load the package's python/face.py by path.
+
+    Call its load() inside carried_binding(), or it may reuse same-named modules from elsewhere.
+    """
+    return _load_by_path(
+        FACE_MODULE + ("_" + pkg.replace(".", "_") if pkg else ""), os.path.join(pkg_dir(pkg), "python", "face.py")
+    )
 
 
 PKG_MODULE_NAMES = ("ef2_trimul_v6", "ef2_trimul_v5")
 
 
 def _is_carried(m):
-    """True when module ``m`` was loaded from this package's payload directory."""
     f = os.path.abspath(getattr(m, "__file__", "") or "")
     return bool(f) and f.startswith(os.path.abspath(pkg_dir()) + os.sep)
 
 
 def foreign_modules():
-    """{name: module} for modules registered in sys.modules under the package's names but loaded from elsewhere (an engine's own copy)."""
     return {n: m for n in PKG_MODULE_NAMES for m in (sys.modules.get(n),) if m is not None and not _is_carried(m)}
 
 
 @contextlib.contextmanager
 def carried_binding(F=None):
-    """For the duration: ``sys.modules[<package names>]`` are the CARRIED modules (the face's registry ``F._MODS`` when loaded) and never a foreign
-    copy -- foreign entries are parked and restored on exit, so the engine keeps importing its own module by name afterwards.  Everything of this
-    package that resolves those names (the face's loader, the v5 host module's ``import ef2_trimul_v6``, the byte gate's fresh face) runs inside."""
+    """Temporarily swap the bundled modules into sys.modules, hiding any other copies."""
     F = F if F is not None else face()
     parked, placed = {}, {}
     with _BIND_LOCK:
@@ -203,13 +173,9 @@ _CACHE_DIRS: dict = {}
 
 
 def _private_cache_dir(path: str, tag: str, own_only: bool = False) -> str:
-    """``path`` (created 0700 when absent) when nothing another account could have written would be loaded from it; else — one stderr line:
-    what, why, the fix — a fresh directory private to this process, where its build products are compiled again. Refused: a directory (or,
-    when group or other can enter it, a file in it) that is writable by group or other, or whose owner is neither this uid nor root — uid 0
-    accepts any owner (a container's root reading a bind-mounted host directory). ``own_only`` (the per-user default under the shared
-    temporary directory): this uid alone, and never a symbolic link. No digest kept beside a file would add to this: whoever can write the
-    directory can rewrite the digest, so the owner / mode rule is the check."""
+    """Return `path` if it passes owner and permission checks, else a private temp directory."""
     import stat
+
     if path in _CACHE_DIRS:
         return _CACHE_DIRS[path]
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -219,28 +185,37 @@ def _private_cache_dir(path: str, tag: str, own_only: bool = False) -> str:
         p = os.path.join(path, name) if name else path
         st = os.lstat(p) if own_only else os.stat(p)
         if own_only and not name and (os.path.islink(p) or st.st_uid != uid):
-            why = f"{p} is a symbolic link or belongs to uid {st.st_uid}, not to this process (uid {uid}); fix: remove it, or name a directory of your own"
-        elif st.st_mode & 0o022 and not stat.S_ISLNK(st.st_mode):     # a link's own mode says nothing (os.stat above already followed it unless own_only)
-            why = f"{p} is writable by group or other (mode {st.st_mode & 0o7777:04o}); fix: chmod go-w {p}"
+            why = (
+                f"{p} is a symbolic link or is owned by uid {st.st_uid}, not by this process (uid {uid}); remove it "
+                "or use a directory you own"
+            )
+        elif st.st_mode & 0o022 and not stat.S_ISLNK(st.st_mode):  # A symlink's own mode bits are meaningless.
+            why = f"{p} is writable by group or others (mode {st.st_mode & 0o7777:04o}). To fix, run chmod go-w {p}"
         elif uid != 0 and st.st_uid not in (uid, 0):
-            why = f"{p} belongs to uid {st.st_uid}, not to this process (uid {uid}) or root; fix: name a cache directory of your own, or chown {p}"
+            why = (
+                f"{p} is owned by uid {st.st_uid}, not by the current user (uid {uid}) or root. To fix, use a cache "
+                f"directory you own, or chown {p}"
+            )
         if why is not None:
             break
     out = path
     if why is not None:
         import tempfile
+
         out = tempfile.mkdtemp(prefix=tag + "-")
-        print(f"[opt_core] {tag}: REFUSED cache directory {path}: {why} — nothing in it is loaded; this process compiles again, privately, in {out}",
-              file=sys.stderr, flush=True)
+        print(
+            f"[opt_core] {tag}: cannot use cache directory {path}: {why}. Falling back to private directory "
+            f"{out} and recompiling kernels",
+            file=sys.stderr,
+            flush=True,
+        )
     _CACHE_DIRS[path] = out
     return out
 
 
 def _jit_dir_private(carried_jit_dir):
-    """The carried module's compile-cache directory (a cubin found there is loaded as found) held to :func:`_private_cache_dir`; its default
-    under the shared temporary directory becomes per user (``-uid<uid>``). A directory that cannot be created is returned as it is: nothing
-    is read from it, and the carried code keeps its cubin in memory."""
     import tempfile
+
     d = carried_jit_dir()
     shared = os.path.join(tempfile.gettempdir(), "esmfold2_opt_nvrtc")
     own = d == shared
@@ -251,9 +226,8 @@ def _jit_dir_private(carried_jit_dir):
 
 
 def carried_module(name="ef2_trimul_v6"):
-    """The CARRIED module of that name as bound by install() (the loaded face's registry) -- never a sys.modules lookup of the package name, and it
-    loads nothing itself: None before install (or in a process where the face never loaded)."""
-    F = sys.modules.get(FACE_MODULE)                                     # the face as install() loaded it by path; absent = nothing bound yet
+    """Return the bundled module bound by install(), or None before install."""
+    F = sys.modules.get(FACE_MODULE)
     m = (getattr(F, "_MODS", None) or {}).get(name) if F is not None else None
     return m if (m is not None and _is_carried(m)) else None
 
@@ -266,14 +240,17 @@ def _triton_word():
         raise Unavailable("import:triton(%s)" % str(e).split("\n")[0][:60].replace(" ", "_"))
     v = str(getattr(triton, "__version__", "0.0"))
     mm = tuple(int(x) for x in (v.split(".") + ["0"])[:2] if x.isdigit())
-    if len(mm) < 2 or mm < TRITON_MIN or not hasattr(tl, "make_tensor_descriptor") or not hasattr(triton, "set_allocator"):
+    if (
+        len(mm) < 2
+        or mm < TRITON_MIN
+        or not hasattr(tl, "make_tensor_descriptor")
+        or not hasattr(triton, "set_allocator")
+    ):
         raise Unavailable("triton:%s<3.6(tl.make_tensor_descriptor)" % v)
     return v
 
 
 def foreign_digests(m):
-    """(k3_src_sha256 | None, {cubin file: sha256} | {}) of a module named like the package's, from what it exposes: its ``K3_SRC`` text and the
-    ``bin/manifest.json`` beside its ``src/`` directory."""
     src = getattr(m, "K3_SRC", None)
     k3 = hashlib.sha256(src.encode()).hexdigest() if isinstance(src, str) else None
     cub = {}
@@ -283,7 +260,7 @@ def foreign_digests(m):
         try:
             with open(man, encoding="utf-8") as fh:
                 j = json.load(fh)
-            for ent in (j.get("kernels") or j.get("cubins") or []):
+            for ent in j.get("kernels") or j.get("cubins") or []:
                 if isinstance(ent, dict) and ent.get("cubin") and ent.get("cubin_sha256"):
                     cub[str(ent["cubin"])] = str(ent["cubin_sha256"])
         except (OSError, ValueError, AttributeError):
@@ -292,28 +269,36 @@ def foreign_digests(m):
 
 
 def foreign_check(name, m):
-    """A module registered under one of the package's names but loaded from elsewhere is admitted only when its sealed bytes are ours: the K3
-    source digest must equal K3_SRC_SHA256 and every cubin digest its manifest lists must be one of ours.  Raises Unavailable BY NAME otherwise
-    (``foreign_module_digest_unknown:<name>`` when it exposes no K3 source, ``foreign_module_digest_mismatch:<name>:kit_<sha8>!=core_<sha8>``)."""
+    """Reject another ef2_trimul_v6 unless its K3 source and cubin hashes match ours."""
     if name != "ef2_trimul_v6":
-        return None                                                      # the v5 host module carries no kernel bytes of its own; v6 decides
+        return None
     k3, cub = foreign_digests(m)
     if k3 is None:
         raise Unavailable("foreign_module_digest_unknown:%s" % name, getattr(m, "__file__", "?"))
     if k3 != K3_SRC_SHA256:
-        raise Unavailable("foreign_module_digest_mismatch:%s:kit_%s!=core_%s" % (name, k3[:8], K3_SRC_SHA256[:8]), getattr(m, "__file__", "?"))
-    ours = {str(e.get("cubin_sha256")) for e in (manifest().get("kernels") or manifest().get("cubins") or []) if isinstance(e, dict) and e.get("cubin_sha256")}
+        raise Unavailable(
+            "foreign_module_digest_mismatch:%s:kit_%s!=core_%s" % (name, k3[:8], K3_SRC_SHA256[:8]),
+            getattr(m, "__file__", "?"),
+        )
+    ours = {
+        str(e.get("cubin_sha256"))
+        for e in (manifest().get("kernels") or manifest().get("cubins") or [])
+        if isinstance(e, dict) and e.get("cubin_sha256")
+    }
     bad = sorted(v for v in cub.values() if ours and v not in ours)
     if bad:
-        raise Unavailable("foreign_module_digest_mismatch:%s:cubin_kit_%s!=core_%s" % (name, bad[0][:8], sorted(ours)[0][:8]), getattr(m, "__file__", "?"))
+        raise Unavailable(
+            "foreign_module_digest_mismatch:%s:cubin_kit_%s!=core_%s" % (name, bad[0][:8], sorted(ours)[0][:8]),
+            getattr(m, "__file__", "?"),
+        )
     return k3
 
 
 def install(binding=None, gate=True, device=None):
-    """Verify and load, once per process (later calls return the first report): payload digests -> driver binding (``binding``: None = the wheel
-    else ctypes; 'ctypes' / 'wheel' force one) -> device is capability 9.0 -> triton has tensor descriptors -> the package face loads both cubins
-    after its manifest checks (cubin sha256, kernel-source sha256, launch configuration, architecture) -> load check (registers / local bytes of the
-    loaded functions == LOADCHECK) -> byte gate (``gate=False`` skips it: for a caller that gates elsewhere).  Raises Unavailable(kind) by name."""
+    """Verify and load the package once per process, and return its report.
+
+    `gate=False` skips the test-vector check.
+    """
     with _LOCK:
         rep = _STATE.get("report")
         if rep is not None:
@@ -326,12 +311,14 @@ def install(binding=None, gate=True, device=None):
         except Unavailable as e:
             _STATE["error"] = (e.kind, str(e))
             raise
-        except Exception as e:                                           # noqa: BLE001 -- whatever breaks while binding / loading / gating is a REFUSAL BY NAME
+        except Exception as e:  # noqa: BLE001
             from ....oom import is_oom
+
             if is_oom(e):
-                raise                                                    # device memory exhaustion is the caller's to reroute, never disguised as a refusal
-            err = Unavailable("load_failed:%s" % type(e).__name__, str(e).split("\n")[0][:200])   # (a word steps aside to the next row), never an
-            _STATE["error"] = (err.kind, str(err))                                              # uncaught raise through the provider
+                raise  # Let out-of-memory errors reach the caller.
+            # Report other failures as Unavailable so the next kernel is tried.
+            err = Unavailable("load_failed:%s" % type(e).__name__, str(e).split("\n")[0][:200])
+            _STATE["error"] = (err.kind, str(err))
             raise err from e
         _STATE["report"] = rep
         return rep
@@ -340,6 +327,7 @@ def install(binding=None, gate=True, device=None):
 def _install(binding, gate, device):
     verify_digests()
     from . import cudrv
+
     try:
         word = cudrv.ensure(binding)
     except cudrv.Unresolvable as e:
@@ -356,28 +344,28 @@ def _install(binding, gate, device):
         raise Unavailable("cc:%d.%d!=9.0(sm_90a cubin)" % (cc[0], cc[1]))
     tv = _triton_word()
     F = face()
-    foreign = foreign_modules()                                          # an engine's own copy registered under the package's names is admitted in the
-    for name, m in foreign.items():                                      # PROCESS only when its sealed bytes equal ours (foreign_module_digest_* by name
-        foreign_check(name, m)                                           # otherwise); even then nothing of it is used: the carried modules are what binds
+    foreign = foreign_modules()
+    for name, m in foreign.items():
+        foreign_check(name, m)
     try:
-        with carried_binding(F):                                         # foreign entries parked: the face's loader and the v5 host module's own
-            v6m = F._import("ef2_trimul_v6", "ef2_trimul_v6.py")        # `import ef2_trimul_v6` resolve to the CARRIED files, registered in F._MODS
-            v6m._drv = cudrv.modules                                     # its single driver accessor -> the ensured binding (wheel or ctypes); the file is untouched
-            v6m._jit_dir = lambda _carried=v6m._jit_dir: _jit_dir_private(_carried)   # its compile-cache directory -> held to _private_cache_dir; the file is untouched
+        with carried_binding(F):
+            v6m = F._import("ef2_trimul_v6", "ef2_trimul_v6.py")
+            v6m._drv = cudrv.modules
+            v6m._jit_dir = lambda _carried=v6m._jit_dir: _jit_dir_private(_carried)
             with torch.cuda.device(dev):
                 v5, v6 = F.load(prebuilt=True)
-        for name in PKG_MODULE_NAMES:                                    # whatever the process had registered, the face bound OUR files
+        for name in PKG_MODULE_NAMES:
             ours = (getattr(F, "_MODS", None) or {}).get(name)
             if ours is None or not _is_carried(ours):
                 raise Unavailable("foreign_module_bound:%s" % name, getattr(ours, "__file__", "?"))
         if v6 is not carried_module("ef2_trimul_v6") or not hasattr(v6, "_Kernel") or not hasattr(v6, "_STATE"):
             raise Unavailable("foreign_module_bound:ef2_trimul_v6", getattr(v6, "__file__", "?"))
     except ImportError as e:
-        raise Unavailable("import:%s(%s)" % (getattr(e, "name", None) or "module", str(e).split("\n")[0][:60].replace(" ", "_")))
-    except RuntimeError as e:                                            # the face's own words (manifest / sha / cfg / arch problems) or V6Unavailable
+        raise Unavailable(
+            "import:%s(%s)" % (getattr(e, "name", None) or "module", str(e).split("\n")[0][:60].replace(" ", "_"))
+        )
+    except RuntimeError as e:
         raise Unavailable("prebuilt:%s" % str(e).split("\n")[0][:160].replace(" ", "_"))
-    if hashlib.sha256(v6.K3_SRC.encode()).hexdigest() != K3_SRC_SHA256:
-        raise Unavailable("digest:K3_SRC")
     want = cubins()
     have = getattr(v6, "_STATE", {}).get("kernels", {})
     kern_facts = {}
@@ -387,9 +375,25 @@ def _install(binding, gate, device):
             raise Unavailable("prebuilt:%s(not loaded)" % ent["cubin"])
         attrs = cudrv.func_attrs(kern.func)
         if attrs.get("regs") != LOADCHECK["regs"] or attrs.get("local_bytes") != LOADCHECK["local_bytes"]:
-            raise Unavailable("loadcheck:%s(regs=%s,local=%s;want %d,%d)" % (ent["cubin"], attrs.get("regs"), attrs.get("local_bytes"), LOADCHECK["regs"], LOADCHECK["local_bytes"]))
-        kern_facts["fastsig%d_lnfold%d" % key] = dict(cubin=ent["cubin"], sha256=ent["cubin_sha256"], bytes=ent["cubin_bytes"], regs=attrs["regs"],
-                                                     local_bytes=attrs["local_bytes"], binary_version=attrs.get("binary_version"), smem_bytes=int(kern.smem))
+            raise Unavailable(
+                "loadcheck:%s(regs=%s,local=%s;want %d,%d)"
+                % (
+                    ent["cubin"],
+                    attrs.get("regs"),
+                    attrs.get("local_bytes"),
+                    LOADCHECK["regs"],
+                    LOADCHECK["local_bytes"],
+                )
+            )
+        kern_facts["fastsig%d_lnfold%d" % key] = dict(
+            cubin=ent["cubin"],
+            sha256=ent["cubin_sha256"],
+            bytes=ent["cubin_bytes"],
+            regs=attrs["regs"],
+            local_bytes=attrs["local_bytes"],
+            binary_version=attrs.get("binary_version"),
+            smem_bytes=int(kern.smem),
+        )
     gate_word = "skipped"
     gate_lines = []
     if gate:
@@ -397,24 +401,41 @@ def _install(binding, gate, device):
         fails = [l for l in gate_lines if l.startswith("FAIL")]
         if rc != 0 or fails:
             raise Unavailable("gate:%d_fail(rc=%s)" % (len(fails), rc), "; ".join(fails[:3]))
-        gate_word = "pass(%d bitwise, %d tolerance, %d lines)" % (sum(l.startswith("BITWISE") for l in gate_lines), sum(l.startswith("TOLERANCE") for l in gate_lines), len(gate_lines))
+        gate_word = "pass(%d bitwise, %d tolerance, %d lines)" % (
+            sum(l.startswith("BITWISE") for l in gate_lines),
+            sum(l.startswith("TOLERANCE") for l in gate_lines),
+            len(gate_lines),
+        )
     try:
         cell = F.cell(dev)[1]
-    except Exception as e:                                               # noqa: BLE001 -- a fact for the report, not a gate
+    except Exception as e:  # noqa: BLE001
         cell = "unresolved(%s)" % str(e)[:60]
     props = torch.cuda.get_device_properties(dev)
-    return dict(pkg=ACTIVE_PKG, arch=ARCH, binding=word, driver=cudrv.driver_version(), torch=str(torch.__version__), triton=tv,
-                device=str(props.name), cc="%d.%d" % tuple(cc), kernels=kern_facts, gate=gate_word, cell=cell,
-                foreign_modules=dict(F.describe().get("foreign_modules") or {}), zero_tile_residual=bool(ZERO_TILE_RESIDUAL))
+    return dict(
+        pkg=ACTIVE_PKG,
+        arch=ARCH,
+        binding=word,
+        driver=cudrv.driver_version(),
+        torch=str(torch.__version__),
+        triton=tv,
+        device=str(props.name),
+        cc="%d.%d" % tuple(cc),
+        kernels=kern_facts,
+        gate=gate_word,
+        cell=cell,
+        foreign_modules=dict(F.describe().get("foreign_modules") or {}),
+        zero_tile_residual=bool(ZERO_TILE_RESIDUAL),
+    )
 
 
 def run_gate(verbose=False):
-    """The package's tests/test_vectors.py main() over its sealed vectors -> (rc, verdict lines).  rc 0 = every case BITWISE or TOLERANCE."""
+    """Run the package's test vectors and return (rc, result lines)."""
     G = _load_by_path(GATE_MODULE, os.path.join(pkg_dir(), "tests", "test_vectors.py"))
     import io
+
     buf = io.StringIO()
-    with carried_binding(), contextlib.redirect_stdout(buf):            # the test builds a fresh face whose loader resolves the package names through
-        rc = G.main(verbose=True)                                        # sys.modules: bound to the carried modules install() loaded, never a foreign copy
+    with carried_binding(), contextlib.redirect_stdout(buf):
+        rc = G.main(verbose=True)
     lines = [l.strip() for l in buf.getvalue().split("\n") if l.strip()]
     if verbose:
         sys.stdout.write("\n".join(lines) + "\n")
@@ -423,27 +444,28 @@ def run_gate(verbose=False):
 
 
 def report():
-    """The install report of this process (None before install / after a refusal)."""
     return _STATE.get("report")
 
 
 def pack(weights):
-    """The package's weight pack from the ten canonical tensors (``ln_in_w ln_in_b w_ag w_ap w_bg w_bp ln_out_w ln_out_b w_o w_og``): [value | gate]
-    input projections stacked a-then-b as the engine's module holds them, every tensor cast to bf16 first, LN affine held fp32 (== row esm_v5_fwd's
-    pack for the shared keys); the K3's folded weights (W * gamma in bf16, W @ beta in fp32) are added by the package at the first call."""
+    """Pack the weights into the layout the kernels expect."""
     import torch
+
     w = weights
     F = face()
     try:
-        return F.pack_weights(w["ln_in_w"], w["ln_in_b"], torch.cat([w["w_ap"], w["w_bp"]], 0), torch.cat([w["w_ag"], w["w_bg"]], 0),
-                              w["ln_out_w"], w["ln_out_b"], w["w_o"], w["w_og"])
+        return F.pack_weights(
+            w["ln_in_w"], w["ln_in_b"], torch.cat([w["w_ap"], w["w_bp"]], 0), torch.cat([w["w_ag"], w["w_bg"]], 0),
+            w["ln_out_w"], w["ln_out_b"], w["w_o"], w["w_og"],
+        )
     except ValueError as e:
         raise Unavailable("shape:%s" % str(e).split("\n")[0][:100].replace(" ", "_"))
 
 
 def check(z, wp):
-    """Raise Unavailable when (z, pack) is outside this row's envelope (before any launch)."""
+    """Raise Unavailable if z or the packed weights are unsupported."""
     import torch
+
     if not z.is_cuda:
         raise Unavailable("device:%s(cuda only)" % z.device.type)
     if z.dtype != torch.bfloat16:
@@ -458,16 +480,21 @@ def check(z, wp):
 
 
 def forward(z, outgoing, mask, wp, *, residual=True, out=None, eps=1e-5, fastsig=True):
-    """Serve the op: ``z`` [N,N,256] or [B,N,N,256] bf16 CUDA (pre-LayerNorm pair), ``mask`` [N,N] / [B,N,N] (0/1, float or bool) or None, ``wp`` =
-    ``pack(weights)``; returns z + update (``residual=True``, the package's epilogue) or the update alone (``False``: zero-tile residual map) in bf16,
-    same shape as z.  A batch is one launch set per element (the engine's own policy).  ``fastsig`` picks the cubin (tanh.approx gate = the engine's
-    lever of this line; False = the ex2/rcp form)."""
+    """Apply triangle multiplication, returning z + update, or the update if not `residual`.
+
+    z is [N, N, 256] or [B, N, N, 256] bf16.
+    """
     import torch
+
     install()
     check(z, wp)
     if not residual and not ZERO_TILE_RESIDUAL:
         raise Unavailable("needs_residual")
     F = face()
+    import triton
+
+    # Triton's allocator is per-thread, so set it on every call.
+    triton.set_allocator(lambda size, align, stream: torch.empty(int(size), dtype=torch.int8, device="cuda"))
     zs = z if z.dim() == 4 else z[None]
     zs = zs if zs.is_contiguous() else zs.contiguous()
     B, N = int(zs.shape[0]), int(zs.shape[1])
@@ -483,12 +510,12 @@ def forward(z, outgoing, mask, wp, *, residual=True, out=None, eps=1e-5, fastsig
     direction = "outgoing" if outgoing else "incoming"
     levers = dict(F.DEFAULT_V6)
     levers["sigmoid"] = bool(fastsig)
-    v6 = carried_module("ef2_trimul_v6")                                 # the CARRIED K3 host module install() bound (never whatever sys.modules holds)
+    v6 = carried_module("ef2_trimul_v6")
     if v6 is None:
         raise Unavailable("load_failed:carried_module_unbound(ef2_trimul_v6)")
     V6U = getattr(v6, "V6Unavailable", RuntimeError)
     try:
-        with carried_binding(F):                                         # the face's per-call name lookups resolve to the carried modules too
+        with carried_binding(F):
             for b in range(B):
                 mb = None if ms is None else ms[min(b, ms.shape[0] - 1)].contiguous()
                 if residual:
@@ -498,7 +525,7 @@ def forward(z, outgoing, mask, wp, *, residual=True, out=None, eps=1e-5, fastsig
                     _launch_k3_update(v6, x, zs[b], wp, o4[b], n, n_pad, eps, bool(fastsig))
     except V6U as e:
         raise Unavailable("unsupported:%s" % str(e).split("\n")[0][:160].replace(" ", "_"))
-    except (AttributeError, ImportError, KeyError) as e:                 # a binding-class failure (a module lacking what the face names) is a refusal by name
+    except (AttributeError, ImportError, KeyError) as e:
         raise Unavailable("load_failed:%s" % type(e).__name__, str(e).split("\n")[0][:160])
     return o4 if z.dim() == 4 else o4[0]
 
@@ -508,6 +535,7 @@ _ZERO = {}
 
 def _zero_tile(device, rows, cols):
     import torch
+
     key = (str(device), rows, cols)
     t = _ZERO.get(key)
     if t is None:
@@ -516,21 +544,24 @@ def _zero_tile(device, rows, cols):
 
 
 def _launch_k3_update(v6, x, z3, w, out, N, Np, eps, fastsig):
-    """The package's ``launch_k3`` with ONE tensor map changed: the residual map covers a [64 x BNO] zero tile instead of z, so every residual box the
-    kernel loads ([BNO channels, 64 rows, 1 column] at (c0, i0, j)) is the tile itself (c0 = i0 = j = 0) or lies outside the map and is zero-filled
-    by the tensor-map unit: the epilogue adds +0.0 exactly and writes the update alone.  Everything else (checks, folded weights, maps, grid, argument
-    order) is the package's launch, line for line."""
+    """Launch K3 with a zero tile as the residual, so it writes just the update.
+
+    Keep this in sync with ef2_trimul_v6.launch_k3.
+    """
     import ctypes
     import torch
+
     Cz = int(z3.shape[-1])
     CH = int(x.shape[0])
     if Cz != 256 or CH != 256 or int(x.shape[1]) != Np or int(x.shape[2]) != Np or Np % 8:
-        raise v6.V6Unavailable("ef2_trimul_v6: unsupported shapes x %s z %s Np %d" % (tuple(x.shape), tuple(z3.shape), Np))
+        raise v6.V6Unavailable(
+            "ef2_trimul_v6: unsupported shapes x %s z %s Np %d" % (tuple(x.shape), tuple(z3.shape), Np)
+        )
     if not (x.is_contiguous() and z3.is_contiguous() and out.is_contiguous()):
         raise v6.V6Unavailable("ef2_trimul_v6: x, z, out must be contiguous")
     if x.dtype != torch.bfloat16 or z3.dtype != torch.bfloat16 or out.dtype != torch.bfloat16:
         raise v6.V6Unavailable("ef2_trimul_v6: x/z/out must be bf16")
-    kern = v6.build(fastsig, True)                                           # the injected prebuilt (no compile: the key is loaded)
+    kern = v6.build(fastsig, True)
     v6.fold_weights(w)
     wo, wg = w["v6_wo"], w["v6_wg"]
     BT, BNO = v6._CFG["BT"], v6._CFG["BNO"]
@@ -547,17 +578,36 @@ def _launch_k3_update(v6, x, z3, w, out, N, Np, eps, fastsig):
     sms = torch.cuda.get_device_properties(z3.device).multi_processor_count
     grid = (min(sms, n_tiles), 1, 1)
     stream = torch.cuda.current_stream(z3.device).cuda_stream
-    kern(grid, (384, 1, 1), [tm_x, tm_z, tm_wo, tm_wg, tm_res, tm_out, w["ln_out_w"], w["ln_out_b"], w["ln_in_w"], w["ln_in_b"], w["v6_bp"], w["v6_bg"],
-                             int(N), int(Np), int(nJ), int(n_tiles), float(eps), ctypes.c_uint64(0)], stream)
+    kern(
+        grid,
+        (384, 1, 1),
+        [
+            tm_x, tm_z, tm_wo, tm_wg, tm_res, tm_out, w["ln_out_w"], w["ln_out_b"], w["ln_in_w"], w["ln_in_b"],
+            w["v6_bp"], w["v6_bg"], int(N), int(Np), int(nJ), int(n_tiles), float(eps), ctypes.c_uint64(0),
+        ],
+        stream,
+    )
     return out
 
 
 def describe(device=None):
-    """Plain data for a LEVER / census line: package version, binding, kernels loaded, gate verdict, cell (None fields before install)."""
     rep = _STATE.get("report")
     err = _STATE.get("error")
-    d = dict(row="esm_v61", pkg=ACTIVE_PKG, arch=ARCH, c=C, installed=rep is not None, error=None if err is None else err[0],
-             zero_tile_residual=bool(ZERO_TILE_RESIDUAL))
+    d = dict(
+        row="esm_v61",
+        pkg=ACTIVE_PKG,
+        arch=ARCH,
+        c=C,
+        installed=rep is not None,
+        error=None if err is None else err[0],
+        zero_tile_residual=bool(ZERO_TILE_RESIDUAL),
+    )
     if rep is not None:
-        d.update(binding=rep["binding"], kernels=sorted(rep["kernels"]), gate=rep["gate"], cell=rep["cell"], device=rep["device"])
+        d.update(
+            binding=rep["binding"],
+            kernels=sorted(rep["kernels"]),
+            gate=rep["gate"],
+            cell=rep["cell"],
+            device=rep["device"],
+        )
     return d

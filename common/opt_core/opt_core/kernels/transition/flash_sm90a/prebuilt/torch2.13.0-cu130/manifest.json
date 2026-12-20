@@ -1,10 +1,10 @@
 {
  "so": "flash_transition_sm90a.so",
  "module_name": "flash_transition_sm90a",
- "so_sha256": "99d63df40709fcd14c2eb35a5a18ec7984367c42c880063a47dc1ec678e9c63d",
+ "so_sha256": "4fbba0c60da487229d443b34bb68b7cc2545a6c246934f071f3492241c6489ac",
  "source_sha256": {
-  "flash_transition_sm90.cu": "7ee9e32427ea94bce41ae04efbfde6b40e14b313fdfb4cbede8de2c589c2fead",
-  "build.py": "83ab2c2987d8d28d64c71d8cdeff76a7e661bce22d734161e2f752f24b3b8fba"
+  "flash_transition_sm90.cu": "efdb7eaaf5f4b906d8b05dd3fba0e9cc53c10cad39b0f01fa1e8bbc718f23e5b",
+  "build.py": "a1151106dfa24a18c836005569a2fe511bf27e98238ad728fa0306c9784de531"
  },
  "torch": "2.13.0+cu130",
  "cuda": "13.0",
@@ -14,10 +14,10 @@
  ],
  "cutlass_headers": "4.2.0",
  "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
- "gpu_at_build": "NVIDIA H100 80GB HBM3",
- "source_commit": "d235cdcd58e6",
- "built_utc": "2026-09-11T05:51:52Z",
- "build_s": 67.4,
+ "gpu_at_build": null,
+ "source_commit": "",
+ "built_utc": "2026-12-12T22:36:32Z",
+ "build_s": 81.2,
  "cuda_flags": [
   "-O3",
   "-std=c++17",

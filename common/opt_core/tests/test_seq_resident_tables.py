@@ -1,4 +1,5 @@
-"""opt_core.seq.resident_tables: build-once, freeze refuses by name, pins name what moved — on duck-typed tensors (no torch)."""
+"""Tests for opt_core.seq.resident_tables using fake tensors, without torch."""
+
 from __future__ import annotations
 
 import pytest
@@ -49,7 +50,7 @@ def test_key_by_shape_not_address():
     built = []
     c = rt.ResidentTables(lambda like: built.append(1) or FakeTensor(1, like.shape), name="pos")
     c.get(FakeTensor(111, (4, 8)))
-    c.get(FakeTensor(222, (4, 8)))          # another tensor, same (shape, dtype, device) -> same table
+    c.get(FakeTensor(222, (4, 8)))  # Same shape, dtype and device reuses the table.
     assert len(built) == 1
     c.get(FakeTensor(333, (4, 9)))
     assert len(built) == 2
@@ -63,7 +64,7 @@ def test_freeze_refuses_new_key_by_name_and_serves_old():
     assert c.get(1536).shape == (1536,)
     with pytest.raises(rt.PinDrift) as e:
         c.get(4096)
-    assert "rel_k" in str(e.value) and "4096" in str(e.value) and "after the freeze" in str(e.value)
+    assert "rel_k" in str(e.value) and "4096" in str(e.value) and "after freeze()" in str(e.value)
     assert c.census()["refused"] == 1
     c.clear()
     assert not c.frozen and c.keys() == []
@@ -74,10 +75,10 @@ def test_assert_pinned_names_the_moved_table():
     c = rt.ResidentTables(lambda: t, name="tab")
     c.get()
     c.assert_pinned()
-    t._ptr = 11                              # a .to() / rebuild moved the storage
+    t._ptr = 11
     with pytest.raises(rt.PinDrift) as e:
         c.assert_pinned()
-    assert "tab" in str(e.value) and "moved" in str(e.value)
+    assert "tab" in str(e.value) and "changed after it was built" in str(e.value)
 
 
 def test_fingerprint_shapes():
@@ -86,33 +87,47 @@ def test_fingerprint_shapes():
 
 
 def test_lazy_cache_pins_snapshot_prebuild_assert():
-    rot0 = FakeModule(_cos_cached=FakeTensor(1000, (512, 32)), _sin_cached=FakeTensor(2000, (512, 32)), _seq_len_cached=512, inv_freq=FakeTensor(5, (32,)))
+    rot0 = FakeModule(
+        _cos_cached=FakeTensor(1000, (512, 32)),
+        _sin_cached=FakeTensor(2000, (512, 32)),
+        _seq_len_cached=512,
+        inv_freq=FakeTensor(5, (32,)),
+    )
     rot1 = FakeModule(_cos_cached=None, _sin_cached=None, _seq_len_cached=0)
     lin = FakeModule(weight=FakeTensor(7, (3, 3)))
     model = FakeModel({"blocks.0.attn.rotary": rot0, "blocks.1.attn.rotary": rot1, "blocks.0.ffn": lin})
-    ATTRS = ("_cos_cached", "_sin_cached", "_cos_k_cached", "_sin_k_cached")      # the kit names its module's cache attributes
+    ATTRS = ("_cos_cached", "_sin_cached", "_cos_k_cached", "_sin_k_cached")
     with pytest.raises(ValueError):
         rt.find_modules(model, ())
     mods = rt.find_modules(model, ATTRS)
     assert [n for n, _ in mods] == ["blocks.0.attn.rotary", "blocks.1.attn.rotary"]
     pins = rt.LazyCachePins(mods, ATTRS, extra=("_seq_len_cached",), name="rotary")
-    with pytest.raises(ValueError):                             # min_len without len_attr
+    with pytest.raises(ValueError):
         pins.pin(min_len=2048)
-    with pytest.raises(rt.PinDrift) as e:                      # block 1 not built to 2048 yet; block 0 only to 512
+    with pytest.raises(rt.PinDrift) as e:
         pins.pin(min_len=2048, len_attr="_seq_len_cached")
-    assert "not built to 2048" in str(e.value)
+    assert "not built to the minimum length 2048" in str(e.value)
 
-    def prebuild():                                            # the kit calls the modules' own builder at max shape
+    def prebuild():
         for _, m in mods:
-            m._cos_cached, m._sin_cached, m._seq_len_cached = FakeTensor(id(m) + 1, (2048, 32)), FakeTensor(id(m) + 2, (2048, 32)), 2048
+            m._cos_cached, m._sin_cached, m._seq_len_cached = (
+                FakeTensor(id(m) + 1, (2048, 32)),
+                FakeTensor(id(m) + 2, (2048, 32)),
+                2048,
+            )
 
     snap = pins.pin(prebuild, min_len=2048, len_attr="_seq_len_cached")
-    assert len(snap) == 4 and snap[0]["module"] == "blocks.0.attn.rotary" and snap[0]["attr"] == "_cos_cached" and snap[0]["_seq_len_cached"] == 2048
+    assert (
+        len(snap) == 4
+        and snap[0]["module"] == "blocks.0.attn.rotary"
+        and snap[0]["attr"] == "_cos_cached"
+        and snap[0]["_seq_len_cached"] == 2048
+    )
     pins.assert_pinned()
     pins.assert_pinned()
     assert pins.census() == {"name": "rotary", "modules": 2, "pins": 4, "checks": 2, "pinned": True}
     assert pins.line() == "pins=rotary:4 checks=2" and pins.line_fields() == {"pins": "rotary:4", "checks": "2"}
-    rot1._sin_cached = FakeTensor(999, (4096, 32))              # a longer forward reallocated one table
+    rot1._sin_cached = FakeTensor(999, (4096, 32))
     rot1._seq_len_cached = 4096
     with pytest.raises(rt.PinDrift) as e:
         pins.assert_pinned()
@@ -122,13 +137,13 @@ def test_lazy_cache_pins_snapshot_prebuild_assert():
 
 def test_lazy_cache_pins_refusals():
     with pytest.raises(ValueError) as e:
-        rt.LazyCachePins([], ("cos",), name="x")                 # empty watch set: not a pin
-    assert "no modules to watch" in str(e.value)
+        rt.LazyCachePins([], ("cos",), name="x")
+    assert "no modules found" in str(e.value)
     with pytest.raises(ValueError):
         rt.LazyCachePins([("m", FakeModule(cos=None))], ())
     p = rt.LazyCachePins([("m", FakeModule(cos=None))], ("cos",))
     with pytest.raises(rt.PinDrift):
-        p.assert_pinned()                                        # before pin
+        p.assert_pinned()
     with pytest.raises(rt.PinDrift) as e:
         p.pin()
-    assert "nothing to pin" in str(e.value)
+    assert "no tensors found" in str(e.value)

@@ -1,5 +1,5 @@
-"""The kernels' typed refusal."""
+"""Exceptions raised by the triangle attention kernels."""
 
 
 class Unsupported(NotImplementedError):
-    """Raised, by name, for inputs these kernels do not handle (nothing falls back silently)."""
+    """Raised for inputs that these kernels do not support."""

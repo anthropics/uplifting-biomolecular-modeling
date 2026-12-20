@@ -1,20 +1,5 @@
-"""trimul_native.manifest -- the build record of the arch-keyed cubins (``build/manifest.json``) and its verification.
+"""Read, write and verify build/manifest.json, the record of per-architecture cubins."""
 
-Schema (one JSON object; ``units`` keyed "<unit>/<arch>")::
-
-    {"schema": 1, "package": "trimul_native",
-     "units": {"probe/sm_90a": {"unit": "probe", "arch": "sm_90a", "cubin": "sm_90a/probe.cubin", "cubin_sha256": "<hex>", "cubin_bytes": n,
-                                "sources": {"csrc/dev_probe/probe.cu": "<sha256>", ...},      # every file the unit compiles (the .cu + headers it includes)
-                                "nvcc": "<nvcc --version release line>", "flags": [...], "built_utc": "...",
-                                "elf": {"abi_version": n, "flags": "0x..", "toolkit_version": n},   # cubin ELF header facts (what a driver checks at load)
-                                "kernels": {"<entry>": {"regs": n, "smem": n, "stack": n, "spill_stores": n, "spill_loads": n, "cmem0": n,
-                                                        "max_dynamic_smem": n (optional: opted in at load)}},
-                                "ptxas_log": "sm_90a/probe.ptxas.txt"}}}
-
-``verify_unit`` recomputes the cubin digest (and the source digests when the sources are carried beside the build, as in the source tree and
-in a sealed package) and raises ``ManifestError(kind)``: ``absent`` | ``no_entry:<unit>/<arch>`` | ``cubin_sha256:<unit>/<arch>`` |
-``source_absent:<file>`` | ``source_sha256:<file>``.
-"""
 import hashlib
 import json
 import os
@@ -74,19 +59,24 @@ def entry(build_dir, unit, arch):
 
 
 def root_of(build_dir):
-    """The tree root the manifest's source paths are relative to: the parent of build/."""
+    """Return the directory that the manifest's source paths are relative to."""
     return os.path.abspath(os.path.join(build_dir, ".."))
 
 
 def verify_unit(build_dir, unit, arch, check_sources=True, source_root=None):
-    """``source_root``: the tree the manifest's source paths resolve against (default: the parent of ``build_dir``, the sealed layout)."""
+    """Check a unit's cubin and source hashes against the manifest.
+
+    Raises ManifestError if any check fails.
+    """
     e = entry(build_dir, unit, arch)
     cub = os.path.join(build_dir, e.get("cubin") or os.path.join(arch, unit + ".cubin"))
     if not os.path.isfile(cub):
         raise ManifestError("no_entry:%s/%s" % (unit, arch), "%s absent" % cub)
     got = sha256_file(cub)
     if got != e.get("cubin_sha256"):
-        raise ManifestError("cubin_sha256:%s/%s" % (unit, arch), "%s.. != %s.." % (got[:12], str(e.get("cubin_sha256"))[:12]))
+        raise ManifestError(
+            "cubin_sha256:%s/%s" % (unit, arch), "%s.. != %s.." % (got[:12], str(e.get("cubin_sha256"))[:12])
+        )
     if check_sources:
         root = os.path.abspath(source_root) if source_root else root_of(build_dir)
         for rel, want in sorted((e.get("sources") or {}).items()):
@@ -103,6 +93,7 @@ def elf_facts(cubin_bytes):
     the sm number), and the ``.note.nv.cuinfo`` note newer toolkits write (its last word is the producing toolkit's CUDA version x10, e.g. 130).
     A driver older than the CUDA line recorded here may refuse the image (``CUDA_ERROR_UNSUPPORTED_PTX_VERSION`` / ``INVALID_IMAGE``)."""
     import struct
+
     b = cubin_bytes
     if len(b) < 64 or b[:4] != b"\x7fELF" or b[4] != 2:
         return {"elf": False}
@@ -111,22 +102,30 @@ def elf_facts(cubin_bytes):
     e_shoff = struct.unpack_from("<Q", b, 40)[0]
     e_flags = struct.unpack_from("<I", b, 48)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 58)
-    out = {"elf": True, "osabi": b[7], "abi_version": abi, "version": e_version, "flags": "0x%08x" % e_flags,
-           "sm": ((e_flags >> 8) & 0xff) if abi >= 8 else (e_flags & 0xff)}
-    try:                                                                    # section walk for the NVIDIA notes (best effort; absent on old toolkits)
+    out = {
+        "elf": True,
+        "osabi": b[7],
+        "abi_version": abi,
+        "version": e_version,
+        "flags": "0x%08x" % e_flags,
+        "sm": ((e_flags >> 8) & 0xFF) if abi >= 8 else (e_flags & 0xFF),
+    }
+    try:  # Best effort: older toolkits omit the NVIDIA notes.
+
         def shdr(i):
             o = e_shoff + i * e_shentsize
             name, typ = struct.unpack_from("<II", b, o)
             off, size = struct.unpack_from("<QQ", b, o + 24)
             return name, typ, off, size
+
         _, _, stroff, strsize = shdr(e_shstrndx)
-        strtab = b[stroff:stroff + strsize]
+        strtab = b[stroff : stroff + strsize]
         for i in range(e_shnum):
             name, typ, off, size = shdr(i)
-            nm = strtab[name:strtab.find(b"\x00", name)].decode("ascii", "replace")
+            nm = strtab[name : strtab.find(b"\x00", name)].decode("ascii", "replace")
             if nm in (".note.nv.cuinfo", ".note.nv.tkinfo") and size >= 12:
                 namesz, descsz, ntype = struct.unpack_from("<III", b, off)
-                desc = b[off + 12 + ((namesz + 3) & ~3): off + 12 + ((namesz + 3) & ~3) + descsz]
+                desc = b[off + 12 + ((namesz + 3) & ~3) : off + 12 + ((namesz + 3) & ~3) + descsz]
                 if nm == ".note.nv.cuinfo":
                     out["cuinfo"] = desc.hex()
                     if len(desc) >= 8:

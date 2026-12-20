@@ -4,12 +4,12 @@
   0
  ],
  "bindings": "ctypes",
- "built_utc": "2026-09-11T22:22:44Z",
+ "built_utc": "2026-12-12T22:41:26Z",
  "built_with_torch": "2.7.1+cu126",
  "bundles": {
   "sm80": {
-   "bytes": 940576,
-   "compile_s": 3.7,
+   "bytes": 940320,
+   "compile_s": 4.0,
    "file": "exactln_fwd-sm80.cubin",
    "kernels": {
     "exactln::exactln_fwd<exactln::bf16_t, exactln::bf16_t, exactln::bf16_t, 128, 0, 1>": "_ZN7exactln11exactln_fwdINS_6bf16_tES1_S1_Li128ELi0ELi1EEEvPKT_PKT0_S7_PT1_iixxdi",
@@ -54,11 +54,11 @@
     "exactln::exactln_fwd<float, float, float, 768, 3, 1>": "_ZN7exactln11exactln_fwdIfffLi768ELi3ELi1EEEvPKT_PKT0_S6_PT1_iixxdi"
    },
    "n_kernels": 40,
-   "sha256": "3f6ca035bdefda2ab5b8045ed914a26eae96fa286b48dcd73952c2573be11d88"
+   "sha256": "b301c9137f4dc0a5b4fe7e524f8d78203e614a61fd277c8f31dd4c9eb3fe16b4"
   },
   "sm90": {
-   "bytes": 925296,
-   "compile_s": 4.0,
+   "bytes": 925552,
+   "compile_s": 4.4,
    "file": "exactln_fwd-sm90.cubin",
    "kernels": {
     "exactln::exactln_fwd<exactln::bf16_t, exactln::bf16_t, exactln::bf16_t, 128, 0, 1>": "_ZN7exactln11exactln_fwdINS_6bf16_tES1_S1_Li128ELi0ELi1EEEvPKT_PKT0_S7_PT1_iixxdi",
@@ -103,7 +103,7 @@
     "exactln::exactln_fwd<float, float, float, 768, 3, 1>": "_ZN7exactln11exactln_fwdIfffLi768ELi3ELi1EEEvPKT_PKT0_S6_PT1_iixxdi"
    },
    "n_kernels": 40,
-   "sha256": "076c4858d764d604494a5c1d30f3e97006e3f9c486a6511f9af14916be478203"
+   "sha256": "b82b8a8e00e16600c59414905b2c0d93b2713bc7dfad2f81ea0442ff6616db90"
   }
  },
  "forms": {
@@ -136,10 +136,10 @@
   "--prec-div=true",
   "--fmad=true"
  ],
- "python": "3.11.5",
+ "python": "3.12.3",
  "schema": "exactln_prebuilt/v1",
  "source": "exactln_fwd.cu",
- "source_sha256": "8283eb74c962c96f8eb4b5f082cf5c7eaeb4ecdf3f2ebccd70f2424d89d79df1",
+ "source_sha256": "b665917afd4c3ea445097b8dad106f31ac1de76c5790079e294fab05df761c1a",
  "widths": [
   64,
   128,

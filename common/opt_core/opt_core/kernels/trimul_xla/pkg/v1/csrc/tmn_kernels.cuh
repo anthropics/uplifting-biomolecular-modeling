@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // tmn_kernels.cuh — triangle-multiplication prologue (K1) and epilogue (K3) kernels, one family parameterised over
 //   C_Z (pair channels) x C_H (hidden channels) in {64,128,256,384}^2, z dtype (bf16 | fp32-resident z under bf16 compute), tile shape,
-//   weight-ring depth, LayerNorm summation mode, mask on/off, dormant save-intermediates.
+//   weight-ring depth, LayerNorm summation mode, mask on/off.
 // Derived from trimul_tx 1.2 (trimul_tx.cu: c_z = c_hidden = 256, bf16); the structure is kept and every width-specific constant became a
 // template/constexpr parameter of a config struct (tuning data), so there is one code path for all widths.
 //
@@ -19,6 +19,8 @@
 #include "common/tmn_math.cuh"   // the numerics statement shared with the other architecture members
 
 namespace tmn {
+using exact_math::NORM_IN;
+using exact_math::NORM_OUT;
 
 constexpr int NTHREADS = 384;          // 1 producer + 2 consumer warpgroups
 constexpr int BM = 128;                // pair rows (tokens) per CTA tile step (2 consumer warpgroups x 64 rows)
@@ -34,7 +36,7 @@ struct K1Params {
   const float* gamma;    // LN_in weight [C_Z] fp32
   const float* beta;     // LN_in bias [C_Z] fp32
   __nv_bfloat16* ab;     // planes [2 C_H][Np][Np] bf16 (Np = N allowed: unpadded planes; Np % 8 != 0 takes 2-byte stores)
-  float* stats;          // nullable; SAVE instantiations write (mean, rstd) of LN_in per pair row: stats[2 (i N + j) + {0, 1}]
+  void* pad;
   __nv_bfloat16* xz;     // nullable; EMITX instantiations write the LayerNorm OUTPUT bf16(LN_in(z)) per pair row: xz[(i xs_i + j xs_j) + c] (the K3
                          // gate operand of the fp32-resident form, so K3 never re-normalises and reads a bf16 tile)
   int N, Np, tiles_j, num_tiles, vec, ms_i, ms_j;
@@ -142,10 +144,7 @@ TMN_DEVI float quad_sum(float v) {                     // butterfly across the 4
   v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
   return v;
 }
-TMN_DEVI float sigmoidf_(float g) { return math::sigmoid(g); }   // rcp.approx.ftz(1 + ex2.approx.ftz(-g log2 e)): the statement's sigmoid
-
-// LN statistics of the two rows a thread holds (row A = the accumulator's first row, row B = row A + 8): {meanA, rstdA, meanB, rstdB}
-struct LnStats { float mA, rA, mB, rB; };
+TMN_DEVI float sigmoidf_(float g) { return math::sigmoid(g); }
 
 // LayerNorm over the C = 16 KS values of two rows held as an m64kC A fragment (fa[ks][0|2] = row A, fa[ks][1|3] = row B; k = 16 ks + 2 (lane%4) +
 // {0,1} (+8)), statistics fp32 (mean, then centred variance), affine, repacked to bf16 in place.  (Own summation order: the fast class.)
@@ -155,7 +154,7 @@ struct LnStats { float mA, rA, mB, rB; };
 // CLS: math::REF = the shared statement (rstd = rsqrt.approx.ftz(var + eps), y = fma((x - mean) rstd, gamma, beta), one bf16 rounding) = the default
 // tolerance class; math::TX = trimul_tx 1.2's arithmetic (rsqrtf, y = fma(x, rstd gamma, fma(-mean rstd, gamma, beta))), kept for byte comparison only.
 template <int KS, bool SERIAL = false, int CLS = math::REF>
-TMN_DEVI LnStats ln_fragment(uint32_t (&fa)[KS][4], const float* sGamma, const float* sBeta, int lane, float eps) {
+TMN_DEVI void ln_fragment(uint32_t (&fa)[KS][4], const float* sGamma, const float* sBeta, int lane, float eps) {
   constexpr float invC = 1.f / (16 * KS);
   float meanA, meanB;
   if (CLS == math::TX) {
@@ -220,13 +219,12 @@ TMN_DEVI LnStats ln_fragment(uint32_t (&fa)[KS][4], const float* sGamma, const f
     }
     chain[ks & 1] = fa[ks][0] ^ fa[ks][3];
   }
-  return LnStats{meanA, rA, meanB, rB};
 }
 
 // The same LayerNorm for an fp32-resident tile in shared memory (chunks of [BM rows][32 ch] fp32, 128-B swizzled rows, 16 KB apart): statistics and
 // normalisation read the fp32 values (three passes over smem), only the LayerNorm OUTPUT is rounded to bf16 into the A fragment.
 template <int KS, int CHUNK_BYTES = 16384>
-TMN_DEVI LnStats ln_rows_f32(uint32_t (&fa)[KS][4], uint32_t sA_u, int rowA, int rowB, const float* sGamma, const float* sBeta, int lane, float eps) {
+TMN_DEVI void ln_rows_f32(uint32_t (&fa)[KS][4], uint32_t sA_u, int rowA, int rowB, const float* sGamma, const float* sBeta, int lane, float eps) {
   constexpr float invC = 1.f / (16 * KS);
   const int q = lane & 3;
   auto addr = [&](int row, int ks, int hi8) -> uint32_t {          // fp32 pair (16 ks + 2 q + 8 hi8, +1) of `row`: chunk ks/2, byte col ((ks&1)*16 + 2q + 8 hi8) * 4
@@ -257,110 +255,16 @@ TMN_DEVI LnStats ln_rows_f32(uint32_t (&fa)[KS][4], uint32_t sA_u, int rowA, int
     fa[ks][2] = pack_bf16(math::ln_affine(a1.x, meanA, rA, g1.x, c1.x), math::ln_affine(a1.y, meanA, rA, g1.y, c1.y));
     fa[ks][3] = pack_bf16(math::ln_affine(b1.x, meanB, rB, g1.x, c1.x), math::ln_affine(b1.y, meanB, rB, g1.y, c1.y));
   }
-  return LnStats{meanA, rA, meanB, rB};
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
-// LayerNorm with the summation order of the reference library's bf16-input LayerNorm kernels (cuequivariance_torch 0.11.1 triangle_multiplicative_update),
-// so that the bf16 output is bit-identical to theirs at C = 256 (order established from the installed function's behaviour by trimul_tx 1.2; other
-// widths use the same construction with C/64 chunks — bitwise identity there is a measured property, not assumed):
-//   * the C channels are C/64 chunks of 64; chunks are accumulated elementwise first: A[c'] = ((x[c'] + x[c'+64]) + x[c'+128]) + ...;
-//     for the centred squares the accumulation is contracted: acc = d0*d0, then acc = fma(d_k, d_k, acc);
-//   * TREE 0 (token-major kernel, LN_in): t_w = ((A[8w] + A[8w+1]) + ... ) + A[8w+7] sequentially (w = 0..7), then a butterfly over w with xor
-//     offsets 4, 2, 1;  TREE 1 (transposing kernel, LN_out, plane row length % 4 == 0): t[c'] = A[c'] + A[c'+32] (c' < 32), then a butterfly over c'
-//     with xor offsets 2, 1, 16, 8, 4;  TREE 2 (the transposing kernel when the row length % 4 != 0): t_v = ((A[v] + A[v+4]) + A[v+8]) + ... + A[v+60]
-//     sequentially (v = 0..3, 16 terms, stride 4), then S = (t0 + t2) + (t1 + t3);
-//   * mean = S / C; var = S2 / C (centred, two passes); rstd = rsqrt.approx.ftz(var + eps); y = fma((x - mean) * rstd, gamma, beta) -> bf16 (rn).
-// Every fp32 operation below is an explicit round-to-nearest intrinsic so that the compiler cannot re-associate or contract differently.
-template <int ROW, int KS>   // ROW 0: registers [ks][0],[ks][2]; ROW 1: [ks][1],[ks][3]
-TMN_DEVI float frag_val(const uint32_t (&fa)[KS][4], int ks, int m) {
-  const uint32_t r = fa[ks][ROW + (m >> 1) * 2];
-  return (m & 1) ? bf16hi(r) : bf16lo(r);
-}
-template <int TREE, int ROW, int PASS, int KS>
-TMN_DEVI float stock_row_sum(const uint32_t (&fa)[KS][4], float mean, int lane) {
-  constexpr int NCH = KS / 4;                            // chunks of 64 channels
-  float A[4][4];
-#pragma unroll
-  for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      if (PASS == 0) {
-        float acc = frag_val<ROW>(fa, ks4, m);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) acc = __fadd_rn(acc, frag_val<ROW>(fa, ks4 + 4 * c, m));
-        A[ks4][m] = acc;
-      } else {
-        float d = __fsub_rn(frag_val<ROW>(fa, ks4, m), mean); float acc = __fmul_rn(d, d);
-#pragma unroll
-        for (int c = 1; c < NCH; ++c) { d = __fsub_rn(frag_val<ROW>(fa, ks4 + 4 * c, m), mean); acc = __fmaf_rn(d, d, acc); }
-        A[ks4][m] = acc;
-      }
-    }
-  }
-  const int q = lane & 3;
-  if (TREE == 0) {
-    float sr[4][2];
-#pragma unroll
-    for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) sr[ks4][h] = __fadd_rn(A[ks4][2 * h], A[ks4][2 * h + 1]);
-    }
-#pragma unroll
-    for (int step = 1; step < 4; ++step) {
-#pragma unroll
-      for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const float in = __shfl_sync(0xffffffffu, sr[ks4][h], (lane - 1) & 31);
-          const float nxt = __fadd_rn(__fadd_rn(in, A[ks4][2 * h]), A[ks4][2 * h + 1]);
-          sr[ks4][h] = (q == step) ? nxt : sr[ks4][h];
-        }
-      }
-    }
-    const float S = __fadd_rn(__fadd_rn(__fadd_rn(sr[0][0], sr[2][0]), __fadd_rn(sr[1][0], sr[3][0])),
-                              __fadd_rn(__fadd_rn(sr[0][1], sr[2][1]), __fadd_rn(sr[1][1], sr[3][1])));
-    return __shfl_sync(0xffffffffu, S, lane | 3);
-  } else if (TREE == 1) {
-    float u[2][4];
-#pragma unroll
-    for (int k2 = 0; k2 < 2; ++k2) {
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const float t = __fadd_rn(A[k2][m], A[k2 + 2][m]);
-        u[k2][m] = __fadd_rn(t, __shfl_xor_sync(0xffffffffu, t, 1));
-      }
-    }
-    const float v00 = __fadd_rn(u[0][0], u[0][1]), v01 = __fadd_rn(u[0][2], u[0][3]);
-    const float v10 = __fadd_rn(u[1][0], u[1][1]), v11 = __fadd_rn(u[1][2], u[1][3]);
-    const float w0 = __fadd_rn(v00, v10), w1 = __fadd_rn(v01, v11);
-    const float zz = __fadd_rn(w0, w1);
-    return __fadd_rn(zz, __shfl_xor_sync(0xffffffffu, zz, 2));
-  } else {
-    const int half = q >> 1;
-    float sa = A[0][0], sb = A[0][1];
-#pragma unroll
-    for (int j = 1; j < 16; ++j) {
-      const int ks4 = j >> 2, m0 = (j & 2) ? 2 : 0;
-      const float va = __shfl_xor_sync(0xffffffffu, sa, 2), vb = __shfl_xor_sync(0xffffffffu, sb, 2);
-      const float na = __fadd_rn(va, A[ks4][m0]), nb = __fadd_rn(vb, A[ks4][m0 + 1]);
-      const bool mine = half == (j & 1);
-      sa = mine ? na : sa; sb = mine ? nb : sb;
-    }
-    const float ua = __fadd_rn(sa, __shfl_xor_sync(0xffffffffu, sa, 1)), ub = __fadd_rn(sb, __shfl_xor_sync(0xffffffffu, sb, 1));
-    const float S = __fadd_rn(ua, ub);
-    return __shfl_sync(0xffffffffu, S, lane | 2);
-  }
-}
-template <int TREE, int KS>
-TMN_DEVI LnStats ln_stock(uint32_t (&fa)[KS][4], const float* sGamma, const float* sBeta, int lane, float eps) {
-  constexpr float invC = 1.f / (16 * KS);
-  const float meanA = __fmul_rn(stock_row_sum<TREE, 0, 0>(fa, 0.f, lane), invC);
-  const float meanB = __fmul_rn(stock_row_sum<TREE, 1, 0>(fa, 0.f, lane), invC);
-#pragma unroll
-  for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
-  const float rA = rsqrt_approx_ftz(__fadd_rn(__fmul_rn(stock_row_sum<TREE, 0, 1>(fa, meanA, lane), invC), eps));
-  const float rB = rsqrt_approx_ftz(__fadd_rn(__fmul_rn(stock_row_sum<TREE, 1, 1>(fa, meanB, lane), invC), eps));
+// LayerNorm of an A fragment by common/exact_math.cuh.  Bitwise identity of its bf16 output with the reference library's
+// (cuequivariance_torch 0.11.1 triangle_multiplicative_update) is a measured property, not assumed.
+template <exact_math::Norm NORM, int CASE, int KS>
+TMN_DEVI void ln_stock(uint32_t (&fa)[KS][4], const float* sGamma, const float* sBeta, int lane, float eps) {
+  using Row = exact_math::Row<NORM, 16 * KS, CASE>;
+  Row lnA, lnB;
+  Row::from_fragment(fa, lane, eps, lnA, lnB);
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) fence_regs(fa[ks]);
 #pragma unroll
@@ -368,14 +272,11 @@ TMN_DEVI LnStats ln_stock(uint32_t (&fa)[KS][4], const float* sGamma, const floa
     const int k0 = 16 * ks + 2 * (lane & 3);
     const float2 g0 = lds64f(smem_u32(sGamma) + 4u * k0), b0 = lds64f(smem_u32(sBeta) + 4u * k0);          // volatile shared loads: issued here, per
     const float2 g1 = lds64f(smem_u32(sGamma) + 4u * k0 + 32u), b1 = lds64f(smem_u32(sBeta) + 4u * k0 + 32u);  // k-step, never hoisted en bloc (register budget)
-#define TMN_LNY(x, mean, r, g, b) __fmaf_rn(__fmul_rn(__fsub_rn((x), (mean)), (r)), (g), (b))
-    fa[ks][0] = pack_bf16(TMN_LNY(bf16lo(fa[ks][0]), meanA, rA, g0.x, b0.x), TMN_LNY(bf16hi(fa[ks][0]), meanA, rA, g0.y, b0.y));
-    fa[ks][1] = pack_bf16(TMN_LNY(bf16lo(fa[ks][1]), meanB, rB, g0.x, b0.x), TMN_LNY(bf16hi(fa[ks][1]), meanB, rB, g0.y, b0.y));
-    fa[ks][2] = pack_bf16(TMN_LNY(bf16lo(fa[ks][2]), meanA, rA, g1.x, b1.x), TMN_LNY(bf16hi(fa[ks][2]), meanA, rA, g1.y, b1.y));
-    fa[ks][3] = pack_bf16(TMN_LNY(bf16lo(fa[ks][3]), meanB, rB, g1.x, b1.x), TMN_LNY(bf16hi(fa[ks][3]), meanB, rB, g1.y, b1.y));
-#undef TMN_LNY
+    fa[ks][0] = pack_bf16(lnA.apply(bf16lo(fa[ks][0]), g0.x, b0.x), lnA.apply(bf16hi(fa[ks][0]), g0.y, b0.y));
+    fa[ks][1] = pack_bf16(lnB.apply(bf16lo(fa[ks][1]), g0.x, b0.x), lnB.apply(bf16hi(fa[ks][1]), g0.y, b0.y));
+    fa[ks][2] = pack_bf16(lnA.apply(bf16lo(fa[ks][2]), g1.x, b1.x), lnA.apply(bf16hi(fa[ks][2]), g1.y, b1.y));
+    fa[ks][3] = pack_bf16(lnB.apply(bf16lo(fa[ks][3]), g1.x, b1.x), lnB.apply(bf16hi(fa[ks][3]), g1.y, b1.y));
   }
-  return LnStats{meanA, rA, meanB, rB};
 }
 
 // A fragment (K = 16 KS channels of this warp's 16 rows) from a K-major bf16 tile of 16 KB chunks [BM rows][64 ch] (128-B swizzled rows)
@@ -395,8 +296,7 @@ namespace sm90 {
 // ============================================================================================================ K1
 // LNM: 1 = the shared statement, own summation order (default class); 2 = the reference library's summation order (bitwise class; bf16 z only);
 //      4 = trimul_tx 1.2's arithmetic (comparison only).
-// SAVE: the dormant save-intermediates path (LN_in statistics per pair row); when false no instruction of it exists.
-template <class G, bool HAS_MASK, int LNM, bool SAVE, bool EMITX = false>
+template <class G, bool HAS_MASK, int LNM, bool EMITX = false>
 TMN_DEVI void k1_body(const K1Params& p) {
   constexpr int CZ = G::CZ, KS = G::KS, NSLOT = G::NSLOT, SPB = G::SPB, NBLK = G::NBLK, SKCH = G::SKCH, SLOT_BYTES = G::SLOT_BYTES, BI = G::BI, BJ = G::BJ;
   static_assert(!(G::ZF32 && LNM == 2), "the reference-order LayerNorm is defined on bf16 inputs");
@@ -496,9 +396,8 @@ TMN_DEVI void k1_body(const K1Params& p) {
     // ---- A fragments: from the swizzled z tile, LayerNorm applied (bf16: in registers; fp32: from smem, output bf16)
     mbar_wait(barA_full, t_local & 1);
     uint32_t fa[KS][4];
-    LnStats st;
     if (G::ZF32) {
-      st = ln_rows_f32(fa, sA_u, rowA, rowB, sGamma, sBeta, lane, p.eps);
+      ln_rows_f32(fa, sA_u, rowA, rowB, sGamma, sBeta, lane, p.eps);
     } else {
       load_frag_bf16(fa, sA_u, rho0, lane);
     }
@@ -508,10 +407,9 @@ TMN_DEVI void k1_body(const K1Params& p) {
     __syncwarp();
     if (lane == 0) mbar_arrive(barA_empty);              // the producer may refill sA with the next tile now
     if (!G::ZF32) {
-      if (LNM == 1) st = ln_fragment(fa, sGamma, sBeta, lane, p.eps);
-      else if (LNM == 4) st = ln_fragment<KS, false, math::TX>(fa, sGamma, sBeta, lane, p.eps);
-      else if (LNM == 2) st = ln_stock<0>(fa, sGamma, sBeta, lane, p.eps);
-      else st = LnStats{0.f, 1.f, 0.f, 1.f};
+      if (LNM == 1) ln_fragment(fa, sGamma, sBeta, lane, p.eps);
+      else if (LNM == 4) ln_fragment<KS, false, math::TX>(fa, sGamma, sBeta, lane, p.eps);
+      else if (LNM == 2) ln_stock<NORM_IN, 0>(fa, sGamma, sBeta, lane, p.eps);
     }
     if (EMITX) {                                          // the normalised rows as bf16 for K3's gate operand: 4-byte stores, 4 lanes cover 32 contiguous bytes
       const int q = lane & 3;
@@ -521,12 +419,6 @@ TMN_DEVI void k1_body(const K1Params& p) {
       for (int ks = 0; ks < KS; ++ks) {
         if (vA) { stg32(xa + 16 * ks, fa[ks][0]); stg32(xa + 16 * ks + 8, fa[ks][2]); }
         if (vB) { stg32(xb + 16 * ks, fa[ks][1]); stg32(xb + 16 * ks + 8, fa[ks][3]); }
-      }
-    }
-    if (SAVE) {                                           // dormant save-intermediates: LN_in statistics per pair row (row owner lane of each quad)
-      if (p.stats != nullptr && (lane & 3) == 0) {
-        if (vA) { p.stats[2 * ((size_t)iA * p.N + jA)] = st.mA; p.stats[2 * ((size_t)iA * p.N + jA) + 1] = st.rA; }
-        if (vB) { p.stats[2 * ((size_t)iB * p.N + jB)] = st.mB; p.stats[2 * ((size_t)iB * p.N + jB) + 1] = st.rB; }
       }
     }
 
@@ -603,7 +495,7 @@ TMN_DEVI void k1_body(const K1Params& p) {
 // the z tile arrives as chunks with their own barriers: all feed the gate operand, and (bf16 z) chunk group b is released after output block b
 // has taken its residual from it, so the producer refills it with the next tile's z while later blocks still run; (fp32 z) the chunks are released
 // as soon as the gate operand is built, residual and output go through registers (fp32, 8-byte vectors, 32-B contiguous per quad).
-// LNM: 1 = the shared statement, own order; 2 = reference-library order with TREE 1 for LN_out (N % 4 == 0); 3 = with TREE 2 (N % 4 != 0); 4 = trimul_tx 1.2's arithmetic.
+// LNM: 1 = the shared statement, own order; 2 = reference-library order for N % 4 == 0; 3 = for other N; 4 = trimul_tx 1.2's arithmetic.
 template <class G, int LNM>
 TMN_DEVI void k3_body(const K3Params& p) {
   constexpr int CZ = G::CZ, CH = G::CH, KSG = G::KSG, KSP = G::KSP, NKG = G::NKG, NKP = G::NKP, NB = G::NB, NBW = G::NBW, BN = G::BN, NSLOT = G::NSLOT;
@@ -732,11 +624,12 @@ TMN_DEVI void k3_body(const K3Params& p) {
       for (int ks = 0; ks < KSP; ++ks) dep ^= fx[ks][0];
       dep = zero_dep(__reduce_or_sync(0xffffffffu, dep));
       fence_proxy_async();
+      __syncwarp();
       if (lane == 0) mbar_arrive_dep(barX_empty, dep);
     }
     PF(2);                                               // 2: X ldmatrix + release
 #ifndef TMN_DEV_NOLN
-    if (LNM == 2) ln_stock<1>(fx, sGout, sBout, lane, p.eps); else if (LNM == 3) ln_stock<2>(fx, sGout, sBout, lane, p.eps);
+    if (LNM == 2) ln_stock<NORM_OUT, 0>(fx, sGout, sBout, lane, p.eps); else if (LNM == 3) ln_stock<NORM_OUT, 1>(fx, sGout, sBout, lane, p.eps);
     else if (LNM == 4) ln_fragment<KSP, true, math::TX>(fx, sGout, sBout, lane, p.eps); else ln_fragment<KSP, true>(fx, sGout, sBout, lane, p.eps);
 #endif
     PF(3);                                               // 3: LN_out
@@ -752,6 +645,7 @@ TMN_DEVI void k3_body(const K3Params& p) {
       for (int ks = 0; ks < KSG; ++ks) dep ^= fz[ks][0] ^ fz[ks][3];
       dep = zero_dep(__reduce_or_sync(0xffffffffu, dep));
       fence_proxy_async();
+      __syncwarp();
       if (lane == 0) {
 #pragma unroll
         for (int kc = 0; kc < NKCZ; ++kc) {
@@ -763,7 +657,7 @@ TMN_DEVI void k3_body(const K3Params& p) {
     }
     PF(5);                                               // 5: z load + release
 #ifndef TMN_DEV_NOLN
-    if (!ZF32 && !PRENORM) { if (LNM == 2 || LNM == 3) ln_stock<0>(fz, sGin, sBin, lane, p.eps); else if (LNM == 4) ln_fragment<KSG, true, math::TX>(fz, sGin, sBin, lane, p.eps); else ln_fragment<KSG, true>(fz, sGin, sBin, lane, p.eps); }
+    if (!ZF32 && !PRENORM) { if (LNM == 2 || LNM == 3) ln_stock<NORM_IN, 0>(fz, sGin, sBin, lane, p.eps); else if (LNM == 4) ln_fragment<KSG, true, math::TX>(fz, sGin, sBin, lane, p.eps); else ln_fragment<KSG, true>(fz, sGin, sBin, lane, p.eps); }
 #endif
     PF(6);                                               // 6: LN_in
 
@@ -891,6 +785,7 @@ TMN_DEVI void k3_body(const K3Params& p) {
       if (p.residual && !RESG) {                         // this warp's last read of the pair's z chunk(s): release for the next tile's refill
         dep = zero_dep(__reduce_or_sync(0xffffffffu, dep));
         fence_proxy_async();
+        __syncwarp();
         if (lane == 0) {
           if (ZF32) { mbar_arrive_dep(barZ_empty + b0, dep); mbar_arrive_dep(barZ_empty + b0 + 1, dep); }
           else mbar_arrive_dep(barZ_empty + (b0 >> 1), dep);

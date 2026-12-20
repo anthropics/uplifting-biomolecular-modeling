@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""fetch_public_inputs.py — rebuild the public binder/target complex pack from the RCSB PDB with the Python standard library only
-(no curl/wget; urllib with retries; sha256 check; provenance line printed per file).
+"""Download structures from the RCSB PDB and rebuild the example binder-target complexes from them.
 
-usage:  python fetch_public_inputs.py [--out DIR] [--only ID,ID,...] [--no-check]
-result: DIR/pdbs/<id>.pdb (binder = chain A first, target chains B.. after, residues renumbered from 1 per chain, ATOM records of standard
-        residues only, first alt-loc), DIR/index.csv, and a final line 'public inputs: N/N files sha256-checked'.
-Entries: 1BRS barnase–barstar tiled k:k (k=1..4; copies displaced 70 Å along x), 5JDS nanobody–PD-L1, 6M0J RBD–ACE2 (full and ACE2 19-330),
-1YY9 EGFR domain III vs cetuximab Fab (2 target chains).  PDB data: wwPDB/RCSB usage policy (CC0).
+Usage:
+  python fetch_public_inputs.py [--out DIR] [--only ID,ID,...] [--no-check]
+
+Options:
+  --out DIR          Write DIR/pdbs/ID.pdb and DIR/index.csv, overwriting earlier copies (default: public_pack).
+  --only ID,ID,...   Build only these complexes. An ID is the example's file name without .pdb.
+  --no-check         Don't exit with an error if a file's checksum differs from the expected one.
+
+In each file, the binder is chain A and the target chains follow. Only standard amino acids are kept, and each chain is
+numbered from 1. index.csv lists the PDB entry that each complex comes from.
+
+PDB data: wwPDB/RCSB usage policy (CC0).
 """
+
 import argparse, collections, csv, hashlib, os, sys, time, urllib.request
 
 RCSB = "https://files.rcsb.org/download/{}.pdb"
-# sha256 of the PROCESSED files produced by this script (raw PDB entries may be re-released by the wwPDB; if a hash changes, the script
-# prints MISMATCH with both hashes so the kit's expected table can be updated deliberately).
+# SHA-256 of the processed output files, not of the raw PDB downloads.
 EXPECTED_SHA256 = {
     "1brs_bb_1to1": "a2fac360b1c166912e4c31b97543d7f8ff05ec79a155020d1ccb5775bd26e933",
     "1brs_bb_2to2": "a7508f5d25dd1667ac4fe1ee5d2e9bc5397e30575a95fabc573b343400cc19d7",
@@ -23,8 +29,11 @@ EXPECTED_SHA256 = {
     "6m0j_rbd_ace2": "1167ef829349633730842bbe3605a19628092d5894c8efe0822f9c6081329b09",
     "6m0j_rbd_ace2n": "4c974ecbc3fa51420ff676b42d41931af1aee134812127d8b30f6e9f450a754d",
 }
-AA3 = {'ALA':'A','ARG':'R','ASN':'N','ASP':'D','CYS':'C','GLN':'Q','GLU':'E','GLY':'G','HIS':'H','ILE':'I','LEU':'L','LYS':'K','MET':'M',
-       'PHE':'F','PRO':'P','SER':'S','THR':'T','TRP':'W','TYR':'Y','VAL':'V'}
+AA3 = {
+    'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C', 'GLN': 'Q', 'GLU': 'E', 'GLY': 'G', 'HIS': 'H',
+    'ILE': 'I', 'LEU': 'L', 'LYS': 'K', 'MET': 'M', 'PHE': 'F', 'PRO': 'P', 'SER': 'S', 'THR': 'T', 'TRP': 'W',
+    'TYR': 'Y', 'VAL': 'V',
+}
 
 
 def fetch(pdb_id, cache_dir, retries=5):
@@ -122,38 +131,84 @@ def build(out_dir, only=None):
             cid = f"1brs_bb_{k}to{k}"
             if not want(cid):
                 continue
-            blocks = [barstar] + [translate(barnase, 70.0 * i) for i in range(k)] + [translate(barstar, 70.0 * i) for i in range(1, k)]
+            blocks = (
+                [barstar]
+                + [translate(barnase, 70.0 * i) for i in range(k)]
+                + [translate(barstar, 70.0 * i) for i in range(1, k)]
+            )
             named = [(ids[j], b) for j, b in enumerate(blocks)]
             write_complex(os.path.join(pdbs, cid + ".pdb"), named)
-            rows.append(dict(id=cid, pdb="1BRS", binder="barstar chain D (first copy) as chain A",
-                             target=f"barnase x{k} + barstar x{k-1}, copies displaced 70 A along x",
-                             binder_len=len(seq_of(barstar)), n_target_chains=len(named) - 1,
-                             total_residues=sum(len(seq_of(b)) for _, b in named)))
+            rows.append(
+                dict(
+                    id=cid,
+                    pdb="1BRS",
+                    binder="barstar chain D (first copy) as chain A",
+                    target=f"barnase x{k} + barstar x{k - 1}, copies displaced 70 A along x",
+                    binder_len=len(seq_of(barstar)),
+                    n_target_chains=len(named) - 1,
+                    total_residues=sum(len(seq_of(b)) for _, b in named),
+                )
+            )
     if want("5jds_nb_pdl1"):
         c = parse_chains(fetch("5JDS", raw))
         nb, pdl1 = c["B"], c["A"]
         write_complex(os.path.join(pdbs, "5jds_nb_pdl1.pdb"), [("A", nb), ("B", pdl1)])
-        rows.append(dict(id="5jds_nb_pdl1", pdb="5JDS", binder="nanobody KN035 (chain B) as chain A", target="PD-L1 IgV domain (chain A) as chain B",
-                         binder_len=len(seq_of(nb)), n_target_chains=1, total_residues=len(seq_of(nb)) + len(seq_of(pdl1))))
+        rows.append(
+            dict(
+                id="5jds_nb_pdl1",
+                pdb="5JDS",
+                binder="nanobody KN035 (chain B) as chain A",
+                target="PD-L1 IgV domain (chain A) as chain B",
+                binder_len=len(seq_of(nb)),
+                n_target_chains=1,
+                total_residues=len(seq_of(nb)) + len(seq_of(pdl1)),
+            )
+        )
     if want("6m0j_rbd_ace2") or want("6m0j_rbd_ace2n"):
         c = parse_chains(fetch("6M0J", raw))
         rbd, ace2 = c["E"], c["A"]
         if want("6m0j_rbd_ace2"):
             write_complex(os.path.join(pdbs, "6m0j_rbd_ace2.pdb"), [("A", rbd), ("B", ace2)])
-            rows.append(dict(id="6m0j_rbd_ace2", pdb="6M0J", binder="SARS-CoV-2 RBD (chain E) as chain A", target="ACE2 peptidase domain (chain A) as chain B",
-                             binder_len=len(seq_of(rbd)), n_target_chains=1, total_residues=len(seq_of(rbd)) + len(seq_of(ace2))))
+            rows.append(
+                dict(
+                    id="6m0j_rbd_ace2",
+                    pdb="6M0J",
+                    binder="SARS-CoV-2 RBD (chain E) as chain A",
+                    target="ACE2 peptidase domain (chain A) as chain B",
+                    binder_len=len(seq_of(rbd)),
+                    n_target_chains=1,
+                    total_residues=len(seq_of(rbd)) + len(seq_of(ace2)),
+                )
+            )
         if want("6m0j_rbd_ace2n"):
             a = slice_res(ace2, 19, 330)
             write_complex(os.path.join(pdbs, "6m0j_rbd_ace2n.pdb"), [("A", rbd), ("B", a)])
-            rows.append(dict(id="6m0j_rbd_ace2n", pdb="6M0J", binder="SARS-CoV-2 RBD (chain E) as chain A", target="ACE2 residues 19-330 (chain A) as chain B",
-                             binder_len=len(seq_of(rbd)), n_target_chains=1, total_residues=len(seq_of(rbd)) + len(seq_of(a))))
+            rows.append(
+                dict(
+                    id="6m0j_rbd_ace2n",
+                    pdb="6M0J",
+                    binder="SARS-CoV-2 RBD (chain E) as chain A",
+                    target="ACE2 residues 19-330 (chain A) as chain B",
+                    binder_len=len(seq_of(rbd)),
+                    n_target_chains=1,
+                    total_residues=len(seq_of(rbd)) + len(seq_of(a)),
+                )
+            )
     if want("1yy9_egfrd3_fab"):
         c = parse_chains(fetch("1YY9", raw))
         d3 = slice_res(c["A"], 310, 501)
         write_complex(os.path.join(pdbs, "1yy9_egfrd3_fab.pdb"), [("A", d3), ("B", c["C"]), ("C", c["D"])])
-        rows.append(dict(id="1yy9_egfrd3_fab", pdb="1YY9", binder="EGFR domain III residues 310-501 (chain A) as chain A",
-                         target="cetuximab Fab light (C) + heavy (D) as chains B,C", binder_len=len(seq_of(d3)), n_target_chains=2,
-                         total_residues=len(seq_of(d3)) + len(seq_of(c["C"])) + len(seq_of(c["D"]))))
+        rows.append(
+            dict(
+                id="1yy9_egfrd3_fab",
+                pdb="1YY9",
+                binder="EGFR domain III residues 310-501 (chain A) as chain A",
+                target="cetuximab Fab light (C) + heavy (D) as chains B,C",
+                binder_len=len(seq_of(d3)),
+                n_target_chains=2,
+                total_residues=len(seq_of(d3)) + len(seq_of(c["C"])) + len(seq_of(c["D"])),
+            )
+        )
     rows.sort(key=lambda r: r["total_residues"])
     with open(os.path.join(out_dir, "index.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -178,8 +233,11 @@ def main():
         status = "OK" if (exp == h) else ("MISMATCH expected " + str(exp)) if exp else "NO-EXPECTED"
         if exp == h or a.no_check:
             ok += 1
-        print(f"provenance: {r['id']} <- RCSB PDB {r['pdb']} ({RCSB.format(r['pdb'])}); {r['total_residues']} residues; sha256 {h} {status}")
-    print(f"public inputs: {ok}/{len(rows)} files sha256-checked")
+        print(
+            f"provenance: {r['id']} <- RCSB PDB {r['pdb']} ({RCSB.format(r['pdb'])}); {r['total_residues']} "
+            f"residues; sha256 {h} {status}"
+        )
+    print(f"example inputs: {ok}/{len(rows)} files verified")
     sys.exit(0 if ok == len(rows) else 1)
 
 

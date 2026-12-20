@@ -1,5 +1,5 @@
-"""``python -m af3_jax_opt ...`` / ``af3-jax-opt ...`` -> :func:`af3_jax_opt.cli.main`; a missing shared core is the kit's NOT ACTIVE exit 3
-(``reason=core_missing:<module>``), never a traceback."""
+"""Command-line entry point."""
+
 import os
 import sys
 
@@ -18,7 +18,8 @@ def _mode_asked(argv) -> str:
 def main(argv=None) -> int:
     from ._autoload import TAG
     from ._core_gate import gate
-    gate(__file__, tag=TAG)                                               # THE pin gate (_core_gate.py): core absent or older than the pin → NOT ACTIVE by name, exit 3 — before any opt_core import
+
+    gate(__file__, tag=TAG)  # Check that opt_core is installed and new enough before importing anything from it.
     try:
         from .cli import main as cli_main
     except ImportError as e:
@@ -30,4 +31,10 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # python -m adds the working directory, whose files would replace modules.
+    try:
+        if not getattr(sys.flags, "safe_path", False) and sys.path[0] == os.getcwd():
+            del sys.path[0]
+    except FileNotFoundError:  # The working directory was deleted.
+        pass
     sys.exit(main())

@@ -1,49 +1,52 @@
-// trimul_tx.cu — Protenix-v2 TriangleMultiplication pro/epilogue kernels for H100 (sm_90a), c_z = c_hidden = 256, bf16 activations.
-//   K1 (prologue):  ab[ch, i, j] = bf16( sigmoid(LN_in(z)[t] . Wg[ch]) * (LN_in(z)[t] . Wp[ch]) * mask[t] ),  t = (i, j), ch in [0, 512) (a | b planes),
-//                   written channel-major into zero-padded planes [512][Np][Np] that one strided-batched cuBLAS GEMM contracts.
-//   K3 (epilogue):  out[t, :] = z[t, :] + bf16( sigmoid(LN_in(z)[t] . Wgo^T) * (LN_out(x[:, t]) . Wz^T) )   (x = the contraction result planes).
-// Structure (both): persistent CTAs of 3 warpgroups — WG0 producer (TMA bulk-tensor loads into 128B-swizzled smem, mbarrier rings), WG1/WG2 consumers
-// (ldmatrix -> LayerNorm in registers -> wgmma m64n64k16 bf16->fp32 with A from registers and the weight block from smem -> fused epilogue, software-
-// pipelined one weight block ahead so the epilogue of block b overlaps the MMAs of block b+1).
-// Numerics = the cuEq/v4 rounding points: LN output -> bf16; gate*proj(*mask) on fp32 accumulators -> bf16; fp32 LN statistics (two-pass, centred).
+// TriangleMultiplication prologue (K1) and epilogue (K3) kernels for Protenix-v2 on H100 (sm_90a),
+// c_z = c_hidden = 256.
+//
+// K1 writes the gated, masked projections of LN_in(z) into zero-padded planes [512][Np][Np]. K3
+// applies LN_out, the output projection, the sigmoid gate and the residual.
+//
+// Numerics = the cuEq/v4 rounding points: LN output -> bf16; gate*proj(*mask) on fp32 accumulators
+// -> bf16; fp32 LN statistics (two-pass, centred).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include "exact_math.cuh"
 #include "tx_ptx.h"
 using namespace tx;
+using exact_math::NORM_IN;
+using exact_math::NORM_OUT;
 
 namespace {
 
-constexpr int C = 256;                 // pair channels = hidden channels
-constexpr int NTHREADS = 384;          // 1 producer + 2 consumer warpgroups
-constexpr int BM = 128;                // tokens per CTA tile (2 consumer warpgroups x 64 rows)
+constexpr int C = 256;
+constexpr int NTHREADS = 384;  // One producer and two consumer warpgroups.
+constexpr int BM = 128;  // Tokens per CTA tile, 64 per consumer warpgroup.
 #ifndef TX_NSLOT
 #define TX_NSLOT 8
 #endif
-constexpr int K1_NSLOT = TX_NSLOT;     // weight ring, half-blocks of 16 KB ([64 n][128 k] bf16 as 2 swizzled [64][64] chunks)
-constexpr int K1_SMEM_A = 4 * 16384;   // z tile: 4 k-chunks x [128 tok][64 ch] bf16, 128B-swizzled rows
+constexpr int K1_NSLOT = TX_NSLOT;
+constexpr int K1_SMEM_A = 4 * 16384;  // z tile: 4 chunks of [128 tok][64 ch] bf16, 128B-swizzled.
 constexpr int K1_SMEM_W = K1_NSLOT * 16384;
-constexpr int K1_SMEM_STAGE = 16 * 1024; // per consumer warpgroup: 2 x [32 ch][64 tok] bf16 epilogue transpose buffers (128-B channel rows)
-constexpr int K1_SMEM_GB = 2 * 1024;    // gamma, beta fp32
+constexpr int K1_SMEM_STAGE = 16 * 1024;
+constexpr int K1_SMEM_GB = 2 * 1024;
 constexpr int K1_SMEM_BAR = 256;
-constexpr int K1_SMEM = K1_SMEM_A + K1_SMEM_W + K1_SMEM_STAGE + K1_SMEM_GB + K1_SMEM_BAR;   // 215,296 B with 8 slots
+constexpr int K1_SMEM = K1_SMEM_A + K1_SMEM_W + K1_SMEM_STAGE + K1_SMEM_GB + K1_SMEM_BAR;
 
 #ifndef TX_LB_THREADS
 #define TX_LB_THREADS NTHREADS
 #endif
 
 struct K1Params {
-  CUtensorMap tm_z;      // 3D [C (ch)][N (j)][N (i)] bf16, box [64][BJ][BI], SW128, OOB -> 0
-  CUtensorMap tm_w;      // 2D [C (k)][1024 (n)] bf16 (Wgp block-interleaved), box [64][64], SW128
-  const float* mask;     // [N][N] fp32 or nullptr
-  const float* gamma;    // LN_in weight [C]
-  const float* beta;     // LN_in bias [C]
-  __nv_bfloat16* ab;     // planes [2C][Np][Np] (Np = N allowed: unpadded planes; Np % 8 != 0 takes 2-byte stores)
+  CUtensorMap tm_z;  // z [N][N][C] bf16, box [BI][BJ][64], out-of-bounds reads as zero.
+  CUtensorMap tm_w;
+  const float* mask;
+  const float* gamma;
+  const float* beta;
+  __nv_bfloat16* ab;  // Output planes [2C][Np][Np]. Np may equal N (unpadded).
   int N, Np, tiles_j, num_tiles, vec;
   float eps;
 };
 
-// byte offset inside a tile of 128-byte rows written by TMA with 128B swizzle (16-byte granule index ^= row % 8)
+// Return the byte offset in a tile of 128-byte rows with 128B TMA swizzle.
 TX_DEVI uint32_t swz128(uint32_t row, uint32_t col_byte) {
   return row * 128u + ((((col_byte >> 4) ^ (row & 7u)) << 4) | (col_byte & 15u));
 }
@@ -52,10 +55,9 @@ TX_DEVI float quad_sum(float v) {
   v += __shfl_xor_sync(0xffffffffu, v, 2);
   return v;
 }
-TX_DEVI float sigmoidf_(float g) { return rcpf(1.f + ex2f(-1.4426950408889634f * g)); }
+TX_DEVI float sigmoidf_(float g) { return exact_math::sigmoid(g); }
 
-// LayerNorm over the 256 values of two rows held as an m64k256 A fragment (fa[ks][0|2] = row A, fa[ks][1|3] = row B; k = 16 ks + 2 (lane%4) + {0,1} (+8)),
-// statistics fp32 (mean, then centred variance), affine, repacked to bf16 in place.
+// Apply LayerNorm in place to two rows held in an m64k256 wgmma A fragment.
 TX_DEVI void ln_fragment(uint32_t (&fa)[16][4], const float* sGamma, const float* sBeta, int lane, float eps) {
   float sA_ = 0.f, sB_ = 0.f;
 #pragma unroll
@@ -65,7 +67,7 @@ TX_DEVI void ln_fragment(uint32_t (&fa)[16][4], const float* sGamma, const float
   }
   const float meanA = quad_sum(sA_) * (1.f / C), meanB = quad_sum(sB_) * (1.f / C);
 #pragma unroll
-  for (int ks = 0; ks < 16; ++ks) fence_regs(fa[ks]);   // re-derive the fp32 values in each pass (2 ALU ops) instead of keeping 128 floats live
+  for (int ks = 0; ks < 16; ++ks) fence_regs(fa[ks]);
   float vA = 0.f, vB = 0.f;
 #pragma unroll
   for (int ks = 0; ks < 16; ++ks) {
@@ -84,7 +86,6 @@ TX_DEVI void ln_fragment(uint32_t (&fa)[16][4], const float* sGamma, const float
     const int k0 = 16 * ks + 2 * (lane & 3);
     const float2 g0 = *reinterpret_cast<const float2*>(sGamma + k0), b0 = *reinterpret_cast<const float2*>(sBeta + k0);
     const float2 g1 = *reinterpret_cast<const float2*>(sGamma + k0 + 8), b1 = *reinterpret_cast<const float2*>(sBeta + k0 + 8);
-    // y = (x - mean) * r * g + b = x * (r g) + (b - mean r g)
     fa[ks][0] = pack_bf16(fmaf(bf16lo(fa[ks][0]), rA * g0.x, fmaf(-mrA, g0.x, b0.x)), fmaf(bf16hi(fa[ks][0]), rA * g0.y, fmaf(-mrA, g0.y, b0.y)));
     fa[ks][1] = pack_bf16(fmaf(bf16lo(fa[ks][1]), rB * g0.x, fmaf(-mrB, g0.x, b0.x)), fmaf(bf16hi(fa[ks][1]), rB * g0.y, fmaf(-mrB, g0.y, b0.y)));
     fa[ks][2] = pack_bf16(fmaf(bf16lo(fa[ks][2]), rA * g1.x, fmaf(-mrA, g1.x, b1.x)), fmaf(bf16hi(fa[ks][2]), rA * g1.y, fmaf(-mrA, g1.y, b1.y)));
@@ -93,117 +94,13 @@ TX_DEVI void ln_fragment(uint32_t (&fa)[16][4], const float* sGamma, const float
 }
 
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------
-// LayerNorm in a summation order under which the bf16 output is bit-identical, for the supported shapes, to the LayerNorm outputs of the stock op
-// (cuEquivariance 0.11, bf16 input) -- a numerics reference: the order was found by matching that op's observable bf16 outputs (per-row statistics
-// included) and is stated below on its own terms; nothing here describes that library's implementation:
-//   * the 256 channels are 4 chunks of 64; chunks are accumulated elementwise first: A[c'] = ((x[c'] + x[c'+64]) + x[c'+128]) + x[c'+192];
-//     for the centred squares the accumulation is contracted: acc = d0*d0, then acc = fma(d_k, d_k, acc) for k = 1, 2, 3;
-//   * TREE 0 (LN_in, any N): t_w = ((A[8w] + A[8w+1]) + ... ) + A[8w+7] sequentially (w = 0..7), then a butterfly over
-//     w with xor offsets 4, 2, 1;  TREE 1 (LN_out, plane row length N % 4 == 0): t[c'] = A[c'] + A[c'+32] (c' < 32), then
-//     a butterfly over c' with xor offsets 2, 1, 16, 8, 4;  TREE 2 (LN_out when N % 4 != 0): t_v = ((A[v] + A[v+4]) + A[v+8]) + ...
-//     + A[v+60] sequentially (v = 0..3, 16 terms, stride 4), then S = (t0 + t2) + (t1 + t3);
-//   * mean = S / 256; var = S2 / 256 (centred, two passes); rstd = rsqrt.approx.ftz(var + eps); y = fma((x - mean) * rstd, gamma, beta) -> bf16 (rn).
-// Every fp32 operation below is an explicit round-to-nearest intrinsic so that the compiler cannot re-associate or contract differently.
-// Fragment ownership (q = lane % 4): register m of k-step ks holds channel 16 ks + {2q, 2q+1, 8+2q, 9+2q}[m] for row A (fa[ks][0] lo/hi, fa[ks][2] lo/hi)
-// and row B (fa[ks][1], fa[ks][3]); hence c' mod 16 is fixed per thread and every chunk accumulation is thread-local; TREE 0's sequential runs cross
-// the quad (thread 0 -> 1 -> 2 -> 3, a 3-step shuffle chain per run), TREE 1's butterfly needs lane^1 (channel xor 2) and lane^2 (channel xor 4) only,
-// TREE 2's stride-4 runs alternate between lanes q and q^2 at every term (15 shuffle steps per run, two runs per lane in flight).
-TX_DEVI float rsqrt_approx_ftz_(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
-template <int ROW>   // ROW 0: registers [ks][0],[ks][2]; ROW 1: [ks][1],[ks][3]
-TX_DEVI float frag_val(const uint32_t (&fa)[16][4], int ks, int m) {
-  const uint32_t r = fa[ks][ROW + (m >> 1) * 2];
-  return (m & 1) ? bf16hi(r) : bf16lo(r);
-}
-// S over one row: PASS 0 = plain sum of x, PASS 1 = sum of (x - mean)^2 with the contracted chunk accumulation
-template <int TREE, int ROW, int PASS>
-TX_DEVI float cueq_row_sum(const uint32_t (&fa)[16][4], float mean, int lane) {
-  float A[4][4];
-#pragma unroll
-  for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-    for (int m = 0; m < 4; ++m) {
-      if (PASS == 0) {
-        float acc = frag_val<ROW>(fa, ks4, m);
-        acc = __fadd_rn(acc, frag_val<ROW>(fa, ks4 + 4, m)); acc = __fadd_rn(acc, frag_val<ROW>(fa, ks4 + 8, m)); acc = __fadd_rn(acc, frag_val<ROW>(fa, ks4 + 12, m));
-        A[ks4][m] = acc;
-      } else {
-        float d = __fsub_rn(frag_val<ROW>(fa, ks4, m), mean); float acc = __fmul_rn(d, d);
-        d = __fsub_rn(frag_val<ROW>(fa, ks4 + 4, m), mean); acc = __fmaf_rn(d, d, acc);
-        d = __fsub_rn(frag_val<ROW>(fa, ks4 + 8, m), mean); acc = __fmaf_rn(d, d, acc);
-        d = __fsub_rn(frag_val<ROW>(fa, ks4 + 12, m), mean); acc = __fmaf_rn(d, d, acc);
-        A[ks4][m] = acc;
-      }
-    }
-  }
-  const int q = lane & 3;
-  if (TREE == 0) {
-    // 8 runs (ks4, h): this thread's pair = (A[ks4][2h], A[ks4][2h+1]) at run position q; 3 shuffle steps carry the partial from lane q-1
-    float sr[4][2];
-#pragma unroll
-    for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) sr[ks4][h] = __fadd_rn(A[ks4][2 * h], A[ks4][2 * h + 1]);      // the run's start (used when q == 0)
-    }
-#pragma unroll
-    for (int step = 1; step < 4; ++step) {
-#pragma unroll
-      for (int ks4 = 0; ks4 < 4; ++ks4) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const float in = __shfl_sync(0xffffffffu, sr[ks4][h], (lane - 1) & 31);
-          const float nxt = __fadd_rn(__fadd_rn(in, A[ks4][2 * h]), A[ks4][2 * h + 1]);
-          sr[ks4][h] = (q == step) ? nxt : sr[ks4][h];
-        }
-      }
-    }
-    // lane q == 3 now holds t_w, w = 2 ks4 + h; butterfly over w (offsets 4, 2, 1): ((t0+t4)+(t2+t6)) + ((t1+t5)+(t3+t7))
-    const float S = __fadd_rn(__fadd_rn(__fadd_rn(sr[0][0], sr[2][0]), __fadd_rn(sr[1][0], sr[3][0])),
-                              __fadd_rn(__fadd_rn(sr[0][1], sr[2][1]), __fadd_rn(sr[1][1], sr[3][1])));
-    return __shfl_sync(0xffffffffu, S, lane | 3);
-  } else if (TREE == 1) {
-    // t[c'] = A[c'] + A[c'+32]: c' < 32 <-> ks4 in {0, 1}; c' + 32 <-> ks4 + 2
-    float u[2][4];
-#pragma unroll
-    for (int k2 = 0; k2 < 2; ++k2) {
-#pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        const float t = __fadd_rn(A[k2][m], A[k2 + 2][m]);
-        u[k2][m] = __fadd_rn(t, __shfl_xor_sync(0xffffffffu, t, 1));      // channel xor 2 lives in lane ^ 1, same register slot
-      }
-    }
-    const float v00 = __fadd_rn(u[0][0], u[0][1]), v01 = __fadd_rn(u[0][2], u[0][3]);   // channel xor 1: lo + hi
-    const float v10 = __fadd_rn(u[1][0], u[1][1]), v11 = __fadd_rn(u[1][2], u[1][3]);
-    const float w0 = __fadd_rn(v00, v10), w1 = __fadd_rn(v01, v11);                     // channel xor 16: ks4 0 + 1
-    const float zz = __fadd_rn(w0, w1);                                                   // channel xor 8: register pair 0/1 + 2/3
-    return __fadd_rn(zz, __shfl_xor_sync(0xffffffffu, zz, 2));                           // channel xor 4 lives in lane ^ 2
-  } else {
-    // run v = c' & 3 visits c' = v + 4 j, j = 0..15: term j lives in lane-half (q >> 1) == (j & 1) (register m = 0 / 2 for j % 4 in {0,1} / {2,3} of
-    // k-step ks4 = j >> 2); this lane carries two runs: v = 2 (q & 1) (registers m = 0, 2) and v + 1 (registers m = 1, 3)
-    const int half = q >> 1;
-    float sa = A[0][0], sb = A[0][1];                     // term j = 0 (owned by half 0)
-#pragma unroll
-    for (int j = 1; j < 16; ++j) {
-      const int ks4 = j >> 2, m0 = (j & 2) ? 2 : 0;
-      const float va = __shfl_xor_sync(0xffffffffu, sa, 2), vb = __shfl_xor_sync(0xffffffffu, sb, 2);
-      const float na = __fadd_rn(va, A[ks4][m0]), nb = __fadd_rn(vb, A[ks4][m0 + 1]);
-      const bool mine = half == (j & 1);
-      sa = mine ? na : sa; sb = mine ? nb : sb;
-    }
-    // half 1 lanes now hold t_v (sa) and t_{v+1} (sb) with v = 2 (q & 1): q = 2 -> t0, t1; q = 3 -> t2, t3.  S = (t0 + t2) + (t1 + t3).
-    const float ua = __fadd_rn(sa, __shfl_xor_sync(0xffffffffu, sa, 1)), ub = __fadd_rn(sb, __shfl_xor_sync(0xffffffffu, sb, 1));
-    const float S = __fadd_rn(ua, ub);
-    return __shfl_sync(0xffffffffu, S, lane | 2);        // from a half-1 lane of this quad (lane | 2 has q in {2, 3}; both hold the same S)
-  }
-}
-template <int TREE>
+// LayerNorm by exact_math.cuh, whose bf16 output is bit-identical, for the supported shapes, to the
+// LayerNorm outputs of the stock op (cuEquivariance 0.11, bf16 input).
+template <exact_math::Norm NORM, int CASE>
 TX_DEVI void ln_cueq(uint32_t (&fa)[16][4], const float* sGamma, const float* sBeta, int lane, float eps) {
-  const float meanA = __fmul_rn(cueq_row_sum<TREE, 0, 0>(fa, 0.f, lane), 1.f / C);
-  const float meanB = __fmul_rn(cueq_row_sum<TREE, 1, 0>(fa, 0.f, lane), 1.f / C);
-#pragma unroll
-  for (int ks = 0; ks < 16; ++ks) fence_regs(fa[ks]);
-  const float rA = rsqrt_approx_ftz_(__fadd_rn(__fmul_rn(cueq_row_sum<TREE, 0, 1>(fa, meanA, lane), 1.f / C), eps));
-  const float rB = rsqrt_approx_ftz_(__fadd_rn(__fmul_rn(cueq_row_sum<TREE, 1, 1>(fa, meanB, lane), 1.f / C), eps));
+  using Row = exact_math::Row<NORM, C, CASE>;
+  Row lnA, lnB;
+  Row::from_fragment(fa, lane, eps, lnA, lnB);
 #pragma unroll
   for (int ks = 0; ks < 16; ++ks) fence_regs(fa[ks]);
 #pragma unroll
@@ -211,18 +108,14 @@ TX_DEVI void ln_cueq(uint32_t (&fa)[16][4], const float* sGamma, const float* sB
     const int k0 = 16 * ks + 2 * (lane & 3);
     const float2 g0 = *reinterpret_cast<const float2*>(sGamma + k0), b0 = *reinterpret_cast<const float2*>(sBeta + k0);
     const float2 g1 = *reinterpret_cast<const float2*>(sGamma + k0 + 8), b1 = *reinterpret_cast<const float2*>(sBeta + k0 + 8);
-#define TX_LNY(x, mean, r, g, b) __fmaf_rn(__fmul_rn(__fsub_rn((x), (mean)), (r)), (g), (b))
-    fa[ks][0] = pack_bf16(TX_LNY(bf16lo(fa[ks][0]), meanA, rA, g0.x, b0.x), TX_LNY(bf16hi(fa[ks][0]), meanA, rA, g0.y, b0.y));
-    fa[ks][1] = pack_bf16(TX_LNY(bf16lo(fa[ks][1]), meanB, rB, g0.x, b0.x), TX_LNY(bf16hi(fa[ks][1]), meanB, rB, g0.y, b0.y));
-    fa[ks][2] = pack_bf16(TX_LNY(bf16lo(fa[ks][2]), meanA, rA, g1.x, b1.x), TX_LNY(bf16hi(fa[ks][2]), meanA, rA, g1.y, b1.y));
-    fa[ks][3] = pack_bf16(TX_LNY(bf16lo(fa[ks][3]), meanB, rB, g1.x, b1.x), TX_LNY(bf16hi(fa[ks][3]), meanB, rB, g1.y, b1.y));
-#undef TX_LNY
+    fa[ks][0] = pack_bf16(lnA.apply(bf16lo(fa[ks][0]), g0.x, b0.x), lnA.apply(bf16hi(fa[ks][0]), g0.y, b0.y));
+    fa[ks][1] = pack_bf16(lnB.apply(bf16lo(fa[ks][1]), g0.x, b0.x), lnB.apply(bf16hi(fa[ks][1]), g0.y, b0.y));
+    fa[ks][2] = pack_bf16(lnA.apply(bf16lo(fa[ks][2]), g1.x, b1.x), lnA.apply(bf16hi(fa[ks][2]), g1.y, b1.y));
+    fa[ks][3] = pack_bf16(lnB.apply(bf16lo(fa[ks][3]), g1.x, b1.x), lnB.apply(bf16hi(fa[ks][3]), g1.y, b1.y));
   }
 }
 
-// ============================================================================================================ K1
-// 8 bf16 (one 16-byte granule in registers) -> global, first n elements only, as predicated 2-byte stores in ONE asm block (no lane-divergent branches):
-// unpadded planes whose row length is not a multiple of 8.
+// Store the first n of 8 bf16 values with predicated 2-byte stores.
 TX_DEVI void stg_ragged(__nv_bfloat16* p, uint4 v, int n) {
   asm volatile(
     "{\n"
@@ -247,12 +140,11 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
   uint64_t* bars = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sGamma) + K1_SMEM_GB);
   uint64_t* barA_full = bars + 0;
   uint64_t* barA_empty = bars + 1;
-  uint64_t* barW_full = bars + 2;               // [K1_NSLOT]
-  uint64_t* barW_empty = bars + 2 + K1_NSLOT;   // [K1_NSLOT]
+  uint64_t* barW_full = bars + 2;
+  uint64_t* barW_empty = bars + 2 + K1_NSLOT;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wg = warp >> 2;
-  // tile schedule: CTA (cluster c, rank r) serves tiles first + r + it * gridDim.x, it < n_iter; both CTAs of a cluster run the same n_iter
-  // (they consume one multicast weight stream); a rank-1 iteration past the last tile is a phantom (loads clamped, nothing stored).
+  // Both CTAs of a cluster run the same n_iter since they share the multicast weights. Extra iterations store nothing.
   const uint32_t rank = (CL > 1) ? cluster_ctarank() : 0u;
   const int first = (int)blockIdx.x - (int)rank;
   const int n_iter = (p.num_tiles - first + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -270,9 +162,8 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
   if (CL > 1) cluster_sync(); else __syncthreads();
 
   if (wg == 0) {
-    // ------------------------------------------------------------------ producer warpgroup
     setmaxnreg_dec<40>();
-    if (warp == 0 && lane == 0) {                       // z tiles: one 64 KB load per tile, issued as soon as the consumers have pulled the previous tile into registers
+    if (warp == 0 && lane == 0) {
       for (int it = 0; it < n_iter; ++it) {
         int tile = first + (int)rank + it * (int)gridDim.x; if (tile >= p.num_tiles) tile = p.num_tiles - 1;
         if (it > 0) mbar_wait(barA_empty, (it - 1) & 1);
@@ -281,21 +172,21 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
 #pragma unroll
         for (int kc = 0; kc < 4; ++kc) tma_load_3d(sA + kc * 16384, &p.tm_z, barA_full, kc * 64, j0, i0);
       }
-    } else if (warp == 1 && lane == 0) {                // weight ring: 32 half-blocks per tile, identical sequence every tile (L2-resident after the first)
+    } else if (warp == 1 && lane == 0) {
       const uint32_t n_w = (uint32_t)n_iter * 32u;
 #if defined(TX_CL_NOMC) || defined(TX_GATE_ONLY)
       constexpr bool MCP = false;
 #else
       constexpr bool MCP = (CL > 1);
 #endif
-      if (rank == 0 || !MCP) {                          // the issuing CTA: waits until every consumer warp of the cluster released the slot, registers the bytes on
-        uint32_t full_remote[CL > 1 ? CL : 1];          // every CTA's full barrier (remote arrive.expect_tx), then multicasts the half-block into all CTAs at once
+      if (rank == 0 || !MCP) {
+        uint32_t full_remote[CL > 1 ? CL : 1];
         for (int r = 1; r < CL; ++r) full_remote[r] = mapa_shared(smem_u32(barW_full), (uint32_t)r);
         for (uint32_t w_iter = 0; w_iter < n_w; ++w_iter) {
           const int s = w_iter % K1_NSLOT; const uint32_t u = w_iter / K1_NSLOT;
           if (u > 0) mbar_wait(barW_empty + s, (u - 1) & 1);
 #ifdef TX_FAKE_W
-          if (w_iter >= (uint32_t)K1_NSLOT) { mbar_arrive(barW_full + s); continue; }   // diagnostic only
+          if (w_iter >= (uint32_t)K1_NSLOT) { mbar_arrive(barW_full + s); continue; }
 #endif
           mbar_arrive_expect_tx(barW_full + s, 16384);
           const int hb = w_iter & 31, b = hb >> 1, h = hb & 1;
@@ -311,55 +202,51 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
       }
     }
     __syncwarp();
-    if (CL > 1) cluster_sync();                         // keep this CTA's smem/barriers alive until the partner is done with them
+    if (CL > 1) cluster_sync();  // Keep this CTA's smem and barriers alive until the partner CTA is done.
     return;
   }
 
-  // ------------------------------------------------------------------ consumer warpgroups
   setmaxnreg_inc<232>();
 #ifdef TX_CL_NOMC
   constexpr bool MC = false;
 #else
   constexpr bool MC = (CL > 1);
 #endif
-  const uint32_t w_empty_base = MC ? mapa_shared(smem_u32(barW_empty), 0) : smem_u32(barW_empty);   // slot releases go to the issuing CTA
-  const int cw = wg - 1;                 // 0 / 1 : token rows [64 cw, 64 cw + 64) of the tile
-  const int wiw = warp & 3;              // warp within warpgroup: rows 16*wiw.. of the m64 tile
+  // With multicast, rank 0 loads the weights, so release slots on its empty barriers.
+  const uint32_t w_empty_base = MC ? mapa_shared(smem_u32(barW_empty), 0) : smem_u32(barW_empty);
+  const int cw = wg - 1;
+  const int wiw = warp & 3;
   const int mat = lane >> 3, r8 = lane & 7;
   const uint32_t sA_u = smem_u32(sA), sW_u = smem_u32(sW);
-  const uint32_t stage_u = smem_u32(sStage) + (uint32_t)(cw * 8192);   // this warpgroup's 2 x 4 KB staging buffers [32 ch][64 tok]
+  const uint32_t stage_u = smem_u32(sStage) + (uint32_t)(cw * 8192);
   const size_t plane = (size_t)p.Np * (size_t)p.Np;
-  const int rho0 = 64 * cw + 16 * wiw;                  // first of this warp's 16 token rows (tile-relative)
-  const int rowA = rho0 + (lane >> 2), rowB = rowA + 8;  // this thread's accumulator rows
-  // stmatrix role: lane -> (matrix idx, row rr): channel ch = 16 hq + 8 (idx>>1) + rr; token granule tg = 2 wiw + (idx&1) (8 tokens each), stored at tg ^ (ch & 7)
+  const int rho0 = 64 * cw + 16 * wiw;
+  const int rowA = rho0 + (lane >> 2), rowB = rowA + 8;
   const int idx = lane >> 3, rr = lane & 7;
-  const int chq = 8 * (idx >> 1) + rr;                  // channel within the block for hq = 0 (+16 for hq = 1); (chq+16)&7 == chq&7
+  const int chq = 8 * (idx >> 1) + rr;
   const uint32_t sts_off0 = (uint32_t)chq * 128 + (uint32_t)(((2 * wiw + (idx & 1)) ^ (chq & 7)) * 16);
   const uint32_t sts_off1 = sts_off0 + 16 * 128;
-  // store role: warp wiw stores channels 8 wiw .. 8 wiw + 7 of the block; instruction e (0,1): lanes 8k..8k+7 -> channel 8 wiw + 4 e + k, granule lane%8
-  const int st_ch0 = 8 * wiw + (lane >> 3), st_g = lane & 7;            // channel (e = 0), token granule (8 tokens = 16 B)
+  const int st_ch0 = 8 * wiw + (lane >> 3), st_g = lane & 7;
   const uint32_t ld_off0 = (uint32_t)st_ch0 * 128 + (uint32_t)((st_g ^ (st_ch0 & 7)) * 16);
   const uint32_t ld_off1 = (uint32_t)(st_ch0 + 4) * 128 + (uint32_t)((st_g ^ ((st_ch0 + 4) & 7)) * 16);
-  const int bar_id = 1 + cw;                            // named barrier of this warpgroup
+  const int bar_id = 1 + cw;
   uint32_t w_iter = 0;
 
   for (int t_local = 0; t_local < n_iter; ++t_local) {
     int tile = first + (int)rank + t_local * (int)gridDim.x;
     const bool phantom = tile >= p.num_tiles; if (phantom) tile = p.num_tiles - 1;
     const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
-    // ---- this thread's two rows: validity + mask; this lane's two store runs: pointers + predicates
     const int iA = i0 + rowA / BJ, jA = j0 + rowA % BJ, iB = i0 + rowB / BJ, jB = j0 + rowB % BJ;
     const bool vA = (iA < p.N) && (jA < p.N), vB = (iB < p.N) && (jB < p.N);
     float mA = vA ? 1.f : 0.f, mB = vB ? 1.f : 0.f;
     if (HAS_MASK) { if (vA) mA = __ldg(p.mask + (size_t)iA * p.N + jA); if (vB) mB = __ldg(p.mask + (size_t)iB * p.N + jB); }
-    const int rho_g = 64 * cw + 8 * st_g;                                  // first token of this lane's store granule
+    const int rho_g = 64 * cw + 8 * st_g;
     const int is_ = i0 + rho_g / BJ, js_ = j0 + rho_g % BJ;
     const bool st_ok = (is_ < p.Np) && (js_ < p.Np) && !phantom;
-    const int st_n = min(8, p.Np - js_);                                                 // valid tokens of this lane's 8-token granule (ragged planes)
-    __nv_bfloat16* gp0 = p.ab + (size_t)st_ch0 * plane + (size_t)is_ * p.Np + js_;   // + 32 b * plane per block; + 4 * plane for e = 1
+    const int st_n = min(8, p.Np - js_);
+    __nv_bfloat16* gp0 = p.ab + (size_t)st_ch0 * plane + (size_t)is_ * p.Np + js_;
     const size_t blk_stride = 32 * plane, e_stride = 4 * plane;
 
-    // ---- A fragments: ldmatrix from the swizzled z tile, then LayerNorm in registers
     mbar_wait(barA_full, t_local & 1);
     uint32_t fa[16][4];
     {
@@ -370,16 +257,13 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
         ldsm_x4(fa[ks], sA_u + kc * 16384 + swz128(row, kin * 2));
       }
     }
-    // WAR across proxies: the ldmatrix reads above go through the generic proxy, the producer's refill of sA is an async-proxy (TMA) write.  The
-    // mbarrier release alone does not order the two; fence.proxy.async does (without it the refill can overtake in-flight reads: observed as
-    // run-to-run differences whenever the consumer path between this point and the first MMA is short).
+    // The mbarrier alone does not order these generic-proxy reads before the TMA refill of sA.
     fence_proxy_async();
     __syncwarp();
-    if (lane == 0) mbar_arrive(barA_empty);              // the producer may refill sA with the next tile now
-    if (LNM == 1) ln_fragment(fa, sGamma, sBeta, lane, p.eps);        // LNM 0: the tile already holds LayerNorm output
-    else if (LNM == 2) ln_cueq<0>(fa, sGamma, sBeta, lane, p.eps);   // the stock-matching summation order (bitwise class)
+    if (lane == 0) mbar_arrive(barA_empty);
+    if (LNM == 1) ln_fragment(fa, sGamma, sBeta, lane, p.eps);
+    else if (LNM == 2) ln_cueq<NORM_IN, 0>(fa, sGamma, sBeta, lane, p.eps);   // the stock-matching summation order (bitwise class)
 
-    // ---- 16 weight blocks of 32 channels (n64 = gate | proj); MMAs of block b+1 are issued before the epilogue of block b
     float acc0[32], acc1[32];
     auto issue_block = [&](float (&ac)[32], uint32_t wi) {
       const int s0 = wi % K1_NSLOT, s1 = (wi + 1) % K1_NSLOT;
@@ -424,7 +308,7 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
 #endif
       }
 #ifdef TX_SKIP_EPI
-      if (ac[0] == 12345.f && lane == 99) stg32(gp0, 0);   // keep the accumulators alive
+      if (ac[0] == 12345.f && lane == 99) stg32(gp0, 0);
       return;
 #endif
       uint32_t pk[4][2];
@@ -447,19 +331,20 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
         if (st_ok && lane == 99) { stg128(gp0 + bo, v0); stg128(gp0 + bo + e_stride, v1); } }
       return;
 #endif
-      const uint32_t sbuf = stage_u + (uint32_t)((b & 1) * 4096);            // double-buffered: one warpgroup barrier per block
+      // The staging buffer is double-buffered, so one warpgroup barrier per channel block is enough.
+      const uint32_t sbuf = stage_u + (uint32_t)((b & 1) * 4096);
 #if defined(TX_EPI_KEEPALIVE)
       keep ^= pk[0][0] ^ pk[0][1] ^ pk[1][0] ^ pk[1][1] ^ pk[2][0] ^ pk[2][1] ^ pk[3][0] ^ pk[3][1];
       if (b == 15) sts32(sbuf + lane * 4 + wiw * 128, keep);
 #elif defined(TX_EPI_STS32)
-      // plain 32-bit shared stores of the same fragment (token-major rows: [64 tok][32 ch] bf16, row = 64 B) - layout differs, timing only
+      // For timing only. This layout gives wrong results.
       sts32(sbuf + rowA * 64 + (2 * (lane & 3)) * 2 + 0 * 16, pk[0][0]); sts32(sbuf + rowB * 64 + (2 * (lane & 3)) * 2 + 0 * 16, pk[0][1]);
       sts32(sbuf + rowA * 64 + (2 * (lane & 3)) * 2 + 1 * 16, pk[1][0]); sts32(sbuf + rowB * 64 + (2 * (lane & 3)) * 2 + 1 * 16, pk[1][1]);
       sts32(sbuf + rowA * 64 + (2 * (lane & 3)) * 2 + 2 * 16, pk[2][0]); sts32(sbuf + rowB * 64 + (2 * (lane & 3)) * 2 + 2 * 16, pk[2][1]);
       sts32(sbuf + rowA * 64 + (2 * (lane & 3)) * 2 + 3 * 16, pk[3][0]); sts32(sbuf + rowB * 64 + (2 * (lane & 3)) * 2 + 3 * 16, pk[3][1]);
 #elif !defined(TX_EPI_NOSTSM)
-      stsm_x4_t(sbuf + sts_off0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);      // channels 0..15 of the block
-      stsm_x4_t(sbuf + sts_off1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);      // channels 16..31
+      stsm_x4_t(sbuf + sts_off0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
+      stsm_x4_t(sbuf + sts_off1, pk[2][0], pk[2][1], pk[3][0], pk[3][1]);
 #endif
 #ifndef TX_EPI_NOBAR
       named_bar_sync(bar_id, 128);
@@ -475,7 +360,8 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
 #else
       if (st_ok) {
         if (p.vec) { stg128(gp0 + bo, v0); stg128(gp0 + bo + e_stride, v1); }
-        else { stg_ragged(gp0 + bo, v0, st_n); stg_ragged(gp0 + bo + e_stride, v1, st_n); }   // unpadded planes with N % 8 != 0: element stores, j < N
+        // Unpadded planes with N % 8 != 0 need element stores.
+        else { stg_ragged(gp0 + bo, v0, st_n); stg_ragged(gp0 + bo + e_stride, v1, st_n); }
       }
 #endif
     };
@@ -490,8 +376,7 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k1_kernel(const __grid_const
       else { wgmma_wait<0>(); }
       epilogue(acc1, b + 1, w_iter + 2);
     }
-    // the A fragments are read ASYNCHRONOUSLY by every block's wgmma: keep their registers allocated (unused by epilogue temporaries) until the last
-    // group of this tile has retired (wgmma_wait<0> above) — an explicit use here pins the live range for the register allocator.
+    // wgmma reads the A fragments asynchronously, so keep them live until the last group retires.
 #pragma unroll
     for (int ks = 0; ks < 16; ++ks) fence_regs(fa[ks]);
   }
@@ -516,13 +401,7 @@ void k1_launch(const K1Params& p, bool has_mask, int grid, cudaStream_t st) {
 }
 
 
-// ============================================================================================================ K3
-// out[t, :] = z[t, :] + bf16( sigmoid(LN_in(z)[t] . Wgo^T) * (LN_out(x[:, t]) . Wz^T) ), t over the N x N tokens, 256 output channels.
-// Tile = BI x BJ = 128 tokens (WG cw serves 64 consecutive tokens of row i0 + (64 cw)/BJ).  Per tile: the x tile (2 x 32 KB boxes [64 tok][256 ch],
-// MN-major A operand via ldmatrix.trans) is pulled into registers first and released at once (the next tile's x load overlaps everything else);
-// the z tile arrives as 4 channel chunks of 16 KB with their own barriers: all 4 feed the gate operand (ldmatrix), and chunk b is released after
-// output block b has taken its residual from it — so the producer refills chunk b with the next tile's z while blocks b+1.. still run.
-// Weights: ring of 16 KB half-blocks in the order (Wgo_b h0, h1, Wz_b h0, h1) for b = 0..3 (64 output channels each).
+// K3: out = z + bf16(sigmoid(LN_in(z) . Wgo^T) * (LN_out(x) . Wz^T)) over N x N tokens.
 #ifndef TX_K3_VEC_UNROLL
 #define TX_K3_VEC_UNROLL 4
 #endif
@@ -531,25 +410,23 @@ constexpr int K3_NSLOT = 4;
 constexpr int K3_SMEM_Z = 4 * 16384;
 constexpr int K3_SMEM_X = 2 * 32768;
 constexpr int K3_SMEM_W = K3_NSLOT * 16384;
-constexpr int K3_SMEM_STAGE = 16 * 1024;      // per WG one [64 tok][64 ch] bf16 buffer (8 KB, 128-B rows, swizzled)
-constexpr int K3_SMEM_GB = 4 * 1024;          // LN_in gamma/beta, LN_out gamma/beta
+constexpr int K3_SMEM_STAGE = 16 * 1024;
+constexpr int K3_SMEM_GB = 4 * 1024;
 constexpr int K3_SMEM_BAR = 256;
-constexpr int K3_SMEM = K3_SMEM_Z + K3_SMEM_X + K3_SMEM_W + K3_SMEM_STAGE + K3_SMEM_GB + K3_SMEM_BAR;   // 217,344 B
+constexpr int K3_SMEM = K3_SMEM_Z + K3_SMEM_X + K3_SMEM_W + K3_SMEM_STAGE + K3_SMEM_GB + K3_SMEM_BAR;
 
 struct K3Params {
-  CUtensorMap tm_z;      // 3D [C][N (j)][N (i)] bf16, box [64][BJ][BI]
-  CUtensorMap tm_x;      // 3D [Np (j)][Np (i)][C (ch)] bf16 (the contraction planes), box [64][1][256]
-  CUtensorMap tm_w;      // 2D [C (k)][512 (n)] bf16: rows 0..255 = Wgo (linear_g), 256..511 = Wz (linear_z); box [64][64]
+  CUtensorMap tm_z;
+  CUtensorMap tm_x;
+  CUtensorMap tm_w;  // Rows 0..255 = Wgo (linear_g), 256..511 = Wz (linear_z).
   const float* gamma_in; const float* beta_in; const float* gamma_out; const float* beta_out;
-  const __nv_bfloat16* zres;   // XIO: residual source z [N][N][C] (read from global); unused otherwise
-  __nv_bfloat16* out;          // [N][N][C]
+  const __nv_bfloat16* zres;  // Residual z [N][N][C], used only with XIO.
+  __nv_bfloat16* out;
   int N, Np, tiles_j, num_tiles, residual;
   float eps;
 };
 
-// XIO = true (exact-tier path): both A operands arrive as LayerNorm OUTPUT tiles, K-major [tok][256]: tm_z carries the gate source (LN_in output) into sZ,
-// tm_x (built like tm_z) carries the projection source (LN_out output, token-major) into sX as 4 channel chunks; no LayerNorm inside; the residual z
-// granule is read from global (p.zres); the sZ chunks are released as soon as their fragments are in registers.
+// XIO: both A operands are precomputed LayerNorm outputs, and the residual is read from global memory.
 template <int BI, int BJ, bool XIO, int LNM>
 __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_constant__ K3Params p) {
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -560,8 +437,8 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
   float* sGin = reinterpret_cast<float*>(sStage + K3_SMEM_STAGE);
   float* sBin = sGin + C; float* sGout = sBin + C; float* sBout = sGout + C;
   uint64_t* bars = reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(sGin) + K3_SMEM_GB);
-  uint64_t* barZ_full = bars + 0;             // [4] per channel chunk
-  uint64_t* barZ_empty = bars + 4;            // [4]
+  uint64_t* barZ_full = bars + 0;
+  uint64_t* barZ_empty = bars + 4;
   uint64_t* barX_full = bars + 8; uint64_t* barX_empty = bars + 9;
   uint64_t* barW_full = bars + 10; uint64_t* barW_empty = bars + 10 + K3_NSLOT;
 
@@ -586,10 +463,10 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
         mbar_arrive_expect_tx(barX_full, K3_SMEM_X);
         if (XIO) {
 #pragma unroll
-          for (int kc = 0; kc < 4; ++kc) tma_load_3d(sX + kc * 16384, &p.tm_x, barX_full, kc * 64, j0, i0);   // token-major LN_out output, 4 channel chunks
+          for (int kc = 0; kc < 4; ++kc) tma_load_3d(sX + kc * 16384, &p.tm_x, barX_full, kc * 64, j0, i0);
         } else {
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {                  // sub-tile h = tokens 64h..64h+63 of the tile
+          for (int h = 0; h < 2; ++h) {
             const int ih = i0 + (64 * h) / BJ, jh = j0 + (64 * h) % BJ;
             tma_load_3d(sX + h * 32768, &p.tm_x, barX_full, jh, ih, 0);
           }
@@ -603,7 +480,7 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
     } else if (warp == 1 && lane == 0) {
       uint32_t w_iter = 0;
       for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x) {
-        for (int hb = 0; hb < 16; ++hb, ++w_iter) {       // (b, which, h): rows 64 b + 256 which, k chunks 2h, 2h+1
+        for (int hb = 0; hb < 16; ++hb, ++w_iter) {
           const int s = w_iter % K3_NSLOT; const uint32_t u = w_iter / K3_NSLOT;
           if (u > 0) mbar_wait(barW_empty + s, (u - 1) & 1);
           mbar_arrive_expect_tx(barW_full + s, 16384);
@@ -620,11 +497,9 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
   const int cw = wg - 1, wiw = warp & 3, mat = lane >> 3, r8 = lane & 7;
   const uint32_t sZ_u = smem_u32(sZ), sX_u = smem_u32(sX) + (uint32_t)(cw * 32768), sXk_u = smem_u32(sX), sW_u = smem_u32(sW);
   const uint32_t stage_u = smem_u32(sStage) + (uint32_t)(cw * 8192);
-  const int rho0 = 64 * cw + 16 * wiw;                   // tile-relative first row of this warp
-  // stmatrix (non-trans) role: WG-relative token row = 16 wiw + 8 (idx & 1) + rr, channel granule = 2 qp + (idx >> 1)
+  const int rho0 = 64 * cw + 16 * wiw;
   const int idx = lane >> 3, rr = lane & 7;
   const int st_row = 16 * wiw + 8 * (idx & 1) + rr;
-  // vector pass role: row group of 4 rows per instruction: row = 16 wiw + 4 it + lane/8, granule lane%8
   const int vg = lane & 7, vr = lane >> 3;
   const int bar_id = 1 + cw;
   uint32_t w_iter = 0;
@@ -632,12 +507,11 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
 
   for (int tile = blockIdx.x; tile < p.num_tiles; tile += gridDim.x, ++t_local) {
     const int i0 = (tile / p.tiles_j) * BI, j0 = (tile % p.tiles_j) * BJ;
-    const int iw = i0 + (64 * cw) / BJ, jw = j0 + (64 * cw) % BJ;     // this WG's 64 tokens: row iw, columns jw .. jw+63
+    const int iw = i0 + (64 * cw) / BJ, jw = j0 + (64 * cw) % BJ;
 
-    // ---- projection operand first (its buffer was refilled during the previous tile): LN_out(x), x tile [256 ch rows][64 tok] -> ldmatrix.trans
     uint32_t fx[16][4];
     mbar_wait(barX_full, t_local & 1);
-    if (XIO) {                                           // K-major tile (LN_out output, token rows): same fragment walk as the gate operand
+    if (XIO) {
       const int row = rho0 + r8 + ((mat & 1) ? 8 : 0);
 #pragma unroll
       for (int kc = 0; kc < 4; ++kc) {
@@ -655,11 +529,10 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
         ldsm_x4_t(fx[ks], sX_u + swz128(krow, tokc * 2));
       }
     }
-    fence_proxy_async();                                  // generic-proxy reads of sX before the async-proxy refill (see K1)
+    fence_proxy_async();  // Order the sX reads before the TMA refill, as in K1.
     __syncwarp();
     if (lane == 0) mbar_arrive(barX_empty);
-    if (!XIO) { if (LNM == 2) ln_cueq<1>(fx, sGout, sBout, lane, p.eps); else if (LNM == 3) ln_cueq<2>(fx, sGout, sBout, lane, p.eps); else ln_fragment(fx, sGout, sBout, lane, p.eps); }
-    // ---- gate operand: LN_in(z), chunk by chunk as they land
+    if (!XIO) { if (LNM == 2) ln_cueq<NORM_OUT, 0>(fx, sGout, sBout, lane, p.eps); else if (LNM == 3) ln_cueq<NORM_OUT, 1>(fx, sGout, sBout, lane, p.eps); else ln_fragment(fx, sGout, sBout, lane, p.eps); }
     uint32_t fz[16][4];
     {
       const int row = rho0 + r8 + ((mat & 1) ? 8 : 0);
@@ -673,12 +546,12 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
         }
       }
     }
-    if (XIO) {                                           // the gate tile is fully in registers: release all four chunks now (the producer refills them with the next tile)
+    if (XIO) {
       fence_proxy_async();
       __syncwarp();
       if (lane == 0) { for (int kc = 0; kc < 4; ++kc) mbar_arrive(barZ_empty + kc); }
     } else {
-      if (LNM >= 2) ln_cueq<0>(fz, sGin, sBin, lane, p.eps); else ln_fragment(fz, sGin, sBin, lane, p.eps);
+      if (LNM >= 2) ln_cueq<NORM_IN, 0>(fz, sGin, sBin, lane, p.eps); else ln_fragment(fz, sGin, sBin, lane, p.eps);
     }
 
 #pragma unroll 1
@@ -743,9 +616,8 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
       fence_regs(accp);
       __syncwarp();
       if (lane == 0) { mbar_arrive(barW_empty + s2); mbar_arrive(barW_empty + s3); }
-      // ---- epilogue: o = bf16(sigmoid(g) * p) staged as [64 tok][64 ch] (128-B rows, granule ^= row & 7); then out = bf16(z + o) per 16-B granule,
-      //      residual granule from the z tile's chunk b in smem; 128-B coalesced global rows.
-      if (b > 0) named_bar_sync(bar_id, 128);           // the previous block's vector pass has drained the staging buffer
+      // Wait until the previous block's output has been read from the staging buffer.
+      if (b > 0) named_bar_sync(bar_id, 128);
 #pragma unroll
       for (int qp = 0; qp < 4; ++qp) {
         uint32_t r[4];
@@ -762,15 +634,15 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
       named_bar_sync(bar_id, 128);
 #pragma unroll (kK3VecUnroll)
       for (int it = 0; it < 4; ++it) {
-        const int row = 16 * wiw + 4 * it + vr;          // WG-relative token row 0..63
-        const int trow = 64 * cw + row;                  // tile-relative row (z tile row)
+        const int row = 16 * wiw + 4 * it + vr;
+        const int trow = 64 * cw + row;
         const int j = jw + row;
         const uint4 ov = lds128(stage_u + row * 128 + ((vg ^ (row & 7)) * 16));
         uint4 zv = make_uint4(0u, 0u, 0u, 0u);
         if (!XIO && p.residual) zv = lds128(sZ_u + b * 16384 + swz128(trow, vg * 16));
         if (iw < p.N && j < p.N) {
           const size_t off = ((size_t)iw * p.N + j) * C + 64 * b + 8 * vg;
-          if (XIO && p.residual) zv = *reinterpret_cast<const uint4*>(p.zres + off);   // L2-hot: K1's input
+          if (XIO && p.residual) zv = *reinterpret_cast<const uint4*>(p.zres + off);
           uint4 w4;
           w4.x = pack_bf16(bf16lo(zv.x) + bf16lo(ov.x), bf16hi(zv.x) + bf16hi(ov.x));
           w4.y = pack_bf16(bf16lo(zv.y) + bf16lo(ov.y), bf16hi(zv.y) + bf16hi(ov.y));
@@ -783,9 +655,9 @@ __global__ void __launch_bounds__(TX_LB_THREADS, 1) k3_kernel(const __grid_const
         }
       }
       if (!XIO) {
-        fence_proxy_async();                             // the residual granules were read from chunk b through the generic proxy
+        fence_proxy_async();  // Order the residual reads from chunk b before its TMA refill.
         __syncwarp();
-        if (lane == 0) mbar_arrive(barZ_empty + b);     // this warp is done with z chunk b (gate operand pulled earlier, residual read now)
+        if (lane == 0) mbar_arrive(barZ_empty + b);
       }
     }
   }
@@ -801,8 +673,9 @@ void k3_launch(const K3Params& p, int grid, cudaStream_t st) {
 
 }  // namespace
 
-// z: [N, N, 256] bf16 contiguous; mask: [N, N] fp32 or empty; gamma/beta fp32 [256]; wgp: [1024, 256] bf16 (block-interleaved gate|proj rows);
-// ab: [512, Np, Np] bf16 (written entirely, pads = 0). tile (BI, BJ): 0 -> (2,64), 1 -> (1,128), 2 -> (4,32); BJ >= 32 keeps each lane's 8-token store granule inside one row
+// Run K1 into ab [512, Np, Np] bf16, with padding zeroed.
+//
+// wgp [1024, 256] holds interleaved gate and projection blocks.
 void k1_forward(torch::Tensor z, c10::optional<torch::Tensor> mask, torch::Tensor gamma, torch::Tensor beta, torch::Tensor wgp, torch::Tensor ab,
                 double eps, int64_t tile, int64_t grid_limit, int64_t cluster, int64_t do_ln) {
   TORCH_CHECK(z.is_cuda() && z.dtype() == torch::kBFloat16 && z.dim() == 3 && z.size(2) == C && z.size(0) == z.size(1) && z.is_contiguous(), "z must be [N,N,256] bf16 contiguous");
@@ -826,7 +699,7 @@ void k1_forward(torch::Tensor z, c10::optional<torch::Tensor> mask, torch::Tenso
   p.mask = has_mask ? mask->data_ptr<float>() : nullptr;
   p.gamma = gamma.data_ptr<float>(); p.beta = beta.data_ptr<float>();
   p.ab = reinterpret_cast<__nv_bfloat16*>(ab.data_ptr());
-  p.N = N; p.Np = Np; p.eps = (float)eps; p.vec = (Np % 8 == 0 && do_ln != 2) ? 1 : 0;   // do_ln == 2: diagnostic, element stores on any shape
+  p.N = N; p.Np = Np; p.eps = (float)eps; p.vec = (Np % 8 == 0 && do_ln != 2) ? 1 : 0;
   const int tiles_i = (Np + BI - 1) / BI; p.tiles_j = (Np + BJ - 1) / BJ; p.num_tiles = tiles_i * p.tiles_j;
   const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   int cap = sms; if (grid_limit > 0) cap = std::min(cap, (int)grid_limit);
@@ -851,7 +724,9 @@ void k1_forward(torch::Tensor z, c10::optional<torch::Tensor> mask, torch::Tenso
   }
 }
 
-// x: [256, Np, Np] bf16 (contraction result planes); z: [N, N, 256] bf16; wgz: [512, 256] bf16 = cat(linear_g.weight, linear_z.weight); out: [N, N, 256] bf16.
+// Compute K3 from z [N, N, 256] and the contraction result x [256, Np, Np].
+//
+// wgz is cat(linear_g.weight, linear_z.weight) as [512, 256] bf16.
 void k3_forward(torch::Tensor x, torch::Tensor z, torch::Tensor gamma_out, torch::Tensor beta_out, torch::Tensor gamma_in, torch::Tensor beta_in,
                 torch::Tensor wgz, torch::Tensor out, double eps, int64_t residual, int64_t tile, int64_t grid_limit, int64_t lnmode) {
   TORCH_CHECK(z.is_cuda() && z.dtype() == torch::kBFloat16 && z.dim() == 3 && z.size(2) == C && z.size(0) == z.size(1) && z.is_contiguous(), "z must be [N,N,256] bf16 contiguous");
@@ -887,8 +762,7 @@ void k3_forward(torch::Tensor x, torch::Tensor z, torch::Tensor gamma_out, torch
 }
 
 
-// Exact-tier epilogue: xg [N,N,256] bf16 = LayerNorm_in output (gate source), xp [N,N,256] bf16 = LayerNorm_out output in token-major layout (projection
-// source), zres [N,N,256] bf16 = the module input (residual), wgz [512,256] bf16; out [N,N,256] = zres + bf16(sigmoid(xg Wg^T) * (xp Wz^T)) (residual) or the update.
+// Compute K3 from precomputed LayerNorm outputs xg and xp, optionally adding residual zres.
 void k3x_forward(torch::Tensor xg, torch::Tensor xp, torch::Tensor zres, torch::Tensor wgz, torch::Tensor out, int64_t residual, int64_t tile, int64_t grid_limit) {
   auto chk = [&](const torch::Tensor& t, const char* nm) {
     TORCH_CHECK(t.is_cuda() && t.dtype() == torch::kBFloat16 && t.dim() == 3 && t.size(2) == C && t.size(0) == t.size(1) && t.is_contiguous(), nm, " must be [N,N,256] bf16 contiguous"); };

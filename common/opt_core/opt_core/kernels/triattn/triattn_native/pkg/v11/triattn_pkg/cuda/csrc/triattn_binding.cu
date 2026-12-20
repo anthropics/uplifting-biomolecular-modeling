@@ -1,4 +1,4 @@
-// PyTorch binding + host-side TMA descriptor construction and cluster launch for triattn_sm90.cuh.
+// PyTorch bindings for the SM90 triangle attention kernel.
 #include <torch/types.h>
 #include <torch/csrc/utils/pybind.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -28,7 +28,8 @@ void launch(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const&
     auto shape_v = make_shape(D, S, H, N, B);
     typename T::StrideV stride_v{_1{}, v.stride(3), v.stride(2), v.stride(1), v.stride(0)};
     Tensor mVt = make_tensor(make_gmem_ptr(reinterpret_cast<Element const*>(v.data_ptr())), shape_v, stride_v);
-    // bias: [B, H, S, S_pad] bf16 (any q-row stride multiple of 8, key stride 1)
+    // bias: [B, H, S, S_pad] bf16 with key stride 1.
+    // The query-row stride must be a multiple of 8.
     typename T::ShapeB shape_b = make_shape(S, S, H, B);
     typename T::StrideB stride_b{bias.stride(2), _1{}, bias.stride(1), bias.stride(0)};
     Tensor mB = make_tensor(make_gmem_ptr(reinterpret_cast<Element const*>(bias.data_ptr())), shape_b, stride_b);
@@ -51,7 +52,7 @@ void launch(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const&
         bias_frag.has_value() ? reinterpret_cast<char const*>(bias_frag->data_ptr()) : nullptr, 0};
 
     int smem = sizeof(typename T::SharedStorage);
-    static bool configured = false;   // per instantiation
+    static bool configured = false;
     if (!configured) {
         C10_CUDA_CHECK(cudaFuncSetAttribute((void const*)triattn::triattn_fwd_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
         configured = true;
@@ -70,7 +71,6 @@ void launch(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const&
 
 }  // namespace
 
-// The instantiated kernel variants: X(block_n, rows, cluster_q, stages, variant, ping_pong, poly_every, debug_bits, consumer_warpgroups, rows_per_step)
 #define TRIATTN_VARIANTS(X) \
     X(64, 4, 1, 12, 1, true, 0, 0, 2, 2)
 
@@ -154,7 +154,7 @@ std::vector<double> wgmma_bench(int64_t kind, int64_t iters, int64_t blocks) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef TRIATTN_MICROBENCH
-    m.def("wgmma_bench", &wgmma_bench, "F4 microkernel: wgmma throughput of the kernel shapes");
+    m.def("wgmma_bench", &wgmma_bench, "wgmma throughput of the kernel shapes");
 #endif
     m.def("fwd", &fwd, "triangle attention forward (sm_90a)");
     m.def("bias_f32", &bias_f32);

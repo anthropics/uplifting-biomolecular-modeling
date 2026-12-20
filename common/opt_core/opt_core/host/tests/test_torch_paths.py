@@ -1,5 +1,5 @@
-"""torch-dependent tests of opt_core.host (skipped where torch is absent; the CUDA ones where no device is present): cold start
-totality and equality with stock construction, mmap load, tensor digests, to_host on device trees with and without a pinned pool."""
+"""PyTorch tests for opt_core.host cold start, mmap loading, tensor hashing and to_host."""
+
 from __future__ import annotations
 
 import pytest
@@ -7,11 +7,17 @@ import pytest
 torch = pytest.importorskip("torch")
 nn = torch.nn
 
-from opt_core.host import HostRefused                                  # noqa: E402
-from opt_core.host.coldstart import (load_total, materialize, meta_init, mmap_state_dict, no_init,  # noqa: E402
-                                     state_digest)
-from opt_core.host.memo import digest                                  # noqa: E402
-from opt_core.host.outputs import PinnedPool, to_host                  # noqa: E402
+from opt_core.host import HostRefused  # noqa: E402
+from opt_core.host.coldstart import (
+    load_total,
+    materialize,
+    meta_init,
+    mmap_state_dict,
+    no_init,  # noqa: E402
+    state_digest,
+)
+from opt_core.host.memo import digest  # noqa: E402
+from opt_core.host.outputs import PinnedPool, to_host  # noqa: E402
 
 
 class Small(nn.Module):
@@ -20,8 +26,8 @@ class Small(nn.Module):
         self.lin = nn.Linear(8, 4)
         self.emb = nn.Embedding(5, 8)
         self.norm = nn.LayerNorm(4)
-        self.register_buffer("table", torch.arange(4, dtype=torch.float32))        # computed, not an init call; persistent
-        self.register_buffer("scratch", torch.zeros(2), persistent=False)          # not in the checkpoint
+        self.register_buffer("table", torch.arange(4, dtype=torch.float32))
+        self.register_buffer("scratch", torch.zeros(2), persistent=False)
 
 
 def test_no_init_then_total_load_equals_stock(tmp_path):
@@ -30,19 +36,24 @@ def test_no_init_then_total_load_equals_stock(tmp_path):
     sd = stock.state_dict()
     with no_init() as c:
         cold = Small()
-    assert c.n >= 4                                                      # Linear (2), Embedding (1), LayerNorm (2) fillers skipped
+    assert c.n >= 4
     rep = load_total(cold, sd, skipped_inits=c.n)
     assert rep.missing == [] and rep.keys == len(sd)
     assert state_digest(cold) == state_digest(stock)
-    assert rep.active_line("kit").startswith("[kit] LEVER name=F6.weights_residency_init state=on impl=host.coldstart origin=core form=no_init skipped_inits=")
+    assert rep.active_line("kit").startswith(
+        "[kit] LEVER name=F6.weights_residency_init state=on impl=host.coldstart origin=core "
+        "form=no_init skipped_inits="
+    )
     partial = {k: v for k, v in sd.items() if k != "lin.bias"}
     with no_init():
         cold2 = Small()
     with pytest.raises(HostRefused) as ei:
         load_total(cold2, partial)
     assert ei.value.event.reason == "missing_keys" and ei.value.event.fields["first"] == "lin.bias"
-    assert nn.init.kaiming_uniform_.__name__ == "kaiming_uniform_" and not hasattr(nn.init.kaiming_uniform_, "__wrapped_noop__")
-    fresh = nn.Linear(2, 2)                                              # init restored after the context
+    assert nn.init.kaiming_uniform_.__name__ == "kaiming_uniform_" and not hasattr(
+        nn.init.kaiming_uniform_, "__wrapped_noop__"
+    )
+    fresh = nn.Linear(2, 2)
     assert fresh.weight.abs().sum().item() > 0
 
 
@@ -54,7 +65,7 @@ def test_meta_init_materialize_refuses_uncovered_tensors():
     with meta_init():
         m = Small()
     assert m.lin.weight.device.type == "meta"
-    with pytest.raises(HostRefused) as ei:                               # 'scratch' is non-persistent: left on meta → named refusal
+    with pytest.raises(HostRefused) as ei:  # The non-persistent `scratch` buffer stays on the meta device.
         materialize(m, sd)
     assert ei.value.event.reason == "left_on_meta"
 
@@ -62,6 +73,7 @@ def test_meta_init_materialize_refuses_uncovered_tensors():
         def __init__(self):
             super().__init__()
             self.lin = nn.Linear(8, 4)
+
     ref = Covered()
     with meta_init():
         c = Covered()
@@ -93,7 +105,7 @@ def test_tensor_digest_by_content():
     assert digest(a) != digest(a.double())
     assert digest(a.t()) == digest(a.t().contiguous())
     b = torch.zeros(3, dtype=torch.bfloat16)
-    assert len(digest(b)) == 64                                          # dtypes numpy lacks still digest (byte view)
+    assert len(digest(b)) == 64
 
 
 def test_to_host_cpu_tree_is_passthrough_for_cpu_tensors():
@@ -105,8 +117,12 @@ def test_to_host_cpu_tree_is_passthrough_for_cpu_tensors():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
 def test_to_host_device_tree_with_and_without_pool():
     dev = torch.device("cuda")
-    tree = {"plddt": torch.rand(3, 50, device=dev), "pae": [torch.rand(50, 50, device=dev, dtype=torch.float16)], "n": 5,
-            "flag": torch.tensor([True, False], device=dev)}
+    tree = {
+        "plddt": torch.rand(3, 50, device=dev),
+        "pae": [torch.rand(50, 50, device=dev, dtype=torch.float16)],
+        "n": 5,
+        "flag": torch.tensor([True, False], device=dev),
+    }
     stats = {}
     out = to_host(tree, stats=stats)
     assert out["n"] == 5 and out["plddt"].device.type == "cpu" and torch.equal(out["plddt"], tree["plddt"].cpu())
@@ -124,7 +140,7 @@ def test_to_host_device_tree_with_and_without_pool():
     t = pool.tally()
     assert t["reuses"] >= 3 and t["unpinned"] == 0
     small = PinnedPool(1 << 12)
-    to_host({"pae": tree["pae"]}, pool=small, stats=stats)               # 5000 B > 4 KiB budget → unpinned, counted, named
+    to_host({"pae": tree["pae"]}, pool=small, stats=stats)  # 5000 B PAE exceeds the 4 KiB pool.
     assert small.tally()["unpinned"] == 1 and small.events[0].reason == "over_budget"
 
 

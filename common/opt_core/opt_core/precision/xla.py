@@ -1,10 +1,5 @@
-"""The XLA form of a deterministic recipe, rendered into the core's shape (``opt_core.det.Recipe``).
+"""Build XLA deterministic-execution recipes for JAX models."""
 
-:func:`xla_recipe` — level 0 = ``opt_core.det.PRODUCTION`` (production numerics, nothing set); level >= 1 = XLA flag words prepended to
-the caller's own ``XLA_FLAGS`` (``--xla_gpu_autotune_level=0``, ``--xla_gpu_deterministic_ops=true``), plus plain variables (a
-compilation-cache directory). A recipe applies identically to BOTH arms of an equality row (it is the row's definition, never a lever);
-``opt_core.det.describe(recipe)`` is its evidence. Standard library at import.
-"""
 from __future__ import annotations
 
 import os
@@ -18,16 +13,19 @@ XLA_FLAGS = "XLA_FLAGS"
 
 
 def xla_flags_value(words: Sequence[str], current: Optional[str]) -> str:
-    """``words`` prepended to the caller's own XLA_FLAGS string (kept verbatim after them); a word already present is not repeated."""
     have = (current or "").split()
     new = [w for w in words if w not in have]
     return " ".join(new + have).strip()
 
 
-def xla_recipe(lv: int, flags: Sequence[str] = ("--xla_gpu_autotune_level=0",), extra_env: Optional[Mapping[str, str]] = None,
-               environ: Optional[Mapping[str, str]] = None, note: str = "XLA deterministic flags") -> _det.Recipe:
-    """The JAX-engine recipe of a level: level 0 -> ``det.PRODUCTION``; level >= 1 -> ``XLA_FLAGS`` = ``flags`` prepended to the value
-    found in ``environ`` (default ``os.environ``) at build time, plus ``extra_env`` (e.g. a fixed compilation-cache directory)."""
+def xla_recipe(
+    lv: int,
+    flags: Sequence[str] = ("--xla_gpu_autotune_level=0",),
+    extra_env: Optional[Mapping[str, str]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+    note: str = "XLA deterministic flags",
+) -> _det.Recipe:
+    """Return the XLA recipe for a determinism level."""
     if int(lv) == 0:
         return _det.PRODUCTION
     environ = os.environ if environ is None else environ

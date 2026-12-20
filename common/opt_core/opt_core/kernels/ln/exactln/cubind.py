@@ -1,12 +1,9 @@
-"""cubind — the CUDA driver API and NVRTC entry points exactln calls, bound through ``ctypes`` (``libcuda.so.1`` from the driver;
-``libnvrtc.so.*`` from the libraries torch itself ships / loads, or the CUDA toolkit), with the calling and return convention of
-``cuda.bindings`` — every call returns ``(err, *values)``, handles are plain integers, ``err`` is an ``int`` whose ``str()`` names the
-error — so exactln's plumbing is unchanged whichever binding serves.  ``driver`` and ``nvrtc`` are the two namespaces; nothing is loaded
-until the first call (importing this module on a machine without a GPU is fine).
+"""ctypes bindings for the CUDA driver and NVRTC calls that exactln uses.
 
-Used by exactln when the ``cuda.bindings`` package is absent from the image (or when ``OPT_CORE_EXACTLN_BINDINGS=ctypes`` asks for it);
-the compiled code is the same either way: the same NVRTC library compiles the same source with the same options.
+As in `cuda.bindings`, each call returns `(err, *values)`. Handles are plain integers. Libraries are
+loaded on first call.
 """
+
 from __future__ import annotations
 
 import ctypes
@@ -22,7 +19,8 @@ _LOCK = threading.Lock()
 
 
 class _Err(int):
-    """An error code that prints its name (cuda.bindings returns enum members; exactln formats them with f"{err}")."""
+    """Integer error code whose str() gives its name, like cuda.bindings enums."""
+
     _names = {}
 
     def __new__(cls, code: int, name: Optional[str] = None):
@@ -50,16 +48,17 @@ def _load_first(cands: List[str], what: str) -> ctypes.CDLL:
 
 
 def _nvrtc_candidates() -> List[str]:
-    """libnvrtc sonames / paths in preference order: the CUDA major torch was built with first; sonames the loader (or torch's own preload)
-    already resolves; then the pip `nvidia/cuda_nvrtc` wheel beside torch; torch/lib; the toolkit."""
+    """Return libnvrtc sonames and paths to try, torch's CUDA version first."""
     majors: List[str] = []
     try:
         import torch
+
         cv = (torch.version.cuda or "").split(".")
         if cv and cv[0].isdigit():
             majors.append(cv[0])
             if int(cv[0]) <= 11 and len(cv) > 1:
-                majors.insert(0, "%s.%s" % (cv[0], cv[1]))            # CUDA 11 sonames carry the minor (libnvrtc.so.11.2)
+                # CUDA 11 sonames include the minor version (libnvrtc.so.11.2).
+                majors.insert(0, "%s.%s" % (cv[0], cv[1]))
         troot = os.path.dirname(os.path.abspath(torch.__file__))
     except Exception:  # noqa: BLE001
         troot = None
@@ -72,25 +71,35 @@ def _nvrtc_candidates() -> List[str]:
         roots.insert(0, os.path.dirname(troot))
     seen = set()
     for r in roots:
-        for pat in (os.path.join(r, "nvidia", "cuda_nvrtc", "lib", "libnvrtc.so*"), os.path.join(r, "nvidia", "cu*", "lib", "libnvrtc.so*")):
+        for pat in (
+            os.path.join(r, "nvidia", "cuda_nvrtc", "lib", "libnvrtc.so*"),
+            os.path.join(r, "nvidia", "cu*", "lib", "libnvrtc.so*"),
+        ):
             for f in sorted(glob.glob(pat)):
                 if "builtins" not in os.path.basename(f) and f not in seen:
-                    seen.add(f); cands.append(f)
+                    seen.add(f)
+                    cands.append(f)
     if troot:
         for f in sorted(glob.glob(os.path.join(troot, "lib", "libnvrtc*.so*"))):
             if "builtins" not in os.path.basename(f) and f not in seen:
-                seen.add(f); cands.append(f)
-    for pat in ("/usr/local/cuda/lib64/libnvrtc.so*", "/usr/local/cuda-*/lib64/libnvrtc.so*", "/usr/local/cuda/targets/*/lib/libnvrtc.so*", "/usr/lib/x86_64-linux-gnu/libnvrtc.so*"):
+                seen.add(f)
+                cands.append(f)
+    for pat in (
+        "/usr/local/cuda/lib64/libnvrtc.so*",
+        "/usr/local/cuda-*/lib64/libnvrtc.so*",
+        "/usr/local/cuda/targets/*/lib/libnvrtc.so*",
+        "/usr/lib/x86_64-linux-gnu/libnvrtc.so*",
+    ):
         for f in sorted(glob.glob(pat)):
             if "builtins" not in os.path.basename(f) and f not in seen:
-                seen.add(f); cands.append(f)
+                seen.add(f)
+                cands.append(f)
     cands.append("libnvrtc.so")
     return cands
 
 
 class _Driver:
-    """``cuda.bindings.driver`` subset: cuInit, cuCtxGetCurrent, cuCtxSetCurrent, cuDeviceGet, cuDevicePrimaryCtxRetain, cuModuleLoadData,
-    cuModuleGetFunction, cuModuleUnload, cuLaunchKernel, cuGetErrorName.  Handles in / out are ints."""
+    """Subset of `cuda.bindings.driver` with integer handles."""
 
     def __init__(self):
         self._lib = None
@@ -101,17 +110,27 @@ class _Driver:
                 if self._lib is None:
                     lib = _load_first(["libcuda.so.1", "libcuda.so"], "the CUDA driver library")
                     vp, ci, cu = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint
-                    lib.cuInit.argtypes = [cu]; lib.cuInit.restype = ci
-                    lib.cuGetErrorName.argtypes = [ci, ctypes.POINTER(ctypes.c_char_p)]; lib.cuGetErrorName.restype = ci
-                    lib.cuCtxGetCurrent.argtypes = [ctypes.POINTER(vp)]; lib.cuCtxGetCurrent.restype = ci
-                    lib.cuCtxSetCurrent.argtypes = [vp]; lib.cuCtxSetCurrent.restype = ci
-                    lib.cuDeviceGet.argtypes = [ctypes.POINTER(ci), ci]; lib.cuDeviceGet.restype = ci
-                    lib.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(vp), ci]; lib.cuDevicePrimaryCtxRetain.restype = ci
-                    lib.cuModuleLoadData.argtypes = [ctypes.POINTER(vp), ctypes.c_char_p]; lib.cuModuleLoadData.restype = ci
-                    lib.cuModuleGetFunction.argtypes = [ctypes.POINTER(vp), vp, ctypes.c_char_p]; lib.cuModuleGetFunction.restype = ci
-                    lib.cuModuleUnload.argtypes = [vp]; lib.cuModuleUnload.restype = ci
-                    lib.cuLaunchKernel.argtypes = [vp, cu, cu, cu, cu, cu, cu, cu, vp, vp, vp]; lib.cuLaunchKernel.restype = ci
-                    rc = lib.cuInit(0)                                         # idempotent; torch's runtime has normally done it already
+                    lib.cuInit.argtypes = [cu]
+                    lib.cuInit.restype = ci
+                    lib.cuGetErrorName.argtypes = [ci, ctypes.POINTER(ctypes.c_char_p)]
+                    lib.cuGetErrorName.restype = ci
+                    lib.cuCtxGetCurrent.argtypes = [ctypes.POINTER(vp)]
+                    lib.cuCtxGetCurrent.restype = ci
+                    lib.cuCtxSetCurrent.argtypes = [vp]
+                    lib.cuCtxSetCurrent.restype = ci
+                    lib.cuDeviceGet.argtypes = [ctypes.POINTER(ci), ci]
+                    lib.cuDeviceGet.restype = ci
+                    lib.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(vp), ci]
+                    lib.cuDevicePrimaryCtxRetain.restype = ci
+                    lib.cuModuleLoadData.argtypes = [ctypes.POINTER(vp), ctypes.c_char_p]
+                    lib.cuModuleLoadData.restype = ci
+                    lib.cuModuleGetFunction.argtypes = [ctypes.POINTER(vp), vp, ctypes.c_char_p]
+                    lib.cuModuleGetFunction.restype = ci
+                    lib.cuModuleUnload.argtypes = [vp]
+                    lib.cuModuleUnload.restype = ci
+                    lib.cuLaunchKernel.argtypes = [vp, cu, cu, cu, cu, cu, cu, cu, vp, vp, vp]
+                    lib.cuLaunchKernel.restype = ci
+                    rc = lib.cuInit(0)
                     if rc != 0:
                         raise OSError("cubind: cuInit failed: %d" % rc)
                     self._lib = lib
@@ -151,7 +170,7 @@ class _Driver:
 
     def cuModuleLoadData(self, image):
         mod = ctypes.c_void_p()
-        buf = bytes(image)                                                     # the driver copies the image during the call
+        buf = bytes(image)  # The driver copies the image during the call.
         rc = self._l().cuModuleLoadData(ctypes.byref(mod), buf)
         return (self._e(rc), int(mod.value or 0))
 
@@ -164,8 +183,10 @@ class _Driver:
         return (self._e(self._l().cuModuleUnload(ctypes.c_void_p(int(module)))),)
 
     def cuLaunchKernel(self, f, gx, gy, gz, bx, by, bz, shared_mem, stream, kernel_params, extra=0):
-        """``kernel_params``: the integer address of a void*[] block (what exactln's launcher builds), or 0; ``stream``: a CUstream handle
-        (``torch.cuda.Stream.cuda_stream``) or an object with ``.cuda_stream`` / ``__int__``."""
+        """Launch a kernel.
+
+        `kernel_params` is the address of a void*[] array, or 0.
+        """
         if hasattr(stream, "cuda_stream"):
             stream = stream.cuda_stream
         try:
@@ -174,15 +195,18 @@ class _Driver:
             sh = int(getattr(stream, "getPtr", lambda: 0)())
         kp = int(kernel_params) if kernel_params else 0
         ex = int(extra) if extra else 0
-        rc = self._l().cuLaunchKernel(ctypes.c_void_p(int(f)), int(gx), int(gy), int(gz), int(bx), int(by), int(bz), int(shared_mem),
-                                     ctypes.c_void_p(sh), ctypes.c_void_p(kp), ctypes.c_void_p(ex))
+        rc = self._l().cuLaunchKernel(
+            ctypes.c_void_p(int(f)), int(gx), int(gy), int(gz), int(bx), int(by), int(bz), int(shared_mem),
+            ctypes.c_void_p(sh), ctypes.c_void_p(kp), ctypes.c_void_p(ex),
+        )
         return (self._e(rc),)
 
 
 class _Nvrtc:
-    """``cuda.bindings.nvrtc`` subset: nvrtcVersion, nvrtcCreateProgram, nvrtcDestroyProgram, nvrtcAddNameExpression, nvrtcCompileProgram,
-    nvrtcGetProgramLogSize / Log, nvrtcGetLoweredName, nvrtcGetCUBINSize / CUBIN, nvrtcGetPTXSize / PTX, nvrtcGetErrorString.
-    Output buffers follow cuda.bindings: the caller passes a ``bytes`` / ``bytearray`` of the queried size and it is filled in place."""
+    """Subset of `cuda.bindings.nvrtc`.
+
+    As in cuda.bindings, output buffers are filled in place. Size them with the matching `*Size` call.
+    """
 
     def __init__(self):
         self._lib = None
@@ -194,20 +218,39 @@ class _Nvrtc:
                 if self._lib is None:
                     lib = _load_first(_nvrtc_candidates(), "the NVRTC library")
                     vp, ci, cs = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
-                    lib.nvrtcVersion.argtypes = [ctypes.POINTER(ci), ctypes.POINTER(ci)]; lib.nvrtcVersion.restype = ci
-                    lib.nvrtcGetErrorString.argtypes = [ci]; lib.nvrtcGetErrorString.restype = ctypes.c_char_p
-                    lib.nvrtcCreateProgram.argtypes = [ctypes.POINTER(vp), ctypes.c_char_p, ctypes.c_char_p, ci, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p)]
+                    lib.nvrtcVersion.argtypes = [ctypes.POINTER(ci), ctypes.POINTER(ci)]
+                    lib.nvrtcVersion.restype = ci
+                    lib.nvrtcGetErrorString.argtypes = [ci]
+                    lib.nvrtcGetErrorString.restype = ctypes.c_char_p
+                    lib.nvrtcCreateProgram.argtypes = [
+                        ctypes.POINTER(vp),
+                        ctypes.c_char_p,
+                        ctypes.c_char_p,
+                        ci,
+                        ctypes.POINTER(ctypes.c_char_p),
+                        ctypes.POINTER(ctypes.c_char_p),
+                    ]
                     lib.nvrtcCreateProgram.restype = ci
-                    lib.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(vp)]; lib.nvrtcDestroyProgram.restype = ci
-                    lib.nvrtcAddNameExpression.argtypes = [vp, ctypes.c_char_p]; lib.nvrtcAddNameExpression.restype = ci
-                    lib.nvrtcCompileProgram.argtypes = [vp, ci, ctypes.POINTER(ctypes.c_char_p)]; lib.nvrtcCompileProgram.restype = ci
-                    lib.nvrtcGetProgramLogSize.argtypes = [vp, ctypes.POINTER(cs)]; lib.nvrtcGetProgramLogSize.restype = ci
-                    lib.nvrtcGetProgramLog.argtypes = [vp, ctypes.c_void_p]; lib.nvrtcGetProgramLog.restype = ci
-                    lib.nvrtcGetLoweredName.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p)]; lib.nvrtcGetLoweredName.restype = ci
-                    lib.nvrtcGetCUBINSize.argtypes = [vp, ctypes.POINTER(cs)]; lib.nvrtcGetCUBINSize.restype = ci
-                    lib.nvrtcGetCUBIN.argtypes = [vp, ctypes.c_void_p]; lib.nvrtcGetCUBIN.restype = ci
-                    lib.nvrtcGetPTXSize.argtypes = [vp, ctypes.POINTER(cs)]; lib.nvrtcGetPTXSize.restype = ci
-                    lib.nvrtcGetPTX.argtypes = [vp, ctypes.c_void_p]; lib.nvrtcGetPTX.restype = ci
+                    lib.nvrtcDestroyProgram.argtypes = [ctypes.POINTER(vp)]
+                    lib.nvrtcDestroyProgram.restype = ci
+                    lib.nvrtcAddNameExpression.argtypes = [vp, ctypes.c_char_p]
+                    lib.nvrtcAddNameExpression.restype = ci
+                    lib.nvrtcCompileProgram.argtypes = [vp, ci, ctypes.POINTER(ctypes.c_char_p)]
+                    lib.nvrtcCompileProgram.restype = ci
+                    lib.nvrtcGetProgramLogSize.argtypes = [vp, ctypes.POINTER(cs)]
+                    lib.nvrtcGetProgramLogSize.restype = ci
+                    lib.nvrtcGetProgramLog.argtypes = [vp, ctypes.c_void_p]
+                    lib.nvrtcGetProgramLog.restype = ci
+                    lib.nvrtcGetLoweredName.argtypes = [vp, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p)]
+                    lib.nvrtcGetLoweredName.restype = ci
+                    lib.nvrtcGetCUBINSize.argtypes = [vp, ctypes.POINTER(cs)]
+                    lib.nvrtcGetCUBINSize.restype = ci
+                    lib.nvrtcGetCUBIN.argtypes = [vp, ctypes.c_void_p]
+                    lib.nvrtcGetCUBIN.restype = ci
+                    lib.nvrtcGetPTXSize.argtypes = [vp, ctypes.POINTER(cs)]
+                    lib.nvrtcGetPTXSize.restype = ci
+                    lib.nvrtcGetPTX.argtypes = [vp, ctypes.c_void_p]
+                    lib.nvrtcGetPTX.restype = ci
                     self.path = getattr(lib, "_name", None)
                     self._lib = lib
         return self._lib
@@ -224,8 +267,10 @@ class _Nvrtc:
 
     @staticmethod
     def _fill(dst, src: bytes) -> None:
-        """Write ``src`` into the caller's buffer ``dst``: a bytearray / writable buffer, or a FRESH ``bytes`` object of the queried size
-        (cuda.bindings fills those in place too; never pass an interned literal)."""
+        """Copy `src` into `dst` in place.
+
+        This mutates even a `bytes` buffer, so pass a fresh one, never an interned literal.
+        """
         n = min(len(src), len(dst))
         if n <= 0:
             return
@@ -241,12 +286,15 @@ class _Nvrtc:
 
     def nvrtcCreateProgram(self, src, name, num_headers=0, headers=None, include_names=None):
         prog = ctypes.c_void_p()
-        hs = list(headers or []); ins = list(include_names or [])
+        hs = list(headers or [])
+        ins = list(include_names or [])
         n = int(num_headers or 0)
         H = (ctypes.c_char_p * max(1, n))(*[bytes(h) for h in hs[:n]]) if n else None
         I = (ctypes.c_char_p * max(1, n))(*[bytes(i) for i in ins[:n]]) if n else None
-        self._src = bytes(src)                                                 # keep the source alive for the program's lifetime
-        rc = self._l().nvrtcCreateProgram(ctypes.byref(prog), self._src, bytes(name) if name is not None else None, n, H, I)
+        self._src = bytes(src)  # Keep the source alive for the program's lifetime.
+        rc = self._l().nvrtcCreateProgram(
+            ctypes.byref(prog), self._src, bytes(name) if name is not None else None, n, H, I
+        )
         return (self._e(rc), int(prog.value or 0))
 
     def nvrtcDestroyProgram(self, prog):
@@ -308,16 +356,17 @@ nvrtc = _Nvrtc()
 
 
 def available() -> bool:
-    """True when both libraries load on this machine (loads them)."""
+    """Try to load both libraries and return True on success."""
     try:
-        driver._l(); nvrtc._l()
+        driver._l()
+        nvrtc._l()
         return True
     except OSError:
         return False
 
 
 def describe() -> dict:
-    """Which libraries serve (after first use): {'driver': soname, 'nvrtc': path, 'nvrtc_version': 'M.m' | None}."""
+    """Describe the loaded libraries and the NVRTC version."""
     out = {"driver": getattr(driver._lib, "_name", None), "nvrtc": nvrtc.path, "nvrtc_version": None}
     if nvrtc._lib is not None:
         r = nvrtc.nvrtcVersion()

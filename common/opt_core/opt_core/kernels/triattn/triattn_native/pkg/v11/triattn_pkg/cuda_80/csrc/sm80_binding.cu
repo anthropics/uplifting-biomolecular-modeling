@@ -1,7 +1,6 @@
-// Torch extension `triattn_sm80_ext`: staging kernels (bias -> fp32 fragment order, mask -> key/row tables), the forward call, and the
-// geometry / buffer-size queries the Python entry (triattn_sm80.py) uses.  The kernels themselves are instantiated per head dim in
-// inst_d16.cu / inst_d32.cu / inst_d64.cu (separate translation units so they compile in parallel); which of them are part of this
-// build is named by -DTS_HAVE_D16 / -DTS_HAVE_D32 / -DTS_HAVE_D64.
+// PyTorch bindings for the sm_80 triangle attention kernels.
+//
+// The compiled head dims are selected by -DTS_HAVE_D16, -DTS_HAVE_D32 and -DTS_HAVE_D64.
 #include "launch_sm80.cuh"
 #include "inst_sm80.h"
 
@@ -49,9 +48,9 @@ const Inst& need_inst(int64_t D) {
   return *in;
 }
 
-// (R, QG, STAGES, WARPS, BM, smem bytes of the hot kernel, smem bytes of the SAFE kernel, RW rows per warp, small_max, small_max_rows) for head
-// dim D: the large-S geometry (small = false) or the small-S one (small = true; fwd uses it when S <= small_max, or S <= small_max_rows and
-// the q/k/v position strides are <= 512 elements)
+// Return the kernel geometry and shared memory sizes for head dim D.
+//
+// `small` selects the small-S geometry.
 std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t> geometry(int64_t D, bool small) {
   const Inst& in = need_inst(D);
   const GeoInfo& g = small ? in.small : in.big;
@@ -63,13 +62,15 @@ long long cta_tiles(const GeoInfo& g, int64_t B, int64_t N, int64_t H, int64_t S
   return ((S + BM - 1) / BM) * ((N + g.R - 1) / g.R) * B * H;
 }
 
-int64_t fix_buffer_elems(int64_t B, int64_t N, int64_t H, int64_t S, int64_t D) {   // int32 entries of the fix buffer fwd() needs (either geometry)
+// Return the number of int32 entries that fwd() needs in `fix`.
+int64_t fix_buffer_elems(int64_t B, int64_t N, int64_t H, int64_t S, int64_t D) {
   const Inst& in = need_inst(D);
   return FIX_LIST + 3 * std::max(cta_tiles(in.big, B, N, H, S), cta_tiles(in.small, B, N, H, S));
 }
 
-// bias4 [B,H,S,S] fp32 | bf16 | fp16, any strides (transposed views included) -> fp32 [B,H,S128,S64] = bias / scale in accumulator-fragment
-// order, -inf on keys >= S and on keys no row attends (keyany [B,S64] uint8 from stage_mask, or none).
+// Return `bias / scale` as fp32 [B,H,S128,S64] in accumulator-fragment order.
+//
+// Padded keys and keys masked out by `keyany` are set to -inf.
 torch::Tensor stage_bias(torch::Tensor bias4, double scale, c10::optional<torch::Tensor> keyany) {
   TORCH_CHECK(bias4.dim() == 4 && bias4.size(2) == bias4.size(3), "bias must be [B,H,S,S]");
   TORCH_CHECK(bias4.is_cuda(), "bias must be a CUDA tensor");
@@ -97,9 +98,9 @@ torch::Tensor stage_bias(torch::Tensor bias4, double scale, c10::optional<torch:
   return out;
 }
 
-// mask [B,N,S] uint8 (key stride 1) -> {keyany [B,S64] uint8, rows [B*N,4] int32 ({a, e, kind, 0} per pair row), maskw [B*N*nkt*2] int32
-// (32-key mask words)}.  census int32[>=4] accumulates: [1] += ragged rows, [2] += fully-masked rows, [3] += row groups (of R rows)
-// holding a ragged row.
+// Return the (keyany, rows, maskw) tables built from a [B,N,S] uint8 mask.
+//
+// Also adds mask statistics to `census`.
 std::vector<torch::Tensor> stage_mask(torch::Tensor mask_u8, torch::Tensor census, int64_t R) {
   TORCH_CHECK(mask_u8.scalar_type() == torch::kUInt8 && mask_u8.dim() == 3 && mask_u8.stride(2) == 1 && mask_u8.is_cuda(), "mask [B,N,S] uint8, key stride 1, CUDA");
   TORCH_CHECK(census.scalar_type() == torch::kInt32 && census.is_contiguous() && census.numel() >= 4 && census.is_cuda(), "census int32[>=4] CUDA");
@@ -163,16 +164,16 @@ void fwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bias_s
   }
   const bool dense_rows = q.stride(3) <= 512 && k.stride(3) <= 512 && v.stride(3) <= 512;
   bool small = (in.small_max > 0 && S <= in.small_max) || (dense_rows && in.small_max_rows > 0 && S <= in.small_max_rows);
-  if (dbg & 2048) small = false; else if (dbg & 4096) small = true;   // experiments: force the large-S / small-S geometry
+  if (dbg & 2048) small = false; else if (dbg & 4096) small = true;  // Debug: force the large-S or small-S geometry.
   const GeoInfo& g = small ? in.small : in.big;
   const long long nct = cta_tiles(g, B, N, H, S);
   TORCH_CHECK(fix.scalar_type() == torch::kInt32 && fix.is_contiguous() && fix.numel() >= FIX_LIST + 3 * nct, "fix buffer: int32 [>= ", FIX_LIST + 3 * nct, "]");
   a.fix = fix.data_ptr<int>();
   a.B = B; a.N = N; a.H = H; a.S_q = S; a.S_kv = S;
-  a.qb = (int)(dbg >> 16);                                       // 0: default block size; experiments: qb override
+  a.qb = (int)(dbg >> 16);  // Query-tile group size from the high bits of `dbg`, or 0 for the default.
   a.c1 = (float)(scale * 1.4426950408889634);
   a.dbg = (int)(dbg & 2047);
-  const int variant = lse.has_value() ? 2 : (rows.has_value() ? 1 : ((dbg & 512) ? 1 : 0));   // (dbg 512: general instantiation on an unmasked call)
+  const int variant = lse.has_value() ? 2 : (rows.has_value() ? 1 : ((dbg & 512) ? 1 : 0));
   cudaStream_t st = at::cuda::getCurrentCUDAStream();
   const char* stage = "";
   const cudaError_t e = in.run(a, variant, small, st, &stage);

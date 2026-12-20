@@ -1,6 +1,5 @@
-"""CPU tests of opt_core.capture.hoist.RowDedup (strategy F7.row_dedup): the per-call outcomes (single / served / trusted / fallback:nonuniform /
-bypassed / disabled), the expand-back of tensor trees, verify_every + DedupMismatch / disable-by-name, the LEVER line grammar and the gate.
-Needs torch (CPU suffices): the module skips by name without it."""
+"""CPU tests for opt_core.capture.hoist.RowDedup."""
+
 from __future__ import annotations
 
 import pytest
@@ -15,13 +14,13 @@ torch = pytest.importorskip("torch", reason="RowDedup tensor tests need torch (C
 def _rep(n=4, N=8, c=16, seed=0):
     g = torch.Generator().manual_seed(seed)
     row = torch.randn(1, N, c, generator=g)
-    return row.repeat(n, 1, 1)                       # n identical rows along dim 0
+    return row.repeat(n, 1, 1)
 
 
 def _lin(c=16, o=8, seed=1):
     g = torch.Generator().manual_seed(seed)
     W = torch.randn(o, c, generator=g)
-    return lambda x: x @ W.t()                       # row-independent along dim 0
+    return lambda x: x @ W.t()
 
 
 def test_import_surface_is_stdlib_only_and_names_exist():
@@ -31,9 +30,14 @@ def test_import_surface_is_stdlib_only_and_names_exist():
 def test_klass_declares_why_verified_is_zero():
     T = RowDedup("sdedup", klass="tolerance")
     T.apply(_lin(), _rep(n=4), 0)
-    assert T.stats()["klass"] == "tolerance" and " class=tolerance served=1 " in T.evidence_line("kit-opt") and " verified=0 " in T.evidence_line("kit-opt")
+    assert (
+        T.stats()["klass"] == "tolerance"
+        and " class=tolerance served=1 " in T.evidence_line("kit-opt")
+        and " verified=0 " in T.evidence_line("kit-opt")
+    )
     with pytest.raises(ValueError):
-        RowDedup("sdedup", klass="tolerance", verify_every=1)         # check demands bit-exact equality: exact-class sites only
+        # Verification requires bit-exact results, so `klass="tolerance"` rejects it.
+        RowDedup("sdedup", klass="tolerance", verify_every=1)
     with pytest.raises(ValueError):
         RowDedup("x", klass="fastish")
     assert issubclass(RowsNotUniform, RuntimeError) and issubclass(DedupMismatch, RuntimeError)
@@ -44,10 +48,17 @@ def test_served_uniform_rows_equal_the_full_statement_and_count():
     y = D.apply(fn, x, 0)
     assert y.shape == (4, 8, 8) and torch.equal(y, fn(x))
     s = D.stats()
-    assert (s["calls"], s["served"], s["fallback"], s["single"], s["rows_saved"], s["state"]) == (1, 1, 0, 0, 3, "active")
-    assert y[1].data_ptr() == y[0].data_ptr()                       # an expanded view: every row aliases row 0 (zero new bytes)
+    assert (s["calls"], s["served"], s["fallback"], s["single"], s["rows_saved"], s["state"]) == (
+        1,
+        1,
+        0,
+        0,
+        3,
+        "active",
+    )
+    assert y[1].data_ptr() == y[0].data_ptr()  # Expanded view: every row aliases row 0.
     with pytest.raises(RuntimeError):
-        y.add_(1.0)                                                 # expanded view: torch refuses the aliasing write (loud)
+        y.add_(1.0)
 
 
 def test_materialize_returns_a_writable_copy():
@@ -63,10 +74,14 @@ def test_nonuniform_rows_run_the_full_statement_and_are_counted_by_name():
     y = D.apply(fn, x, 0)
     assert torch.equal(y, fn(x))
     s = D.stats()
-    assert s["fallback"] == 1 and s["fallback_by"] == {"nonuniform": 1} and s["served"] == 0 and s["state"] == "fallback"
+    assert (
+        s["fallback"] == 1 and s["fallback_by"] == {"nonuniform": 1} and s["served"] == 0 and s["state"] == "fallback"
+    )
     assert D.gate(expect_fallback=("nonuniform",), max_fallback=None) == []
     assert D.gate() == ["cond: undeclared fallback nonuniform=1"]
-    assert D.gate(expect_fallback=("nonuniform",), max_fallback=0) == ["cond: fallback nonuniform=1 above the expected 0"]
+    assert D.gate(expect_fallback=("nonuniform",), max_fallback=0) == [
+        "cond: fallback nonuniform=1 above the expected 0"
+    ]
 
 
 def test_strict_uniform_raises_instead_of_falling_back():
@@ -98,16 +113,21 @@ def test_negative_dim_tuple_inputs_and_tree_outputs():
     fn = lambda xs: {"s": xs[0] * 2, "t": (xs[1] + 1, xs[1].sum(-1, keepdim=True)), "flag": 3}
     y = D.apply(fn, (a, b), -3)
     ref = fn((a, b))
-    assert torch.equal(y["s"], ref["s"]) and torch.equal(y["t"][0], ref["t"][0]) and torch.equal(y["t"][1], ref["t"][1]) and y["flag"] == 3
+    assert (
+        torch.equal(y["s"], ref["s"])
+        and torch.equal(y["t"][0], ref["t"][0])
+        and torch.equal(y["t"][1], ref["t"][1])
+        and y["flag"] == 3
+    )
     with pytest.raises(ValueError):
-        D.apply(fn, (a, b[:2]), 0)                                  # row counts differ: adapter bug, raised
+        D.apply(fn, (a, b[:2]), 0)
     with pytest.raises(TypeError):
         D.apply(fn, (a, "notatensor"), 0)
 
 
 def test_out_dim_when_fn_moves_the_row_axis():
     D, x = RowDedup("perm"), _rep(n=4, N=3, c=5)
-    fn = lambda t: t.permute(1, 0, 2)                               # rows move from dim 0 to dim 1
+    fn = lambda t: t.permute(1, 0, 2)
     y = D.apply(fn, x, 0, out_dim=1)
     assert torch.equal(y, fn(x))
 
@@ -115,7 +135,7 @@ def test_out_dim_when_fn_moves_the_row_axis():
 def test_fn_not_row_independent_is_a_mismatch_by_shape():
     D, x = RowDedup("bad"), _rep(n=4)
     with pytest.raises(DedupMismatch):
-        D.apply(lambda t: t.sum(0, keepdim=False).unsqueeze(0).repeat(2, 1, 1), x, 0)   # 2 rows out for 1 row in
+        D.apply(lambda t: t.sum(0, keepdim=False).unsqueeze(0).repeat(2, 1, 1), x, 0)
 
 
 def test_verify_every_passes_on_a_row_independent_statement():
@@ -128,17 +148,20 @@ def test_verify_every_passes_on_a_row_independent_statement():
 
 def test_verify_mismatch_raises_under_strict_and_disables_by_name_otherwise():
     x = _rep(n=4)
-    with pytest.raises(DedupMismatch):                              # a statement whose value depends on the row COUNT: uniform rows hide it, check catches it
+    with pytest.raises(DedupMismatch):  # Output depends on the row count, so deduplicating rows changes it.
         RowDedup("x", verify_every=1, strict=True).apply(lambda t: t * 0 + t.shape[0], x, 0)
     D = RowDedup("x", verify_every=1, strict=False)
     y = D.apply(lambda t: t * 0 + t.shape[0], x, 0)
-    assert torch.equal(y, x * 0 + 4)                                # the full-row value is returned on a non-strict mismatch
+    assert torch.equal(y, x * 0 + 4)
     s = D.stats()
     assert s["mismatched"] == 1 and s["state"].startswith("disabled:mismatch")
     D.apply(lambda t: t * 0 + t.shape[0], x, 0)
     assert D.stats()["disabled_calls"] == 1
     line = D.evidence_line("kit-opt")
-    assert line.startswith("[kit-opt] LEVER name=x state=skipped reason=mismatch:") and " impl=row_dedup origin=core strategy=F7.row_dedup " in line
+    assert (
+        line.startswith("[kit-opt] LEVER name=x state=skipped reason=mismatch:")
+        and " impl=row_dedup origin=core strategy=F7.row_dedup " in line
+    )
     assert D.gate(expect_fallback=("nonuniform",)) and D.partial()
 
 
@@ -146,27 +169,33 @@ def test_bypassed_inside_a_capture_unless_trusted():
     D, fn, x = RowDedup("cond", verify_every=1), _lin(), _rep(n=4)
     hoist.set_capturing(True)
     try:
-        y = D.apply(fn, x, 0)                                       # untrusted: the uniformity read is a host sync -> bypassed, statement inline
+        y = D.apply(fn, x, 0)
         assert torch.equal(y, fn(x)) and D.stats()["bypassed"] == 1 and D.stats()["served"] == 0
-        z = D.apply(fn, x, 0, trusted=True)                         # trusted: no read -> SERVED inside the capture (narrow / fn / expand are capturable)
+        z = D.apply(fn, x, 0, trusted=True)
         s = D.stats()
-        assert torch.equal(z, fn(x)) and (s["served"], s["trusted"], s["bypassed"], s["verified"]) == (1, 1, 1, 0)   # check never fires inside a capture
+        assert torch.equal(z, fn(x)) and (s["served"], s["trusted"], s["bypassed"], s["verified"]) == (1, 1, 1, 0)
     finally:
         hoist.set_capturing(False)
     D.apply(fn, x, 0, trusted=True)
-    assert D.stats()["verified"] == 1                               # outside the capture the same site checks again
+    assert D.stats()["verified"] == 1
 
 
 def test_evidence_line_grammar_and_strategy_word():
     D = RowDedup("cond_dedupe")
     D.apply(_lin(), _rep(n=4), 0)
     line = D.evidence_line("sampler-opt")
-    assert line.startswith("[sampler-opt] LEVER name=cond_dedupe state=on impl=row_dedup origin=core strategy=F7.row_dedup dedup=active class=exact served=1 trusted=0 single=0 fallback=0 fallback_by=none ")
+    assert line.startswith(
+        "[sampler-opt] LEVER name=cond_dedupe state=on impl=row_dedup origin=core strategy=F7.row_dedup dedup=active "
+        "class=exact served=1 trusted=0 single=0 fallback=0 fallback_by=none "
+    )
     assert " rows_saved=3 " in line + " "
     from opt_core import strategies
+
     assert strategies.check("F7.row_dedup") == "F7.row_dedup"
     named = D.evidence_line("kit", name="F7.row_dedup", strategy=None)
-    assert named.startswith("[kit] LEVER name=F7.row_dedup state=on impl=row_dedup origin=core dedup=active class=exact ")
+    assert named.startswith(
+        "[kit] LEVER name=F7.row_dedup state=on impl=row_dedup origin=core dedup=active class=exact "
+    )
     assert D.gate(require_served=True) == [] and D.partial() is None
     E = RowDedup("idle")
-    assert E.gate(require_served=True) == ["idle: requested but never served (calls=0 single=0 bypassed=0 fallback=0)"]
+    assert E.gate(require_served=True) == ["idle: requested but never used (calls=0 single=0 bypassed=0 fallback=0)"]

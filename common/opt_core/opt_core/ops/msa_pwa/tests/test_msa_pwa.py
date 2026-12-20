@@ -1,11 +1,13 @@
-"""opt_core.ops.msa_pwa: the pinned rows are named variants (CPU), and the fused pair-weighted averaging (masked form) is in the tolerance
-class of the stock statements (GPU, bf16 autocast; skipped without CUDA / triton). A fast-class cell: no bitwise claim."""
+"""Tests for opt_core.ops.msa_pwa, the fused MSA pair-weighted averaging kernel."""
+
 import pytest
 
 
 def _mod():
-    pytest.importorskip("torch"); pytest.importorskip("triton")
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
     from opt_core.ops import msa_pwa as P
+
     return P
 
 
@@ -21,9 +23,12 @@ def test_pinned_rows_are_named_variants():
 def _schema(torch, seed=0):
     torch.manual_seed(seed)
     ns = torch.nn.Module()
-    ns.norm_m = torch.nn.LayerNorm(64); ns.norm_z = torch.nn.LayerNorm(128)
-    ns.proj_m = torch.nn.Linear(64, 256, bias=False); ns.proj_g = torch.nn.Linear(64, 256, bias=False)
-    ns.proj_z = torch.nn.Linear(128, 8, bias=False); ns.proj_o = torch.nn.Linear(256, 64, bias=False)
+    ns.norm_m = torch.nn.LayerNorm(64)
+    ns.norm_z = torch.nn.LayerNorm(128)
+    ns.proj_m = torch.nn.Linear(64, 256, bias=False)
+    ns.proj_g = torch.nn.Linear(64, 256, bias=False)
+    ns.proj_z = torch.nn.Linear(128, 8, bias=False)
+    ns.proj_o = torch.nn.Linear(256, 64, bias=False)
     ns.num_heads, ns.c_h, ns.inf = 8, 32, 1e6
     for p in ns.parameters():
         torch.nn.init.normal_(p, std=0.12)
@@ -31,8 +36,9 @@ def _schema(torch, seed=0):
 
 
 def _ref_masked(torch, mod, m, z, mask):
-    """The stock statements of the masked form (unchunked path), under the caller's autocast."""
-    mn = mod.norm_m(m); zn = mod.norm_z(z)
+    """Compute masked pair-weighted averaging with upstream's unchunked ops, as a reference."""
+    mn = mod.norm_m(m)
+    zn = mod.norm_z(z)
     b = mod.proj_z(zn).permute(0, 3, 1, 2)
     b = b + (1 - mask[:, None]) * -mod.inf
     w = torch.softmax(b, dim=-1)
@@ -46,6 +52,7 @@ def _ref_masked(torch, mod, m, z, mask):
 def test_masked_form_is_in_the_tolerance_class(S, N):
     P = _mod()
     import torch
+
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     mod = _schema(torch)

@@ -1,15 +1,11 @@
 #!/usr/bin/env python
-"""binary_sums.py — the SHA256SUMS lines of every compiled binary the core package ships (extension modules, cubins, compressed cubins).
+"""Check or update the SHA256SUMS entries for the compiled binaries in opt_core.
 
-Every such file under ``opt_core/`` is a ``<sha256>  <relpath>`` line of a SHA256SUMS in its own directory or in a directory above it
-inside the package — the nearest one that lists it (``opt_core.gates.binary_sums_for``); the loaders re-hash the file against that line
-before mapping it and refuse it by name otherwise (``opt_core.gates.binary_refusal``).  A sealed payload keeps its own SHA256SUMS at its
-root; a binary inside a directory whose bytes are pinned elsewhere is listed from a SHA256SUMS above that directory.  After adding or
-rebuilding a binary, run ``--write`` (new binaries get a SHA256SUMS beside them; a listed one has its line refreshed) and commit the file.
+After adding or rebuilding a binary, run:
 
-  python tools/binary_sums.py            # check: every binary is a line of the SHA256SUMS covering it, digest equal; exit 1 otherwise
-  python tools/binary_sums.py --write    # refresh the line of every listed binary; write <dir>/SHA256SUMS beside every unlisted one
+    python tools/binary_sums.py --write
 """
+
 from __future__ import annotations
 
 import argparse
@@ -33,7 +29,6 @@ def sha256_file(path: str) -> str:
 
 
 def binaries(package: str = PACKAGE) -> List[str]:
-    """Every compiled binary under the package, sorted."""
     out = []
     for root, dirs, files in os.walk(package):
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
@@ -63,8 +58,6 @@ def read_sums(path: str) -> Dict[str, str]:
 
 
 def covering(path: str, package: str = PACKAGE):
-    """(SHA256SUMS path, key) of the nearest SHA256SUMS at or above the file's directory (up to the package) that lists the file;
-    (nearest SHA256SUMS, None) when none lists it; None when there is no SHA256SUMS at all."""
     p = os.path.abspath(path)
     d = os.path.dirname(p)
     nearest = None
@@ -81,9 +74,7 @@ def covering(path: str, package: str = PACKAGE):
 
 
 def check(package: str = PACKAGE) -> List[str]:
-    """The problems, one line each ([] = every binary under the package is a line of the SHA256SUMS covering it, digest equal).  A
-    sealed payload's own SHA256SUMS may list files the tree does not carry or carries restated; those lines are left alone — only the
-    binaries present are checked."""
+    """Return an error message for each unlisted or mismatched binary."""
     problems = []
     for p in binaries(package):
         rel = os.path.relpath(p, package)
@@ -101,13 +92,16 @@ def check(package: str = PACKAGE) -> List[str]:
 
 
 def write(package: str = PACKAGE) -> List[Tuple[str, int]]:
-    """For each binary a SHA256SUMS above its directory lists: refresh that line when the digest moved.  For every other binary:
-    write <dir>/SHA256SUMS beside it (every binary of that directory, sorted).  Returns [(SHA256SUMS path, entries)] written."""
+    """Update SHA256SUMS files to match the binaries under `package`.
+
+    A binary listed in a parent directory's SHA256SUMS is updated there. Other directories with
+    binaries get a fresh SHA256SUMS.
+    """
     todo, refresh = set(), {}
     for p in binaries(package):
         cov = covering(p, package)
         if cov is not None and cov[1] is not None and os.path.dirname(cov[0]) != os.path.dirname(p):
-            if read_sums(cov[0])[cov[1]] != sha256_file(p):    # a SHA256SUMS above it lists it: that line is kept, its digest refreshed
+            if read_sums(cov[0])[cov[1]] != sha256_file(p):
                 refresh.setdefault(cov[0], {})[cov[1]] = sha256_file(p)
             continue
         todo.add(os.path.dirname(p))
@@ -133,8 +127,12 @@ def write(package: str = PACKAGE) -> List[Tuple[str, int]]:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--write", action="store_true", help="write / refresh the SHA256SUMS files, then check")
-    ap.add_argument("--package", default=PACKAGE, help="the opt_core package directory (default: the one beside this tool)")
+    ap.add_argument("--write", action="store_true", help="Write or update the SHA256SUMS files, then check them.")
+    ap.add_argument(
+        "--package",
+        default=PACKAGE,
+        help="Path to the opt_core package directory. Default: the one next to this script.",
+    )
     args = ap.parse_args(argv)
     package = os.path.abspath(args.package)
     if args.write:

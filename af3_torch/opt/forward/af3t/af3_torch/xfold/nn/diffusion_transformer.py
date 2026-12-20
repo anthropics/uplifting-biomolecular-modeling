@@ -9,6 +9,8 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# Modified by Anthropic PBC (first published 2026-09-17): supports the OpenFold3
+# weights, and adds faster sampling paths.
 
 from typing import Optional
 

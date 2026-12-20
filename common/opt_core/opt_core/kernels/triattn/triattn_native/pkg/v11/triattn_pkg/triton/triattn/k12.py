@@ -1,9 +1,10 @@
-"""k12 -- k11's warp-specialized Gluon triangle-attention forward (H100) with a PERSISTENT work loop: the grid is one CTA per SM,
-each CTA walks work items (q-tile, ROWS pair rows, batch*head) with a stride of the grid size, and the TMA producer runs ahead
-across item boundaries (double-buffered Q tiles, one K/V/bias ring for the whole kernel), so the pipeline fill, barrier setup
-and tail-wave costs of the one-item-per-CTA launch are paid once per SM instead of once per item.  Same numerics, mask modes
-(batch OR pattern folded into the bias, per-row select only where a row differs), staging and API as k11 (see k11.py); the compute partition body is the shared codegen (k11.gen_body).
+"""Persistent warp-specialized Gluon triangle-attention forward kernel for H100.
+
+Each CTA loops over work items (q tile, `ROWS` pair rows, batch * head) with a grid-size stride. The
+TMA producer runs ahead across item boundaries, so pipeline fill and barrier setup happen once
+per CTA.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +25,9 @@ INFO: Dict = {}
 _LAUNCHES: Dict = {}
 DEFAULT_CONFIG = dict(ROWS=3, BLOCK_N=64, STAGES=3, REGS_CONS=232, maxnreg=168, CTAS_PER_SM=1)
 
-_SRC = SRC_COMMON + '''
+_SRC = (
+    SRC_COMMON
+    + '''
 
 @gluon.jit
 def _item(w, n_q, n_r, H, N_ROWS, SEQ_Q, SEQ_K):
@@ -229,16 +232,20 @@ def _fwd(q_desc, k_desc, v_desc, b_desc, Out, Mask, RowInfo,
         mbarrier.invalidate(q_ready.index(s))
         mbarrier.invalidate(q_empty.index(s))
 '''
+)
 
 
 def _render(rows: int, fp16: bool = False) -> str:
     R = range(rows)
     src = _SRC.replace("ROWS_LIT", str(rows))
-    # per-item pair rows (clamped duplicates past N_ROWS are computed and not stored) -> flattened (b, i, h) K/V row index x_r
+    # Pair rows of this item, clamped to the last row. Clamped duplicates are computed but not stored.
     ir = []
     for r in R:
         ir.append(f"        i{r} = gl.minimum(r0 + {r}, N_ROWS - 1)")
-        ir.append(f"        ii{r} = i{r}          # int32 copy for the TMA coordinate terms (computed inline at each load: nothing stays live)")
+        ir.append(
+            f"        ii{r} = i{r}          # int32 copy for the TMA coordinate terms (computed inline at each "
+            "load: nothing stays live)"
+        )
     for r in R:
         ir.append(f"        i{r} = i{r}.to(gl.int64)")
     irc = []
@@ -262,9 +269,18 @@ def _render(rows: int, fp16: bool = False) -> str:
         src = src.replace(tag, "\n".join(fl))
     ql, pl = [], []
     for r in R:
-        ql.append(f"          tma.async_copy_global_to_shared(q_desc, [b * QRB + ii{r} * QRI + h * QRH + q0, b * QCB + ii{r} * QCI + h * QCH], qrb, q_smem.index(qb * ROWS + {r}))")
-        pl.append(f"              tma.async_copy_global_to_shared(k_desc, [b * KRB + ii{r} * KRI + h * KRH + n0, b * KCB + ii{r} * KCI + h * KCH], rb, k_smem.index(st * ROWS + {r}))")
-        pl.append(f"              tma.async_copy_global_to_shared(v_desc, [b * VRB + ii{r} * VRI + h * VRH + n0, b * VCB + ii{r} * VCI + h * VCH], rb, v_smem.index(st * ROWS + {r}))")
+        ql.append(
+            f"          tma.async_copy_global_to_shared(q_desc, [b * QRB + ii{r} * QRI + h * QRH + q0, b * QCB + "
+            f"ii{r} * QCI + h * QCH], qrb, q_smem.index(qb * ROWS + {r}))"
+        )
+        pl.append(
+            f"              tma.async_copy_global_to_shared(k_desc, [b * KRB + ii{r} * KRI + h * KRH + n0, b * KCB + "
+            f"ii{r} * KCI + h * KCH], rb, k_smem.index(st * ROWS + {r}))"
+        )
+        pl.append(
+            f"              tma.async_copy_global_to_shared(v_desc, [b * VRB + ii{r} * VRI + h * VRH + n0, b * VCB + "
+            f"ii{r} * VCI + h * VCH], rb, v_smem.index(st * ROWS + {r}))"
+        )
     src = src.replace("PRODUCER_QLOADS", "\n".join(ql)).replace("PRODUCER_LOADS", "\n".join(pl))
     ci = []
     for r in R:
@@ -288,9 +304,6 @@ def kernel_for(rows: int, fp16: bool = False):
     if mod is None:
         src = _render(rows, fp16)
         tag = hashlib.sha1(src.encode()).hexdigest()[:10]
-        # the generated module: <this dir>/_gen/<name> on a writable install (unchanged); under a
-        # read-only tree _gen_file writes it under the kit's JIT root, else the temp dir; a file of
-        # that name already there is compared with src, never imported: _gen_exec runs src itself
         path = _gen_file(
             f"k12_rows{rows}_{tag}.py",
             src,
@@ -321,7 +334,9 @@ def triattn_k12(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
         cfg.update(config)
     rows, bn, stages = int(cfg["ROWS"]), int(cfg["BLOCK_N"]), int(cfg["STAGES"])
     if rows < 2 or (rows <= 3 and stages < 3) or stages < 2:
-        raise ValueError("k12 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)")
+        raise ValueError(
+            "k12 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)"
+        )
     P = prepare(q, k, v, bias, mask, scale, bn, need_square=True, dims=(16, 32))
     B, N, H, SQ, SK, D = P["B"], P["N"], P["H"], P["SQ"], P["SK"], P["D"]
     out = torch.empty((B, N, H, SQ, D), dtype=out_dtype or P["q"].dtype, device=P["dev"])
@@ -335,34 +350,49 @@ def triattn_k12(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
     kern = kernel_for(rows, P["q"].dtype == torch.float16)
 
     def launch_(items: int, has_mask: bool):
-        return launch(_LAUNCHES, kern, grid, (q_desc, k_desc, v_desc, b_desc, out, P["mask"] if P["has_mask"] else dummy, P["rowinfo"] if P["has_mask"] else dummy,
-                      out.stride(0), out.stride(1), out.stride(2), out.stride(3), P["smb"], P["smi"], P["srb"], P["sri"],
-                      N, SQ, SK, H, n_q, n_r, n_items, P["scale"],
-                      *coords["q"], *coords["k"], *coords["v"]),
-                      dict(BLOCK_N=bn, HEAD_DIM=D, STAGES=stages, HAS_MASK=has_mask,
-                           REGS_CONS=int(cfg["REGS_CONS"]), VAR_TILES=P["has_mask"], ITEMS=items),
-                      key=call_key(P["q"], P["k"], P["v"], P["bias16"], P["mask"], out, extra=(rows, grid)),
-                      num_warps=4, maxnreg=int(cfg["maxnreg"]))
+        return launch(
+            _LAUNCHES,
+            kern,
+            grid,
+            (
+                q_desc, k_desc, v_desc, b_desc, out, P["mask"] if P["has_mask"] else dummy,
+                P["rowinfo"] if P["has_mask"] else dummy, out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+                P["smb"], P["smi"], P["srb"], P["sri"], N, SQ, SK, H, n_q, n_r, n_items, P["scale"], *coords["q"],
+                *coords["k"], *coords["v"],
+            ),
+            dict(
+                BLOCK_N=bn,
+                HEAD_DIM=D,
+                STAGES=stages,
+                HAS_MASK=has_mask,
+                REGS_CONS=int(cfg["REGS_CONS"]),
+                VAR_TILES=P["has_mask"],
+                ITEMS=items,
+            ),
+            key=call_key(P["q"], P["k"], P["v"], P["bias16"], P["mask"], out, extra=(rows, grid)),
+            num_warps=4,
+            maxnreg=int(cfg["maxnreg"]),
+        )
 
     if P["has_mask"]:
-        # two passes over the work items, split on the device by the per-row table: the mask-free kernel variant takes the
-        # items whose rows all equal the OR pattern folded into the bias (every item, for padding masks), the per-key-select
-        # variant takes the rest (an empty pass costs a few microseconds of table reads)
+        # Two launches: items that need no per-key masking, then the rest. Each kernel selects its items from `RowInfo`.
         ck = launch_(1, False)
         launch_(2, True)
     else:
         ck = launch_(0, False)
-    INFO.clear(); INFO.update(P["info"])
+    INFO.clear()
+    INFO.update(P["info"])
     if ck is not None:
-        INFO["kernel"] = dict(n_regs=getattr(ck, "n_regs", None), n_spills=getattr(ck, "n_spills", None), shared=getattr(getattr(ck, "metadata", None), "shared", None))
+        INFO["kernel"] = dict(
+            n_regs=getattr(ck, "n_regs", None),
+            n_spills=getattr(ck, "n_spills", None),
+            shared=getattr(getattr(ck, "metadata", None), "shared", None),
+        )
     return out
 
 
 def _gen_dirs():
-    """Where a generated kernel module is written, in order: ``_GEN_DIR`` (<this directory>/_gen — a writable install: unchanged); under a
-    read-only tree (a container image's file system, a shared read-only checkout) the kit's JIT root
-    ``<MODEL_OPT_JIT_ROOT>[/<MODEL_OPT_STACK_KEY>]/opt_core_gen/triattn_pkg/triton/triattn/_gen``, then ``<tempdir>/opt_core_gen-uid<uid>/triattn_pkg/triton/triattn/_gen``.  The generated
-    source is byte-identical wherever it lands (the Triton cache keys on the source text, not the path)."""
+    """Return candidate directories for generated kernel modules, in order of preference."""
     rel = os.path.join("triattn_pkg", "triton", "triattn", "_gen")
     dirs = [_GEN_DIR]
     root = os.environ.get("MODEL_OPT_JIT_ROOT")
@@ -370,15 +400,16 @@ def _gen_dirs():
         key = os.environ.get("MODEL_OPT_STACK_KEY")
         dirs.append(os.path.join(root, key, "opt_core_gen", rel) if key else os.path.join(root, "opt_core_gen", rel))
     import tempfile
+
     dirs.append(os.path.join(tempfile.gettempdir(), "opt_core_gen-uid%d" % os.getuid(), rel))
     return dirs
 
 
 def _gen_file(fname: str, src: str) -> str:
-    """The generated module's path: the first directory of ``_gen_dirs()`` that may hold generated source (``_gen_why_not``) and that holds
-    ``src`` under ``fname`` byte for byte when this returns.  A file already there is compared with ``src``: equal bytes are kept, anything
-    else is refused by name and replaced (atomically); a directory where it cannot be replaced is skipped as if absent.  The bytes on disk
-    are never imported -- ``kernel_for`` runs ``src`` itself (``_gen_exec``)."""
+    """Write `src` as `fname` in the first usable directory and return its path.
+
+    An existing file with different bytes is replaced atomically.
+    """
     data = src.encode()
     err = None
     for d in _gen_dirs():
@@ -395,11 +426,15 @@ def _gen_file(fname: str, src: str) -> str:
                 tmp = path + f".tmp{os.getpid()}"
                 if os.path.lexists(tmp):
                     os.unlink(tmp)
-                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:   # O_EXCL: never through a link left at that name
+                # O_EXCL avoids writing through a symlink left at `tmp`.
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
                     f.write(data)
                 os.replace(tmp, path)
                 if found is False:
-                    _gen_say(f"file {path}", "its bytes were not the generated source; replaced by the generated source (nothing to fix)")
+                    _gen_say(
+                        f"file {path}",
+                        "its bytes were not the generated source; replaced by the generated source (nothing to fix)",
+                    )
             return path
         except OSError as e:
             err = e
@@ -407,26 +442,35 @@ def _gen_file(fname: str, src: str) -> str:
             if found is True:
                 return path
             if found is False:
-                _gen_say(f"file {path}", f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
-                                         "skipped as if absent, the next location serves; to use this location delete that file")
+                _gen_say(
+                    f"file {path}",
+                    f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
+                    "skipped as if absent, the next location serves; to use this location delete that file",
+                )
     raise err
 
 
 def _gen_why_not(d: str):
-    """Why directory ``d`` may not hold generated source, else None -- the cache directories' rule: group or others can write it, or its
-    owner is neither this user nor root (uid 0 accepts any owner: in a container the bound directories belong to the host user)."""
+    """Return the reason directory `d` cannot be used for generated source, or None.
+
+    When running as root, accept any owner because container bind mounts belong to the host user.
+    """
     st = os.stat(d)
     if st.st_mode & 0o022:
         return f"group or others can write it (mode {st.st_mode & 0o7777:04o}; to use it: chmod go-w)"
     uid = os.getuid()
     if uid != 0 and st.st_uid not in (0, uid):
-        return f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it a directory of this user)"
+        return (
+            f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it "
+            "a directory of this user)"
+        )
     return None
 
 
 def _gen_found(path: str, data: bytes):
-    """What is at ``path``: None -- nothing; True -- a regular file (not a link) whose bytes are exactly ``data``; False -- anything else."""
+    """Return None if `path` is absent, True if it is a regular file holding `data`, else False."""
     import stat
+
     try:
         mode = os.lstat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
@@ -446,7 +490,7 @@ _GEN_SAID = set()
 
 
 def _gen_say(what: str, why: str) -> None:
-    """One stderr line per refused directory or file, once per process."""
+    """Print one stderr warning per rejected file or directory per process."""
     if what not in _GEN_SAID:
         _GEN_SAID.add(what)
         sys.stderr.write(f"[opt_core] GENERATED-SOURCE refused {what}: {why}\n")
@@ -454,9 +498,12 @@ def _gen_say(what: str, why: str) -> None:
 
 
 def _gen_exec(mod, src: str, path: str) -> None:
-    """Run the generated source in ``mod``.  The code object is compiled from ``src`` -- the text this process generated -- with ``path`` as
-    its file name: neither the bytes at ``path`` nor a cached .pyc beside it are read.  The line cache is primed with ``src`` first, so
-    inspect.getsourcelines (how the Triton JIT reads a kernel's text) returns it without reading ``path`` either."""
+    """Execute `src` in `mod` without reading `path` or a cached .pyc.
+
+    The line cache is primed with `src` so that the Triton JIT gets the kernel source without
+    reading `path` either.
+    """
     import linecache
+
     linecache.cache[path] = (len(src), None, src.splitlines(True), path)
     exec(compile(src, path, "exec", dont_inherit=True), mod.__dict__)

@@ -1,10 +1,12 @@
-"""k2b_lse_kernel.py -- the K2B flash triangle-attention forward (kernels/fpf_triatt_k2b/triatt_k2b.py::_flash_triattn_fwd, carried
-unmodified there) with ONE addition for the differentiable row: the kernel also stores each query row's log-sum-exp (fp32, log2 units) --
-the statistic a flash-attention backward reads instead of re-running the forward.  The body below is _flash_triattn_fwd verbatim (its
-_attend / _row_step device functions are imported from the carried module, not copied) plus the parameter `Lse` and the marked epilogue;
-the attention output it stores is the same arithmetic in the same order, so `Out` is bit-identical to the forward-only kernel's (asserted
-on the recorded vectors).  Compiled ahead of time by csrc/build.py (step k2bl) into bin/k2b/sm_*/k2bl_fwd_*.cubin;
-never imported at prediction time (it needs triton; the JAX images do not have it).  Licence / provenance: as the carried kernel (NOTICE)."""
+"""Triangle-attention flash forward that also stores each query row's log-sum-exp.
+
+Follows kernels/fpf_triatt_k2b/triatt_k2b.py::_flash_triattn_fwd. `Out` matches the
+forward-only kernel bit for bit. Compiled ahead of time by csrc/build.py. Do not import this at prediction time,
+because it requires Triton. Licence / provenance: as for that kernel (NOTICE file).
+
+The body below is _flash_triattn_fwd verbatim, plus the `Lse` parameter and its epilogue.
+"""
+
 import os
 import sys
 
@@ -14,18 +16,18 @@ import triton.language as tl
 _K2B_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "fpf_triatt_k2b")
 if _K2B_DIR not in sys.path:
     sys.path.insert(0, _K2B_DIR)
-import triatt_k2b as _K          # noqa: E402  (the carried kernel module, by its own loader convention)
+import triatt_k2b as _K  # noqa: E402
 
 _attend = _K._attend
 
 
 @triton.jit
 def _flash_triattn_fwd_lse(
-    Q, K, V, Bias32, Bias16, Flags, Mask, Out, Lse,     # Lse: fp32 [B, N_ROWS, H, SEQ_Q] dense -- log2-units logsumexp of every query row
+    Q, K, V, Bias32, Bias16, Flags, Mask, Out, Lse,     # Lse: fp32 [B, N_ROWS, H, SEQ_Q], each query row's log-sum-exp in log2 units. Lse must be contiguous because the kernel takes no strides for it.
     sqb, sqi, sqh, sqq,
     skb, ski, skh, skk,
     svb, svi, svh, svk,
-    sbb, sbh, sbq,              # strides of the prepared bias buffers [B,1,H,SQ,SKp] (unit key stride)
+    sbb, sbh, sbq,  # Strides of the prepared bias buffers [B, 1, H, SQ, SKp].
     smb, smi, smk,
     sob, soi, soh, soq,
     N_ROWS, SEQ_Q, SEQ_K, H, n_flags,
@@ -35,12 +37,12 @@ def _flash_triattn_fwd_lse(
     BLOCK_N: tl.constexpr,
     ROWS: tl.constexpr,
     HAS_MASK: tl.constexpr,
-    EXP_MODE: tl.constexpr,     # 0: natural-domain logits, FFMA+ex2 (default); 1: log2e folded into scale/bias; 2: libdevice expf
-    BIAS16: tl.constexpr,       # 1: use the 16-bit copy of the bias when Flags say the fp32->16-bit cast was lossless
-    ORDER: tl.constexpr,        # 0: q-tile index fastest (CTAs in flight share rows' K/V); 1: row-group index fastest (share bias tiles)
-    MSCAN: tl.constexpr,        # chunk size of the per-program mask-row scan
-    NFLAG: tl.constexpr,        # upper bound on the number of bias-prep flags scanned
-    IP: tl.constexpr,           # tl.dot input precision for fp32 inputs: 'tf32' (the stock OpenFold3 class: TF32 einsum), 'tf32x3', 'ieee'
+    EXP_MODE: tl.constexpr,  # 0: exp, 1: exp2 with log2(e) folded into scale and bias, 2: libdevice expf.
+    BIAS16: tl.constexpr,  # 1: read the 16-bit bias copy when its cast was lossless.
+    ORDER: tl.constexpr,
+    MSCAN: tl.constexpr,
+    NFLAG: tl.constexpr,
+    IP: tl.constexpr,  # tl.dot input precision for fp32 inputs: 'tf32', 'tf32x3' or 'ieee'.
 ):
     if ORDER == 0:
         pid_q = tl.program_id(0)
@@ -53,7 +55,7 @@ def _flash_triattn_fwd_lse(
     h = (pid_bh % H).to(tl.int64)
 
     offs_m = pid_q * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_mc = tl.minimum(offs_m, SEQ_Q - 1)          # clamped query indices for loads (stores are masked)
+    offs_mc = tl.minimum(offs_m, SEQ_Q - 1)  # Clamp query indices for loads. Stores are masked.
     offs_d = tl.arange(0, HEAD_DIM)
     offs_n = tl.arange(0, BLOCK_N)
 
@@ -64,7 +66,6 @@ def _flash_triattn_fwd_lse(
         bias_scale = 1.0
         qk_scale2 = qk_scale
 
-    # shared, loop-invariant offset tiles (int32) -- rows differ only by a scalar base pointer
     k_off = offs_n[:, None] * skk + offs_d[None, :]
     v_off = offs_n[:, None] * svk + offs_d[None, :]
     m_off = offs_n * smk
@@ -100,15 +101,13 @@ def _flash_triattn_fwd_lse(
         vb3 = V + b * svb + i3 * svi + h * svh
         mb3 = Mask + b * smb + i3 * smi
 
-    # ---- per-program uniform decisions ------------------------------------------------------------------------------------
-    # (1) 16-bit bias tiles only if EVERY prep program tested a lossless cast (then the fp32 values reconstructed in
-    #     registers are identical to the fp32 bias -> bit-exact the same arithmetic, half the L2 traffic for the bias).
+    # Use 16-bit bias tiles only if every prep program found the cast lossless.
     use16 = False
     if BIAS16:
         foffs = tl.arange(0, NFLAG)
         fmin = tl.min(tl.load(Flags + foffs, mask=foffs < n_flags, other=1), 0)
         use16 = fmin != 0
-    # (2) mask: scan the ROWS mask rows this program owns; all keys unmasked -> mask-free loop (bit-identical for such rows)
+    # Take the mask-free loop if none of this program's keys are masked.
     all_unmasked = True
     if HAS_MASK:
         soff = tl.arange(0, MSCAN)
@@ -147,7 +146,6 @@ def _flash_triattn_fwd_lse(
                 bias32_bh, b_off, k_off, v_off, m_off, offs_n, skk, svk, smk, sbq, SEQ_K, qk_scale2, bias_scale,
                 HEAD_DIM=HEAD_DIM, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, ROWS=ROWS, APPLY_MASK=True, EXP_MODE=EXP_MODE, IP=IP)
 
-    # ---- epilogue ----------------------------------------------------------------------------------------------------------
     row_ok = (offs_m < SEQ_Q)[:, None]
     o_off = offs_mc[:, None] * soq + offs_d[None, :]
     o_bh = Out + b * sob + h * soh
@@ -157,16 +155,20 @@ def _flash_triattn_fwd_lse(
     if ROWS >= 4:
         tl.store(o_bh + i2 * soi + o_off, (acc2 / l2[:, None]).to(Out.dtype.element_ty), mask=row_ok & ((r0 + 2) < N_ROWS))
         tl.store(o_bh + i3 * soi + o_off, (acc3 / l3[:, None]).to(Out.dtype.element_ty), mask=row_ok & ((r0 + 3) < N_ROWS))
-    # ---- added epilogue: the softmax statistics the backward needs, as ONE fp32 number per query row --------------------------
-    # lse2 = log2(sum_k 2^(s2_k)) in the base-2 logit domain (EXP_MODE 1: m, l are already base-2), i.e. (m + ln l) * log2e in the
-    # natural domain (EXP_MODE 0 / 2).  Dense [B, N_ROWS, H, SEQ_Q]: offset ((b*N_ROWS + i)*H + h)*SEQ_Q + q -- no new stride arguments.
+    # ---- added epilogue: Save one fp32 softmax statistic per query row for the backward pass.
+    # The log-sum-exp is stored in base 2 for every `EXP_MODE`.
     rowv = offs_m < SEQ_Q
     l_bh = Lse + (b * N_ROWS * H + h) * SEQ_Q
     if EXP_MODE == 1:
-        e0 = m0 + tl.math.log2(l0); e1 = m1 + tl.math.log2(l1); e2 = m2 + tl.math.log2(l2); e3 = m3 + tl.math.log2(l3)
+        e0 = m0 + tl.math.log2(l0)
+        e1 = m1 + tl.math.log2(l1)
+        e2 = m2 + tl.math.log2(l2)
+        e3 = m3 + tl.math.log2(l3)
     else:
-        e0 = (m0 + tl.log(l0)) * 1.4426950408889634; e1 = (m1 + tl.log(l1)) * 1.4426950408889634
-        e2 = (m2 + tl.log(l2)) * 1.4426950408889634; e3 = (m3 + tl.log(l3)) * 1.4426950408889634
+        e0 = (m0 + tl.log(l0)) * 1.4426950408889634
+        e1 = (m1 + tl.log(l1)) * 1.4426950408889634
+        e2 = (m2 + tl.log(l2)) * 1.4426950408889634
+        e3 = (m3 + tl.log(l3)) * 1.4426950408889634
     tl.store(l_bh + i0 * H * SEQ_Q + offs_mc, e0, mask=rowv)
     if ROWS >= 2:
         tl.store(l_bh + i1 * H * SEQ_Q + offs_mc, e1, mask=rowv & ((r0 + 1) < N_ROWS))

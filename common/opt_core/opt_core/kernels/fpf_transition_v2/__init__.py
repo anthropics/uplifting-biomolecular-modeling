@@ -1,1 +1,1 @@
-"""fpf_transition_v2: the AF3-family SwiGLU transition with mask + residual folded, one kernel per call (kernel.py)."""
+"""Fused SwiGLU transition kernel for AlphaFold3-style models, with masking and residual add."""

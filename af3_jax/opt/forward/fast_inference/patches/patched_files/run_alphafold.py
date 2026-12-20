@@ -17,6 +17,10 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11):
+# adds feature prefetching and a background output writer, tries autotuning only
+# once, and fixes bugs.
+
 """AlphaFold 3 structure prediction script.
 
 AlphaFold 3 source code is licensed under Apache License, Version 2.0. To view a
@@ -29,15 +33,23 @@ https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 """
 
 from collections.abc import Callable, Sequence
+import atexit
+import bz2
 import collections
 import concurrent.futures
+import contextlib
 import csv
+import ctypes
 import dataclasses
 import datetime
 import enum
 import functools
+import gc
+import gzip
 import io
 import logging
+import lzma
+import multiprocessing.connection
 import os
 import pathlib
 
@@ -48,10 +60,12 @@ logging.getLogger('tokamax').setLevel(logging.CRITICAL)
 import shutil
 import string
 import textwrap
+import threading
 import time
 import typing
 from typing import overload
 import warnings
+import zipfile
 
 from absl import app
 from absl import flags
@@ -78,6 +92,27 @@ import jax
 from jax import numpy as jnp
 import numpy as np
 import tokamax
+import zstandard
+
+
+@atexit.register
+def _finish_open_files():
+  """Flush plain files and close compressed ones at exit.
+
+  When run by the kit's launchers, Python doesn't close files left open here.
+  """
+  plain = io.TextIOWrapper, io.BufferedWriter, io.BufferedRandom
+  compressed = gzip.GzipFile, zipfile.ZipFile, bz2.BZ2File, lzma.LZMAFile
+  files = gc.get_referrers(*plain, *compressed)
+  # A zstd writer can be reached only through its text wrapper.
+  files += [each.buffer for each in files if type(each) is io.TextIOWrapper]
+  compressed += (zstandard.ZstdCompressionWriter,)
+  # Flush twice, since compressed files can wrap plain files and be wrapped by them.
+  for kinds, method in (plain, 'flush'), (compressed, 'close'), (plain, 'flush'):
+    for file in (each for each in files if type(each) in kinds):
+      with contextlib.suppress(OSError, ValueError):
+        getattr(file, method)()
+
 
 _HOME_DIR = epath.Path('~').expanduser()
 _DEFAULT_MODEL_DIR = _HOME_DIR / 'models'
@@ -662,12 +697,8 @@ class ModelRunner:
         print(f'Tokamax autotune cache saved to {self._autotune_cache_path}')
         print('Subsequent runs will load this cache and skip autotuning.')
       except Exception as e:  # pylint: disable=broad-except
-        # Autotune not supported on this device/jaxlib combo; runs fine without
-        # it. Fast-inference patch: remember the failure so the (10-25 s)
-        # attempt is not repeated for every new bucket, and say so once: the
-        # cause, and tokamax's rule for a shape with no autotuning-table entry
-        # (its packaged per-GPU tables, else tokamax_autotuning_cache_miss_fallback:
-        # heuristics | autotune | error), which is what applies from here on.
+        # Autotuning may be unsupported on this device or jaxlib version. Inference works without it.
+        # Fast-inference patch: remember the failure so autotuning is not retried.
         self._autotune_failed = True
         try:
           from tokamax import config as tokamax_config  # pylint: disable=g-import-not-at-top
@@ -751,6 +782,13 @@ class ResultsForSeed:
   distogram: np.ndarray | None = None
 
 
+# Keep each input's userCCD entries out of the shared CCD cache.
+_load_ccd = chemical_components._load_ccd_pickle_cached
+chemical_components._load_ccd_pickle_cached = lambda path: (
+    collections.ChainMap({}, _load_ccd(path))
+)
+
+
 def _featurise_one_seed(
     fold_input: folding_input.Input,
     seed: int,
@@ -760,7 +798,7 @@ def _featurise_one_seed(
     resolve_msa_overlaps: bool,
     fix_standalone_glycans: bool,
 ) -> features.BatchDict:
-  """Featurises one seed of one fold input exactly as featurise_input does."""
+  """Featurise one seed of a fold input exactly as `featurise_input` does."""
   ccd = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
   single_seed_input = dataclasses.replace(fold_input, rng_seeds=(seed,))
   return featurisation.featurise_input(
@@ -775,12 +813,24 @@ def _featurise_one_seed(
   )[0]
 
 
-class FeaturisationPrefetcher:
-  """Featurises (fold input, seed) items in worker processes ahead of the GPU.
+def _end_with_a_worker(pool):
+  """Break the pool if a worker dies, so callers don't hang on a partial result."""
+  workers, pipe = [*pool._processes.values()], pool._result_queue._writer
 
-  Items are submitted in the exact order the main loop will consume them; each
-  item is computed by `_featurise_one_seed`, i.e. by the same code with the same
-  per-seed RandomState as the sequential path, so features are identical.
+  def watch():
+    ended = multiprocessing.connection.wait([w.sentinel for w in workers])
+    if any(w.join() or w.exitcode for w in workers if w.sentinel in ended):
+      for worker in workers:
+        worker.kill()
+      pipe.close()
+
+  threading.Thread(target=watch, daemon=True).start()
+
+
+class FeaturisationPrefetcher:
+  """Featurise (fold input, seed) items in worker processes ahead of the GPU.
+
+  Items must be enqueued in the order that `get` will request them.
   """
 
   def __init__(self, num_workers: int, prefetch: int):
@@ -788,26 +838,43 @@ class FeaturisationPrefetcher:
     import multiprocessing
 
     self._pool = concurrent.futures.ProcessPoolExecutor(
-        max_workers=num_workers, mp_context=multiprocessing.get_context('fork')
+        max_workers=num_workers,
+        mp_context=multiprocessing.get_context('fork'),
+        # Set PR_SET_PDEATHSIG to SIGKILL, so that workers end with this process.
+        initializer=lambda: ctypes.CDLL(None).prctl(1, 9),
     )
+    # Workers could hang freeing the parent's GPU arrays.
+    os.register_at_fork(after_in_child=gc.freeze)
     self._prefetch = max(1, prefetch)
     self._pending = collections.OrderedDict()
     self._queue = collections.deque()
 
   def enqueue(self, key, fold_input, seed, **featurise_kwargs):
+    # The pool forks all its workers on the first submit, so call `_end_with_a_worker` after it.
+    first = not self._pool._processes
     self._queue.append((key, fold_input, seed, featurise_kwargs))
     self._top_up()
+    if first:
+      _end_with_a_worker(self._pool)
 
   def _top_up(self):
     while self._queue and len(self._pending) < self._prefetch:
+      if self._queue[0][0] in self._pending:
+        break  # Wait for the earlier item with the same key.
       key, fold_input, seed, kw = self._queue.popleft()
-      self._pending[key] = self._pool.submit(_featurise_one_seed, fold_input, seed, **kw)
+      self._pending[key] = (fold_input, kw), self._pool.submit(_featurise_one_seed, fold_input, seed, **kw)
 
-  def get(self, key) -> features.BatchDict:
+  def get(self, key, fold_input, options) -> features.BatchDict:
     self._top_up()
     if key not in self._pending:
       raise KeyError(f'Featurisation item {key} was never enqueued.')
-    example = self._pending.pop(key).result()
+    requested, future = self._pending.pop(key)
+    if requested != (fold_input, options):
+      raise ValueError(
+          'The script changes a job after its features are requested. Pass'
+          ' --featurisation_workers=0 to turn off feature prefetching.'
+      )
+    example = future.result()
     self._top_up()
     return example
 
@@ -815,14 +882,13 @@ class FeaturisationPrefetcher:
     self._pool.shutdown(wait=False, cancel_futures=True)
 
 
-class OutputWriter:
-  """One writer thread behind the GPU (--output_writer): fold job i's result
-  extraction and output writing run on it while fold job i+1's inference runs.
+_AT_END = contextlib.ExitStack()
 
-  Tasks run strictly in submission order on the one thread (per-seed
-  extraction, then the job's write), so a job's write sees its extractions
-  finished; a failure on the thread is re-raised in the main thread at the
-  next submission or at drain().
+
+class OutputWriter:
+  """Run result extraction and output writing on a single background thread.
+
+  Tasks run in submission order. A task's exception is re-raised by a later `submit` or by `drain`.
   """
 
   def __init__(self):
@@ -830,17 +896,27 @@ class OutputWriter:
         max_workers=1, thread_name_prefix='output_writer'
     )
     self._pending: list[concurrent.futures.Future] = []
+    # Finish pending writes even if a later input fails.
+    _AT_END.callback(self._pool.shutdown)
 
   def submit(self, fn, *args, **kwargs) -> concurrent.futures.Future:
     for done in [f for f in self._pending if f.done()]:
       self._pending.remove(done)
-      done.result()  # re-raise an earlier extraction / write failure here
+      done.result()  # Re-raise an earlier failure from the writer thread.
     future = self._pool.submit(fn, *args, **kwargs)
     self._pending.append(future)
     return future
 
+  def submit_job(self, fn) -> concurrent.futures.Future:
+    """Submit a job's last task, and wait for earlier jobs if over 4 GiB is queued."""
+    future = self.submit(fn)
+    future.ends_job = True
+    if sum(getattr(f, 'nbytes', 0) for f in self._pending) > 4 << 30:
+      concurrent.futures.wait([f for f in self._pending if hasattr(f, 'ends_job')][:-4])
+    return future
+
   def drain(self) -> None:
-    """Blocks until every submitted extraction and write has finished."""
+    """Block until every submitted task has finished."""
     pending, self._pending = self._pending, []
     for future in pending:
       future.result()
@@ -864,30 +940,27 @@ def predict_structure(
 ) -> Sequence[ResultsForSeed] | Sequence[concurrent.futures.Future]:
   """Runs the full inference pipeline to predict structures for each seed.
 
-  With a `writer` (--output_writer) each seed's result extraction is submitted
-  to the writer thread as soon as its inference returns and the per-seed
-  entries are futures of ResultsForSeed, resolved in seed order on that thread.
+  With a `writer`, return futures of ResultsForSeed, extracted on the writer thread.
   """
 
   print(f'Featurising data with {len(fold_input.rng_seeds)} seed(s)...')
   featurisation_start_time = time.time()
+  options = dict(
+      buckets=buckets,
+      ref_max_modified_date=ref_max_modified_date,
+      conformer_max_iterations=conformer_max_iterations,
+      resolve_msa_overlaps=resolve_msa_overlaps,
+      fix_standalone_glycans=fix_standalone_glycans,
+  )
   if prefetcher is None:
-    ccd = chemical_components.Ccd(user_ccd=fold_input.user_ccd)
-    featurised_examples = featurisation.featurise_input(
-        fold_input=fold_input,
-        buckets=buckets,
-        ccd=ccd,
-        verbose=True,
-        ref_max_modified_date=ref_max_modified_date,
-        conformer_max_iterations=conformer_max_iterations,
-        resolve_msa_overlaps=resolve_msa_overlaps,
-        fix_standalone_glycans=fix_standalone_glycans,
-    )
+    featurised_examples = [
+        _featurise_one_seed(fold_input, seed, **options)
+        for seed in fold_input.rng_seeds
+    ]
   else:
-    # Lazily fetched per seed below (featurised in worker processes while the
-    # GPU runs earlier seeds / earlier fold inputs).
+    # Fetch each seed's example lazily from the worker processes.
     featurised_examples = (
-        prefetcher.get((fold_input.name, seed_idx))
+        prefetcher.get((fold_input.name, seed_idx), fold_input, options)
         for seed_idx in range(len(fold_input.rng_seeds))
     )
   print(
@@ -939,9 +1012,11 @@ def predict_structure(
     if writer is None:
       all_inference_results.append(extract())
     else:
-      # --output_writer: extracted on the writer thread while the next seed /
-      # fold job runs; the entry is a Future[ResultsForSeed].
+      # Extract on the writer thread while the next seed or fold job runs.
       all_inference_results.append(writer.submit(extract))
+      all_inference_results[-1].nbytes = sum(
+          getattr(x, 'nbytes', 0) for x in jax.tree.leaves((example, result))
+      )
       del example, result
   print(
       'Running model inference and extracting output structures with'
@@ -1239,10 +1314,8 @@ def process_fold_input(
 
     if writer is None:
       return write(all_inference_results)
-    # --output_writer: the per-seed entries are futures resolved on the writer
-    # thread ahead of this task (one thread, submission order); the job is
-    # written there while the caller moves on to the next fold job.
-    return writer.submit(
+    # The per-seed futures finish first, since the writer runs tasks in order on one thread.
+    return writer.submit_job(
         lambda futures=all_inference_results: write(
             [f.result() for f in futures]
         )
@@ -1252,6 +1325,13 @@ def process_fold_input(
   return output
 
 
+@contextlib.contextmanager
+def _finishing_writes():
+  with _AT_END:
+    yield
+
+
+@_finishing_writes()
 def main(_):
   # Suppress tokamax noise: autotuning cache-miss spam and CPU-fallback errors
   # for gated_linear_unit (tokamax logs at ERROR but handles the fallback).
@@ -1463,28 +1543,38 @@ def main(_):
       and data_pipeline_config is None
       and not _USE_MSA_SERVER.value
   ):
-    # Fast-inference patch: featurise (fold input, seed) items in worker
-    # processes ahead of the GPU. Requires the inference-only mode (inputs
-    # already carry MSAs/templates), so every input is known up front.
-    fold_inputs = list(fold_inputs)
-    if _NUM_SEEDS.value is not None:
-      fold_inputs = [fi.with_multiple_seeds(_NUM_SEEDS.value) for fi in fold_inputs]
+    # Fast-inference patch: featurise in worker processes ahead of the GPU. Only for inference-only runs.
     prefetcher = FeaturisationPrefetcher(
         num_workers=_FEATURISATION_WORKERS.value,
         prefetch=_FEATURISATION_PREFETCH.value,
     )
-    for fi in fold_inputs:
-      for seed_idx, seed in enumerate(fi.rng_seeds):
-        prefetcher.enqueue(
-            (fi.name, seed_idx),
-            fi,
-            seed,
-            buckets=buckets_for_inference,
-            ref_max_modified_date=max_template_date,
-            conformer_max_iterations=_CONFORMER_MAX_ITERATIONS.value,
-            resolve_msa_overlaps=_RESOLVE_MSA_OVERLAPS.value,
-            fix_standalone_glycans=_FIX_STANDALONE_GLYCANS.value,
-        )
+
+    def requested_ahead(inputs):
+      ahead = collections.deque()
+      try:
+        for fi in inputs:
+          if _NUM_SEEDS.value is not None:
+            fi = fi.with_multiple_seeds(_NUM_SEEDS.value)
+          for seed_idx, seed in enumerate(fi.rng_seeds):
+            prefetcher.enqueue(
+                (fi.name, seed_idx),
+                fi,
+                seed,
+                buckets=buckets_for_inference,
+                ref_max_modified_date=max_template_date,
+                conformer_max_iterations=_CONFORMER_MAX_ITERATIONS.value,
+                resolve_msa_overlaps=_RESOLVE_MSA_OVERLAPS.value,
+                fix_standalone_glycans=_FIX_STANDALONE_GLYCANS.value,
+            )
+          ahead.append(fi)
+          if len(ahead) > _FEATURISATION_PREFETCH.value:
+            yield ahead.popleft()
+      except Exception:
+        yield from ahead  # Still fold the inputs that loaded before the one that failed.
+        raise
+      yield from ahead
+
+    fold_inputs = requested_ahead(fold_inputs)
     print(
         f'Featurisation prefetch enabled: {_FEATURISATION_WORKERS.value} worker'
         f' process(es), {_FEATURISATION_PREFETCH.value} item(s) ahead.'
@@ -1499,7 +1589,12 @@ def main(_):
     )
 
   num_fold_inputs = 0
+  folders = set()
   for fold_input in fold_inputs:
+    # Output directories for repeated names get a timestamp in whole seconds, so wait to avoid reusing one.
+    if fold_input.sanitised_name() in folders:
+      time.sleep(1)
+    folders.add(fold_input.sanitised_name())
     if _NUM_SEEDS.value is not None and prefetcher is None:
       print(f'Expanding fold job {fold_input.name} to {_NUM_SEEDS.value} seeds')
       fold_input = fold_input.with_multiple_seeds(_NUM_SEEDS.value)
@@ -1529,7 +1624,7 @@ def main(_):
     num_fold_inputs += 1
 
   if writer is not None:
-    writer.shutdown()  # every pending job extracted and written ('Fold job ... done' printed) before the run reports done
+    writer.shutdown()  # Write every pending job before reporting done.
   if prefetcher is not None:
     prefetcher.shutdown()
   print(f'Done running {num_fold_inputs} fold jobs.')

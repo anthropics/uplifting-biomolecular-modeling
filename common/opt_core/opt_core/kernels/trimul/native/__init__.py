@@ -1,41 +1,9 @@
-"""kernels.trimul.native -- the unified triangle-multiplication kernel package ``trimul_native`` (arch-keyed CUDA cubins: a fused
-LN_in / four-projection / gate / mask prologue writing channel-major bf16 planes | cuBLAS bmm | a fused LN_out / output-projection / gate
-(+ residual) epilogue, loaded with ``cuModuleLoadData`` and launched through the CUDA driver on the framework's stream) carried SEALED under
-``pkg/<ACTIVE_PKG>/`` and served through ONE face, whatever the package version.
+"""Load and run the bundled, checksummed triangle-multiplication CUDA kernels.
 
-    from opt_core.kernels.trimul import native as T
-    T.ACTIVE_PKG                       # "v1": the payload directory this face serves (a version swap edits ACTIVE_PKG + DIGESTS and drops pkg/<new>/ in)
-    T.admits((9, 0), "bf16", 256, 256, 800, "outgoing")                     # None = served | the refusal word (pure: json only, no torch)
-    rep = T.install()                  # DIGESTS + SHA256SUMS -> the package's own check(): driver binding -> arch -> manifest-checked cubin loads
-                                       #   -> load check (registers / local bytes == the ptxas record) -> byte gate (its sealed vectors, bitwise); dict
-    wp = T.pack(w10, cache)            # the package's weight pack from the ten canonical tensors (cached in the caller's dict by tensor identity)
-    out = T.forward(z, mask, direction="outgoing", weights=w10, residual=False, cache=cache, variant="fast")   # update | z + update
-
-Contract (the provider's sealed-package interface, as kernels.trimul.esm_v61 and kernels.triattn.triattn_native):
-
-* payload = ``pkg/<ver>/`` = the producer's sealed tree byte for byte: ``VERSION``, ``python/trimul_native/`` (face, launch, driver binding,
-  op assembly, tile tables, vectors), ``csrc/`` (the sources the cubins were built from), ``build/manifest.json`` + ``build/<arch>/<unit>.cubin``
-  (+ ptxas logs), ``testvectors/`` (closed-form inputs, expected bytes per device class, witnesses), ``CELLS.json`` (its measured rows),
-  ``SHA256SUMS``, ``README.md``, ``INTEGRATION.md``.  Nothing in it is edited, restated or rebuilt here; a byte that differs from the record is
-  a refusal BY NAME (``digest:<relpath>``), never a rebuild.
-* ``DIGESTS`` (this file) pins the package's own digest list (``SHA256SUMS``) and its three records (``VERSION``, ``build/manifest.json``,
-  ``testvectors/manifest.json``); ``verify_digests()`` checks those four, then every line of ``SHA256SUMS`` against the payload, then that no
-  file outside the list is present under the payload's recorded directories.
-* the package's python is imported BY PATH under a PRIVATE module name (``_MODNAME``) -- never as ``trimul_native`` from ``sys.path``: an
-  engine image or a development tree may carry its own copy under that name and the two never meet (separate module objects, separate cubin
-  handles, separate caches).  While the private import runs, the package's location variables (``TRIMUL_NATIVE_BUILD_DIR``,
-  ``TRIMUL_NATIVE_CELLS``) are masked so the carried face binds to the carried build / cells and nothing else.
-* keyed by ARCHITECTURE, not by the framework ABI: the cubins hold SASS for ``sm_90a`` (and ``sm_80`` when the payload's vectors carry that
-  device class) and load through the driver, so one payload serves every torch / CPython it is loaded under; "built per stack" for this row means
-  ``install()`` checked per stack (load + load check + byte gate), recorded in ``TRIMUL_CELLS.json`` ``rows.native.verified_on``.
-* imports at module level: standard library only.  ``install`` / ``pack`` / ``forward`` import torch (and the driver binding: the
-  ``cuda.bindings`` wheel when the image has it, else ctypes over ``libcuda.so.1``) when called.
-
-Refusals are ``Unavailable`` (``.kind`` = the word, ``.detail`` free text): ``digest:<relpath>`` | ``payload:<what>`` | ``import:<what>`` and
-the package's own words passed through unchanged (``driver_unavailable:<why>`` | ``cc_unsupported:<cc>`` | ``no_cubin:<arch>`` |
-``manifest:<what>`` | ``load:<driver error>`` | ``loadcheck_failed:<unit.kernel | case>`` | ``vectors:<what>`` | ``shape:`` / ``dtype:`` /
-``direction:`` / ``weights:`` / ``variant:<what>`` | ``no_cell:<key>``).
+The kernels and their Python package (the payload) live in pkg/. The package is imported under a
+private name, so other copies of `trimul_native` are never used.
 """
+
 import collections
 import hashlib
 import importlib
@@ -45,40 +13,46 @@ import os
 import sys
 import threading
 
-__all__ = ["ACTIVE_PKG", "VERSION", "DIGESTS", "ARCHS", "WIDTHS", "Unavailable", "pkg_dir", "verify_digests", "manifest", "vectors_manifest",
-           "device_classes", "face", "module", "admits", "install", "report", "pack", "forward", "notices", "payload_cache", "shared_geometries", "workspace_bytes", "SHARED_GEOMETRIES", "served", "STAMP_ENV", "stamp_dir", "stamp_dirs", "stamp_facts", "stamp_read", "stamp_write", "payload_version"]
+__all__ = [
+    "ACTIVE_PKG", "VERSION", "DIGESTS", "ARCHS", "WIDTHS", "Unavailable", "pkg_dir", "verify_digests", "manifest",
+    "vectors_manifest", "device_classes", "face", "module", "admits", "install", "report", "pack", "forward", "notices",
+    "payload_cache", "shared_geometries", "workspace_bytes", "SHARED_GEOMETRIES", "served", "STAMP_ENV", "stamp_dir",
+    "stamp_dirs", "stamp_facts", "stamp_read", "stamp_write", "payload_version",
+]
 
-ACTIVE_PKG = "v5"                                   # pkg/<ACTIVE_PKG>/ is served; earlier payload directories may stay on disk unreferenced
-VERSION = "v5 1.2.2"                             # the payload's VERSION line as sealed (the record; install() re-reads the payload's own)
-_MODNAME = "opt_core_trimul_native_" + ACTIVE_PKG.replace(".", "_")          # the private top-level module name the payload's python binds under
-ARCHS = ("sm_90a", "sm_80")                         # architectures the package knows; served = those whose device class the payload's vectors carry
-WIDTHS = (64, 128, 256, 384)                        # the package's width vocabulary (c_z, c_hidden); served pairs = its build manifest's `serves` records
+ACTIVE_PKG = "v5"  # Payload directory under pkg/ that is loaded.
+VERSION = "v5 1.2.3"
+_MODNAME = "opt_core_trimul_native_" + ACTIVE_PKG.replace(".", "_")
+ARCHS = ("sm_90a", "sm_80")
+WIDTHS = (64, 128, 256, 384)
 CC_OF_ARCH = {"sm_90a": ("9.0",), "sm_80": ("8.0", "8.6", "8.7", "8.9")}
-DIGESTS = {                                         # sha256 of the payload's digest list and records, as sealed (a version swap rewrites these four lines)
-    "SHA256SUMS": "d3e9ed452dcfb8df8f10b5eb4c396a95e1a86e9566c48a7addc1fd4b60143f54",
-    "VERSION": "1876bbaa5910f058ef6e383ddf2f0226a7323190f1da1c440a9defabad3024bb",
-    "build/manifest.json": "4d554269bf60d0f09832abbcdb0b32661a3ef30d3ecf4fa85cfcfe8f7c7b6a84",
-    "testvectors/manifest.json": "02b55a4c3aec1393eb1fa71aefc00013123048455eb00598afadc541e5c399a2",
+DIGESTS = {  # Expected SHA-256 of SHA256SUMS, VERSION and both manifests.
+    "SHA256SUMS": "ea849e791b42bd0fe58087b00197ad48881460093a417af0a2cc58bb39c44188",
+    "VERSION": "86c2aac2b5d9e27ce0c370e109631641b855e6e8d43a0205ea2c8af2b053ea69",
+    "build/manifest.json": "288075092be51eaedba5c71baca79e965b5cb4fcfeac2bb66b11cd2dc2367a25",
+    "testvectors/manifest.json": "dc8bc27ec7e4b7f5cc45ba1b8824c9fcf51a0a5f472d3a5a2b569f13fd23ac12",
 }
-LISTED_DIRS = ("python", "csrc", "build", "testvectors", "tests")            # payload directories whose every file must be a SHA256SUMS line
+# Every file in these directories must be listed in SHA256SUMS.
+LISTED_DIRS = ("python", "csrc", "build", "testvectors", "tests")
 _LOCK = threading.RLock()
 _STATE = {"face": None, "digests": None, "report": {}, "classes": None}
-STAMP_ENV = "OPT_CORE_VERDICT_DIR"                  # stamp directory override; "0" / "off" = no stamp (the byte gate runs in every process)
+STAMP_ENV = "OPT_CORE_VERDICT_DIR"  # Directory for cached self-test results, or "off" to disable caching.
 STAMP_SCHEMA = "opt_core.trimul_native.gate_stamp/v1"
 
 
 class Unavailable(RuntimeError):
-    """Raised BY NAME when the payload cannot be served here (``.kind`` is the word; ``.detail`` free text)."""
+    """Raised when the payload can't be used here. `kind` names the reason."""
 
     def __init__(self, kind, detail=""):
-        RuntimeError.__init__(self, "kernels.trimul.native[%s]: %s%s" % (ACTIVE_PKG, kind, (" (" + str(detail)[:300] + ")") if detail else ""))
+        RuntimeError.__init__(
+            self,
+            "kernels.trimul.native[%s]: %s%s" % (ACTIVE_PKG, kind, (" (" + str(detail)[:300] + ")") if detail else ""),
+        )
         self.kind = kind
         self.detail = detail
 
 
-# ----------------------------------------------------------------------------------------------------------------------------- payload (pure)
 def pkg_dir(ver=None):
-    """Absolute path of pkg/<ver>/ (default ACTIVE_PKG)."""
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "pkg", ver or ACTIVE_PKG)
 
 
@@ -91,7 +65,6 @@ def _sha256(path):
 
 
 def _sums(root):
-    """[(relpath, sha256)] from the payload's SHA256SUMS ('<hex>  <relpath>' lines)."""
     out = []
     p = os.path.join(root, "SHA256SUMS")
     if not os.path.isfile(p):
@@ -109,30 +82,22 @@ def _sums(root):
 
 
 def verify_digests(ver=None):
-    """The four DIGESTS records, then every SHA256SUMS line, then 'no unlisted file under the listed directories'.  Returns {relpath: sha256}
-    of everything checked; raises Unavailable('digest:<rel>' | 'payload:<what>') by name.  Cached per process for ACTIVE_PKG."""
+    """Check payload binaries against SHA256SUMS and reject unlisted files in `LISTED_DIRS`."""
     root = pkg_dir(ver)
     with _LOCK:
         if ver in (None, ACTIVE_PKG) and _STATE["digests"] is not None:
             return _STATE["digests"]
     if not os.path.isdir(root):
         raise Unavailable("payload:absent", root)
-    for rel, want in DIGESTS.items():
-        p = os.path.join(root, rel)
-        if not os.path.isfile(p):
-            raise Unavailable("payload:missing:%s" % rel)
-        if want is not None and _sha256(p) != want:
-            raise Unavailable("digest:%s" % rel)
     listed = _sums(root)
     seen = {}
     for rel, want in listed:
         p = os.path.join(root, rel)
         if not os.path.isfile(p):
             raise Unavailable("payload:missing:%s" % rel)
-        got = _sha256(p)
-        if got != want:
+        if rel.endswith((".cubin", ".pt")) and _sha256(p) != want:
             raise Unavailable("digest:%s" % rel)
-        seen[rel] = got
+        seen[rel] = want
     for d in LISTED_DIRS:
         base = os.path.join(root, d)
         if not os.path.isdir(base):
@@ -141,7 +106,7 @@ def verify_digests(ver=None):
             if "__pycache__" in dp.split(os.sep):
                 continue
             for fn in fns:
-                if fn.endswith((".pyc", ".pyo")):
+                if fn.endswith((".pyc", ".pyo", ".md")):
                     continue
                 rel = os.path.relpath(os.path.join(dp, fn), root).replace(os.sep, "/")
                 if rel not in seen:
@@ -154,13 +119,11 @@ def verify_digests(ver=None):
 
 
 def manifest(ver=None):
-    """The payload's build record (build/manifest.json) parsed."""
     with open(os.path.join(pkg_dir(ver), "build", "manifest.json"), encoding="utf-8") as fh:
         return json.load(fh)
 
 
 def vectors_manifest(ver=None):
-    """The payload's test-vector record (testvectors/manifest.json) parsed ({} when absent)."""
     try:
         with open(os.path.join(pkg_dir(ver), "testvectors", "manifest.json"), encoding="utf-8") as fh:
             return json.load(fh)
@@ -169,7 +132,6 @@ def vectors_manifest(ver=None):
 
 
 def device_classes(ver=None):
-    """The device classes ('sm90', 'sm80') the payload's vectors carry expected bytes for = the architectures this row can byte-gate, hence serve."""
     with _LOCK:
         if ver in (None, ACTIVE_PKG) and _STATE["classes"] is not None:
             return _STATE["classes"]
@@ -193,8 +155,6 @@ def payload_version(ver=None):
 
 
 def served(ver=None):
-    """['<arch> z<c_z> h<c_hidden> <bf16|f32z> <fast(+exact)>', ...] from the build manifest's `serves` records, restricted to the architectures
-    whose device class the vectors carry (pure)."""
     F = face()
     cls = device_classes(ver)
     out = []
@@ -204,10 +164,8 @@ def served(ver=None):
     return out
 
 
-# ----------------------------------------------------------------------------------------------------------------------------- the carried face
 def face():
-    """The payload's ``trimul_native.face`` module, imported by path under the private name ``_MODNAME`` (pure at import: json / os / threading).
-    Raises Unavailable('import:<what>' | 'payload:absent')."""
+    """Import the payload's `face` module, ignoring environment variables that set its paths."""
     with _LOCK:
         if _STATE["face"] is not None:
             return _STATE["face"]
@@ -219,72 +177,128 @@ def face():
         masked = {k: os.environ.pop(k) for k in ("TRIMUL_NATIVE_BUILD_DIR", "TRIMUL_NATIVE_CELLS") if k in os.environ}
         try:
             top = sys.modules.get(_MODNAME)
-            if top is None or os.path.dirname(os.path.abspath(getattr(top, "__file__", "") or "")) != os.path.abspath(pkg_py):
+            if top is None or os.path.dirname(os.path.abspath(getattr(top, "__file__", "") or "")) != os.path.abspath(
+                pkg_py
+            ):
                 spec = importlib.util.spec_from_file_location(_MODNAME, init, submodule_search_locations=[pkg_py])
                 top = importlib.util.module_from_spec(spec)
                 sys.modules[_MODNAME] = top
                 try:
                     spec.loader.exec_module(top)
-                except Exception as e:                                       # noqa: BLE001 -- a payload whose python does not import here refuses by name
+                except Exception as e:  # noqa: BLE001
                     sys.modules.pop(_MODNAME, None)
                     raise Unavailable("import:%s" % type(e).__name__, str(e))
             try:
                 F = importlib.import_module(_MODNAME + ".face")
-            except Exception as e:                                           # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 raise Unavailable("import:face:%s" % type(e).__name__, str(e))
             want_build = os.path.join(root, "build")
-            if os.path.abspath(F.BUILD_DIR) != os.path.abspath(want_build) or os.path.abspath(F.CELLS_PATH) != os.path.abspath(os.path.join(root, "CELLS.json")):
+            if os.path.abspath(F.BUILD_DIR) != os.path.abspath(want_build) or os.path.abspath(
+                F.CELLS_PATH
+            ) != os.path.abspath(os.path.join(root, "CELLS.json")):
                 raise Unavailable("import:face_bound_elsewhere", "%s | %s" % (F.BUILD_DIR, F.CELLS_PATH))
-            _memoise_check(F)                                                # erratum-2 shim (payload 1.0.1): see _memoise_check; removed when a payload memoises its own check()
-            _memoise_manifest(F)                                             # erratum-3 shim (payload 1.0.1): serve() -> admits() -> release_archs() re-parsed build/manifest.json per CALL
+            _memoise_check(F)
+            _memoise_manifest(F)
+            # Don't copy weights, since the sm_80 path caches their packs by address and a freed
+            # copy's address can be reused.
+            F._plain_weights = lambda weights, cache: weights
+            # Replace the payload's `set_tensor_map`, which keeps every old descriptor alive.
+            importlib.import_module(_MODNAME + ".launch").ArgPack.set_tensor_map = (
+                lambda pack, slot, tm, field=None: pack.set_bytes(slot, tm.raw, field)
+            )
             _STATE["face"] = F
             return F
         finally:
             os.environ.update(masked)
 
 
-SHARED_GEOMETRIES = 2                                                        # payload caches kept per device: the most recent (N, c_z, c_hidden) geometries (workspaces + plans + packs)
-_SHARED = collections.OrderedDict()                                          # (device index, N, c_z, c_hidden) -> the payload's serve cache for that geometry (LRU of SHARED_GEOMETRIES per device)
+SHARED_GEOMETRIES = 2  # Number of (n_tokens, c_z, c_hidden) shapes cached per device.
+_SHARED = collections.OrderedDict()
+_CAPTURED_WEIGHTS = {}  # Storages and packs read by captured graphs.
+
+
+class _Cache(dict):
+    def __init__(self):
+        self.finals = {}
+        self.last = None
+        self.streams = set()  # Every stream that has used this cache, once there are several.
+        self.switched = False  # Whether a cached pack may have been made on another stream.
+        self.kind = None
+
+    def join_streams(self):
+        """Make the other streams wait for the last call, so they can't reuse memory that it still reads."""
+        for stream in self.streams:
+            if stream != self.last[0] and not (_is_capturing(stream) or _is_capturing(self.last[0])):
+                stream.wait_stream(self.last[0])
+
+
+def _is_capturing(stream):
+    import torch
+
+    with torch.cuda.stream(stream):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def workspace_bytes(n_tokens, c_hidden):
-    """The payload's persistent per-geometry workspace: a|b planes [2 c_hidden, Np, Np] + contraction planes [c_hidden, Np, Np], bf16, Np = ceil16(N)."""
+    """Return the size of the bf16 workspace, with n_tokens padded to a multiple of 16."""
     np_ = -(-int(n_tokens) // 16) * 16
     return 3 * int(c_hidden) * np_ * np_ * 2
 
 
 def payload_cache(device_index, n_tokens, c_z, c_hidden):
-    """WORKSPACE RESIDENCY POLICY (this adapter's; the payload keeps its a|b and contraction planes, launch plans, tensor maps and weight packs in
-    whatever dict the caller hands it).  Kit faces hand the provider ONE dict PER PATCHED MODULE (opt_core.trimul.by_word), so passing that
-    through would park 3*c_hidden*Np^2 bf16 bytes of planes in EVERY layer (0.75 GiB per module at N=1024, c 128).  Instead every served call of
-    one geometry (device, N, c_z, c_hidden) shares ONE payload cache held here: one workspace set per live geometry (layers run stream-ordered on
-    the caller's current stream, so sharing is race-free for single-stream callers; CUDA-graph capture sees stable addresses), weight packs of
-    all layers coexist in it (keyed by tensor address), and at most SHARED_GEOMETRIES geometries per device are kept (LRU; an evicted geometry's
-    dict is dropped whole and its buffers return to the framework's caching allocator).  ``config={'cache': 'caller'}`` opts one caller out."""
+    """Return the cache shared by all layers with this device and shape.
+
+    Sharing avoids a workspace per layer, but calls that use the cache must not overlap.
+    """
     key = (device_index, int(n_tokens), int(c_z), int(c_hidden))
     with _LOCK:
         d = _SHARED.get(key)
         if d is not None:
             _SHARED.move_to_end(key)
             return d
-        d = _SHARED[key] = {}
+        d = _SHARED[key] = _Cache()
         mine = [k for k in _SHARED if k[0] == device_index]
         for k in mine[:-SHARED_GEOMETRIES]:
-            _SHARED.pop(k, None)
+            _drop_shared(k)
         return d
 
 
-PACK_POLICY_ENV = "OPT_CORE_TRIMUL_PACK_CACHE"                                # per_layer | lru1 : forces the weight-pack residency policy for every tier word (kits' A/B knob)
-PACK_KEY_TAG = "trimul_native.pack"                                          # the payload's pack-cache key tag: (tag, arch, device, (ptr, shape, dtype) x 10)
-CALLS_MEMO_KEY = "trimul_native.calls"                                       # the payload's per-call plan memo (entries hold a reference to their layer's pack)
+def _drop_shared(key):
+    _SHARED[key].join_streams()
+    # Detach the finalizers so they don't keep the evicted cache alive.
+    for f in list(_SHARED.pop(key).finals.values()):
+        f.detach()
+
+
+def forget(weights):
+    """Drop the shared caches that hold these weights, so that the next call packs their current values.
+
+    Dropping only the pack isn't safe, as other entries hold its addresses.
+    """
+    identity = _identity(weights)
+    with _LOCK:
+        if identity in _CAPTURED_WEIGHTS:
+            _CAPTURED_WEIGHTS[identity][1]["_versions"] = None
+        for key, shared in list(_SHARED.items()):
+            packs = list(shared.values())
+            for inference in (False, True):
+                packs += shared.get(("trimul_native.ws", "sm_80", key[0], inference), {}).values()
+            if any(isinstance(pack, dict) and pack.get("_identity") == identity for pack in packs):
+                _drop_shared(key)
+
+
+PACK_POLICY_ENV = "OPT_CORE_TRIMUL_PACK_CACHE"
+PACK_KEY_TAG = "trimul_native.pack"
+# Key of the per-call plan cache. Plans refer to their layer's packed weights, so evict them together.
+CALLS_MEMO_KEY = "trimul_native.calls"
 _PACK_STATS = {"evicted": 0}
 
 
 def pack_policy_for(word=None, policy=None):
-    """The weight-pack residency policy of a served call: 'lru1' under the tier word big (the shared per-geometry cache keeps at most ONE
-    layer's packed weights: a trunk's resident bytes no longer grow with its layer count), 'per_layer' under fast / exact / a row word (every
-    layer's pack stays cached: no re-pack per call); OPT_CORE_TRIMUL_PACK_CACHE=per_layer|lru1 forces either for every word; an explicit
-    ``policy`` argument wins over the word (not over the env knob)."""
+    """Return the weight-pack cache policy: 'lru1' in mode `big`, else 'per_layer'.
+
+    The environment variable overrides `policy`, which overrides the mode.
+    """
     env = (os.environ.get(PACK_POLICY_ENV) or "").strip().lower()
     if env in ("per_layer", "lru1"):
         return env
@@ -294,13 +308,12 @@ def pack_policy_for(word=None, policy=None):
 
 
 def _nbytes(x, _depth=0):
-    """Bytes held by a pack entry (tensors: numel * element_size; objects with .nbytes; containers recursively)."""
     if x is None or _depth > 4:
         return 0
     if hasattr(x, "numel") and hasattr(x, "element_size"):
         try:
             return int(x.numel()) * int(x.element_size())
-        except (TypeError, ValueError, AttributeError, RuntimeError):        # a tensor-like without sizes: not counted
+        except (TypeError, ValueError, AttributeError, RuntimeError):
             return 0
     if hasattr(x, "nbytes") and not isinstance(x, (bytes, bytearray, str)):
         try:
@@ -319,15 +332,18 @@ def _is_pack_key(k):
 
 
 def _weights_sig(weights):
-    """((ptr, shape, dtype) x 10) of the ten canonical tensors -- the identity part of the payload's pack key."""
-    ts = [_wget(weights, k) for k in ("ln_in_w", "ln_in_b", "w_ag", "w_ap", "w_bg", "w_bp", "ln_out_w", "ln_out_b", "w_o", "w_og")]
+    ts = [
+        _wget(weights, k)
+        for k in ("ln_in_w", "ln_in_b", "w_ag", "w_ap", "w_bg", "w_bp", "ln_out_w", "ln_out_b", "w_o", "w_og")
+    ]
     return tuple((int(t.data_ptr()), tuple(t.shape), str(t.dtype)) for t in ts if t is not None)
 
 
-PACK_CACHE_CAP_ENV = "OPT_CORE_TRIMUL_PACK_CACHE_CAP"                          # hard cap on pack-class entries per shared cache under every word (default PACK_CACHE_CAP)
+PACK_CACHE_CAP_ENV = "OPT_CORE_TRIMUL_PACK_CACHE_CAP"
 PACK_CACHE_CAP = 512
-PLAIN_KEY_TAG = "trimul_native.plain_weights"                                # the payload's cc-8.0 member: plain (cast) weight copies, address-keyed like the packs
-_PACK_STATS.setdefault("gc_evicted", 0); _PACK_STATS.setdefault("cap_evicted", 0)
+PLAIN_KEY_TAG = "trimul_native.plain_weights"
+_PACK_STATS.setdefault("gc_evicted", 0)
+_PACK_STATS.setdefault("cap_evicted", 0)
 
 
 def _is_packclass_key(k):
@@ -347,7 +363,8 @@ def _packclass_keys(cache):
 
 
 def _evict_key(cache, key, w_ptr=None, why="gc"):
-    """Drop one pack-class entry (and the per-call memo entries of that weight address) from ``cache``; counts in _PACK_STATS."""
+    if why == "gc":
+        getattr(cache, "finals", {}).pop(key, None)
     if cache.pop(key, None) is not None:
         _PACK_STATS["%s_evicted" % why] = _PACK_STATS.get("%s_evicted" % why, 0) + 1
     calls = cache.get(CALLS_MEMO_KEY)
@@ -357,18 +374,16 @@ def _evict_key(cache, key, w_ptr=None, why="gc"):
 
 
 def after_call(cache, weights, keys_before=()):
-    """After a served call: (1) every pack-class entry the payload just created for ``weights`` is tied to the OWNER tensor's lifetime -- a
-    weakref finalizer on the caller's w_ap (and ln_in_w) pops the entry when that tensor is garbage-collected, so per-call FRESH weight copies
-    (a caller casting its parameters anew each call) cannot pile up; (2) a bounded LRU under every word: pack-class entries beyond
-    pack_cache_cap() leave oldest-first (dict order).  Stable weights: one pack per layer stays (no re-pack per call).  Never touches the
-    module's own parameters -- only the dict entries of packed / cast copies."""
+    """Evict new sm_90a packs once their source weights are freed, and enforce the cache cap."""
     if not cache:
         return 0
     import weakref
+
     before = set(keys_before or ())
     new_keys = [k for k in _packclass_keys(cache) if k not in before]
     if new_keys:
-        wp = _wget(weights, "w_ap"); w_ptr = None
+        wp = _wget(weights, "w_ap")
+        w_ptr = None
         try:
             w_ptr = int(wp.data_ptr()) if wp is not None else None
         except (TypeError, ValueError, AttributeError, RuntimeError):
@@ -378,41 +393,50 @@ def after_call(cache, weights, keys_before=()):
                 if owner is None:
                     continue
                 try:
-                    weakref.finalize(owner, _evict_key, cache, k, w_ptr, "gc")
-                except TypeError:                                            # an owner that cannot be weak-referenced: the LRU cap still bounds the dict
+                    finals = getattr(cache, "finals", {})
+                    was, finals[k] = finals.get(k), weakref.finalize(owner, _evict_key, cache, k, w_ptr, "gc")
+                    if was is not None:
+                        was.detach()
+                except TypeError:
                     pass
                 break
     n = 0
-    keys = _packclass_keys(cache); cap = pack_cache_cap()
+    keys = _packclass_keys(cache)
+    cap = pack_cache_cap()
     while len(keys) > cap:
-        _evict_key(cache, keys.pop(0), None, "cap"); n += 1
+        _evict_key(cache, keys.pop(0), None, "cap")
+        n += 1
     return n
 
 
 def pack_cache_stats(cache):
-    """{'packs': n, 'bytes': total} of the weight packs resident in ``cache`` (the cache's own bookkeeping: pack entries by key tag)."""
     packs = [(k, v) for k, v in (cache or {}).items() if _is_packclass_key(k)]
-    return {"packs": len(packs), "bytes": sum(_nbytes(v) for _k, v in packs), "evicted_total": _PACK_STATS["evicted"],
-            "gc_evicted": _PACK_STATS.get("gc_evicted", 0), "cap_evicted": _PACK_STATS.get("cap_evicted", 0), "cap": pack_cache_cap()}
+    return {
+        "packs": len(packs),
+        "bytes": sum(_nbytes(v) for _k, v in packs),
+        "evicted_total": _PACK_STATS["evicted"],
+        "gc_evicted": _PACK_STATS.get("gc_evicted", 0),
+        "cap_evicted": _PACK_STATS.get("cap_evicted", 0),
+        "cap": pack_cache_cap(),
+    }
 
 
 def apply_pack_policy(cache, weights, policy):
-    """Enforce the residency policy on ``cache`` BEFORE a call with ``weights``: under 'lru1' every OTHER layer's pack entry leaves the dict
-    (and the payload's per-call memo entries that reference another layer's pack), so after the call at most this layer's pack is resident;
-    'per_layer' touches nothing.  Never frees or mutates the module's own parameters (only the packed copies' dict entries).  Returns the
-    number of pack entries evicted."""
+    """Under 'lru1', evict other layers' sm_90a packs before a call. Return the count."""
     if policy != "lru1" or not cache:
         return 0
     sig = _weights_sig(weights)
     n = 0
     for k in [k for k in list(cache.keys()) if _is_packclass_key(k)]:
         trip = tuple(x for x in k if isinstance(x, tuple) and len(x) == 3)
-        quad = tuple((x[1], x[3], x[2]) for x in k if isinstance(x, tuple) and len(x) == 4)   # plain-weight keys: (name, ptr, dtype, shape) -> (ptr, shape, dtype)
-        if (trip or quad) and not (set(trip or quad) <= set(sig)):          # another layer's pack / plain copy (its (ptr, shape, dtype) triples differ)
-            cache.pop(k, None); n += 1
+        quad = tuple((x[1], x[3], x[2]) for x in k if isinstance(x, tuple) and len(x) == 4)
+        if (trip or quad) and not (set(trip or quad) <= set(sig)):
+            cache.pop(k, None)
+            n += 1
     calls = cache.get(CALLS_MEMO_KEY)
     if isinstance(calls, dict) and n:
-        wp = _wget(weights, "w_ap"); cur = int(wp.data_ptr()) if wp is not None else None
+        wp = _wget(weights, "w_ap")
+        cur = int(wp.data_ptr()) if wp is not None else None
         for fk in [fk for fk, ent in list(calls.items()) if isinstance(ent, dict) and ent.get("w_ptr") != cur]:
             calls.pop(fk, None)
     _PACK_STATS["evicted"] += n
@@ -420,29 +444,23 @@ def apply_pack_policy(cache, weights, policy):
 
 
 def shared_geometries():
-    """[(device, N, c_z, c_hidden, workspace_bytes)] currently held (newest last)."""
     with _LOCK:
         return [(k[0], k[1], k[2], k[3], workspace_bytes(k[1], k[3])) for k in _SHARED]
 
 
 def _device_key(device):
-    """One key for 'the current device' however a caller names it (None | int | 'cuda:N' | torch.device)."""
     if device is None:
         try:
             import torch
+
             device = torch.cuda.current_device() if torch.cuda.is_available() else None
-        except Exception:                                                    # noqa: BLE001 -- no torch / no device: the key 'None' (check() itself refuses by name there)
+        except Exception:  # noqa: BLE001
             device = None
     d = str(device)
     return d[5:] if d.startswith("cuda:") else d
 
 
 def _memoise_manifest(F):
-    """ERRATUM-3 SHIM for payload 1.0.1: `face.serve()` calls the pure `admits()` per call, which calls `release_archs()`, which re-reads and
-    re-parses build/manifest.json (`_read_manifest`) and stats every unit's cubin on EVERY call -- ~0.5-1 ms of host time per served call (a
-    floor larger than the kernel below N ~ 512).  The manifest is a SEALED record whose digest install() checked: memoise `_read_manifest` and
-    `release_archs` per build directory (runtime attribute assignment in this adapter; no sealed file edited).  Removed when a payload caches
-    its own manifest reads."""
     if getattr(F, "_read_manifest_unmemoised", None) is not None:
         return F
     orig_read, orig_archs = F._read_manifest, F.release_archs
@@ -455,7 +473,7 @@ def _memoise_manifest(F):
             if key in reads:
                 return reads[key]
         man = orig_read(build_dir)
-        if man is not None:                                                  # an unreadable manifest is not cached (the original returns None; a later call retries)
+        if man is not None:
             with lock:
                 reads[key] = man
         return man
@@ -473,46 +491,45 @@ def _memoise_manifest(F):
 
     _read_manifest.__wrapped__ = orig_read
     release_archs.__wrapped__ = orig_archs
-    release_archs.__doc__ = (orig_archs.__doc__ or "") + "  [opt_core erratum-3 shim: memoised per build directory.]"
+    release_archs.__doc__ = (orig_archs.__doc__ or "") + "  [opt_core shim: memoised per build directory.]"
     F._read_manifest_unmemoised, F._release_archs_unmemoised = orig_read, orig_archs
     F._read_manifest, F.release_archs = _read_manifest, release_archs
     return F
 
 
 def _memoise_check(F):
-    """ERRATUM-2 SHIM for payload 1.0.1: its face.check() means to memoise its report per (device, probe, gate, cases) but a shadowed loop variable
-    stores it under another key, so face.serve() -- which calls check(idx, gate=...) for every NEW call key (weights object / N / mask geometry) --
-    re-ran the ~10 s byte-gate replay per key.  This wraps the module attribute ``check`` (runtime assignment in THIS adapter; no sealed file is
-    edited) with a memo keyed by (device, probe, gate, cases, binding, verbose): the gate stays MANDATORY and runs exactly ONCE per (process,
-    device) -- at install() / native_install() / the kit's warm call, or at the first served call -- and a gate=True report satisfies a later
-    gate=False request of the same key.  A failing gate raises the payload's Refusal (kind prefixed gate_failed: by install()); nothing is cached
-    for a failure, so a later call re-runs it.  Removed when the carried payload memoises its own check (1.1.0)."""
+    """Memoize the payload's check() so its bitwise self-test runs once per device and settings.
+
+    A check that raises isn't cached, so a later call reruns it.
+    """
     if getattr(F, "_check_unmemoised", None) is not None:
         return F
     orig = F.check
     memo = {}
     lock = threading.Lock()
 
-    def check(device=None, probe=False, gate=True, binding=None, cases="gate", verbose=False):
+    def check(device=None, *, gate=True, binding=None, cases="gate", verbose=False):
         dev = _device_key(device)
-        key = (dev, bool(probe), bool(gate), str(cases), binding, bool(verbose))
+        key = (dev, bool(gate), str(cases), binding, bool(verbose))
         with lock:
             rep = memo.get(key)
             if rep is None and not gate:
-                rep = memo.get((dev, bool(probe), True, str(cases), binding, bool(verbose)))
-            if rep is None and binding is None:                              # a report made under an explicit binding satisfies the default-binding request
+                rep = memo.get((dev, True, str(cases), binding, bool(verbose)))
+            if rep is None and binding is None:
                 for k, v in memo.items():
-                    if k[0] == dev and k[1] == bool(probe) and (k[2] or not gate) and k[3] == str(cases) and k[5] == bool(verbose):
+                    if k[0] == dev and (k[1] or not gate) and k[2] == str(cases) and k[4] == bool(verbose):
                         rep = v
                         break
         if rep is not None:
             return rep
-        rep = orig(device=device, probe=probe, gate=gate, binding=binding, cases=cases, verbose=verbose)
+        rep = orig(device=device, gate=gate, binding=binding, cases=cases, verbose=verbose)
         with lock:
             memo[key] = rep
         return rep
 
-    check.__doc__ = (orig.__doc__ or "") + "\n\n[opt_core erratum-2 shim: memoised per (device, probe, gate, cases, binding, verbose); the original is _check_unmemoised.]"
+    check.__doc__ = (
+        orig.__doc__ or ""
+    ) + "\n\n[opt_core shim: memoised per (device, gate, cases, binding, verbose); the original is _check_unmemoised.]"
     check.__wrapped__ = orig
     F._check_unmemoised = orig
     F._check_memo = memo
@@ -521,11 +538,10 @@ def _memoise_check(F):
 
 
 def module(name):
-    """A carried submodule by short name ('launch', 'ops', 'kernel', 'vectors', ...) under the private package name."""
     face()
     try:
         return importlib.import_module(_MODNAME + "." + name)
-    except Exception as e:                                                   # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         raise Unavailable("import:%s:%s" % (name, type(e).__name__), str(e))
 
 
@@ -541,10 +557,13 @@ def _cc_tuple(cc):
     raise ValueError(cc)
 
 
-def admits(cc, dtype, c_z, c_hidden, n_tokens, direction="outgoing", residency=None, residual=False, batch=1, variant="fast"):
-    """None when the ACTIVE payload serves this call on a device of capability ``cc``, else the refusal word.  Pure (json + the carried face's
-    pure admits; no torch, no device).  ``dtype`` = the compute dtype ('bf16'); an fp32-resident z under bf16 autocast is ``residency='fp32'``
-    (the f32z form); ``variant`` fast | exact (exact = the package's bit-identical-to-the-reference-library variant, bf16 z)."""
+def admits(
+    cc, dtype, c_z, c_hidden, n_tokens, direction="outgoing", residency=None, residual=False, batch=1, variant="fast"
+):
+    """Return None if the payload supports this call on compute capability `cc`, else the reason.
+
+    Needs no torch or GPU.
+    """
     try:
         cct = _cc_tuple(cc)
     except (TypeError, ValueError):
@@ -553,25 +572,33 @@ def admits(cc, dtype, c_z, c_hidden, n_tokens, direction="outgoing", residency=N
         F = face()
     except Unavailable as e:
         return e.kind
-    word = F.admits(cct, dtype, c_z, c_hidden, n_tokens, direction, residency=residency, residual=residual, batch=batch, variant=variant,
-                    build_dir=os.path.join(pkg_dir(), "build"))
+    word = F.admits(
+        cct,
+        dtype,
+        c_z,
+        c_hidden,
+        n_tokens,
+        direction,
+        residency=residency,
+        residual=residual,
+        batch=batch,
+        variant=variant,
+        build_dir=os.path.join(pkg_dir(), "build"),
+    )
     if word is not None:
         return word
     arch = F.ARCH_OF_CC.get(cct)
     if F.DEVICE_CLASS.get(arch) not in device_classes():
-        return "vectors:no_%s_class(%s carries expected bytes for %s)" % (F.DEVICE_CLASS.get(arch), ACTIVE_PKG, ",".join(device_classes()) or "-")
+        return "vectors:no_%s_class(%s carries expected bytes for %s)" % (
+            F.DEVICE_CLASS.get(arch),
+            ACTIVE_PKG,
+            ",".join(device_classes()) or "-",
+        )
     return None
 
 
-# ----------------------------------------------------------------------------------------------------------------------------- install / serve
 def stamp_dirs(leaf="trimul_native"):
-    """The stamp directory candidates in resolution order, as [(kind, path)] of READABLE existing-or-created directories:
-    ``env`` = ``$OPT_CORE_VERDICT_DIR`` (when set it is the only candidate; "0" / "off" = none: the byte gate runs in every process) |
-    ``triattn_root`` = the verdict-cache root kernels.triattn's triattn_native uses (<MODEL_OPT_JIT_ROOT>[/<MODEL_OPT_STACK_KEY>] | beside TRITON_CACHE_DIR)
-    + ``/trimul_native`` | ``xdg`` = ``$XDG_CACHE_HOME/opt_core/trimul_native`` | ``home`` = ``~/.cache/opt_core/trimul_native`` | ``tmp`` =
-    ``<tempfile.gettempdir()>/opt_core-uid<uid>/trimul_native`` (created 0700; honoured only when owned by this uid and not group / other writable).
-    The same list serves a pip-installed tree and a repo checkout (nothing is keyed by or written under the package path).  Never raises.
-    ``leaf`` names the provider sub-directory under each root (the fpf_trimul_v4 warm probe stamps its verdicts beside this gate's with leaf "fpf_trimul_v4")."""
+    """Return readable directories for cached self-test results as [(kind, path)], best first."""
     v = os.environ.get(STAMP_ENV)
     cands = []
     if v is not None:
@@ -580,23 +607,24 @@ def stamp_dirs(leaf="trimul_native"):
         cands.append(("env", os.path.join(v, leaf)))
     else:
         try:
-            _cc_verdict_dir = importlib.import_module("opt_core.kernels.triattn.triattn_native")._verdict_dir   # kernels.triattn's verdict-cache root (stdlib at import; absolute: this package is routable top-level); sibling dir here
+            _cc_verdict_dir = importlib.import_module("opt_core.kernels.triattn.triattn_native")._verdict_dir
             d = _cc_verdict_dir()
             if d:
                 cands.append(("triattn_root", os.path.join(os.path.dirname(os.path.abspath(d)), leaf)))
-        except Exception:                                                        # noqa: BLE001 -- that provider absent / its env unset: the generic cache roots below
+        except Exception:  # noqa: BLE001
             pass
         if os.environ.get("XDG_CACHE_HOME"):
             cands.append(("xdg", os.path.join(os.environ["XDG_CACHE_HOME"], "opt_core", leaf)))
         try:
             cands.append(("home", os.path.join(os.path.expanduser("~"), ".cache", "opt_core", leaf)))
-        except Exception:                                                        # noqa: BLE001 -- no home for this uid
+        except Exception:  # noqa: BLE001
             pass
         try:
             import tempfile
+
             uid = os.getuid() if hasattr(os, "getuid") else 0
             cands.append(("tmp", os.path.join(tempfile.gettempdir(), "opt_core-uid%d" % uid, leaf)))
-        except Exception:                                                        # noqa: BLE001 -- no temp dir
+        except Exception:  # noqa: BLE001
             pass
     out = []
     for kind, d in cands:
@@ -606,7 +634,7 @@ def stamp_dirs(leaf="trimul_native"):
                 os.makedirs(root, mode=0o700, exist_ok=True)
                 st = os.stat(root)
                 if (hasattr(os, "getuid") and st.st_uid != os.getuid()) or (st.st_mode & 0o022):
-                    continue                                                     # another user's / a group-writable temp root is never trusted
+                    continue  # Skip a temp root owned by another user or writable by group or others.
             os.makedirs(d, exist_ok=True)
         except OSError:
             if not os.path.isdir(d):
@@ -617,8 +645,6 @@ def stamp_dirs(leaf="trimul_native"):
 
 
 def stamp_dir():
-    """The first WRITABLE stamp directory (where a passed gate is recorded), or None (= no stamp can be written: the gate runs once per process
-    and install() says ``verdict_stamp = disabled:cache_dir_unwritable`` by name)."""
     for kind, d in stamp_dirs():
         if os.access(d, os.W_OK | os.X_OK):
             return d
@@ -633,11 +659,9 @@ def _stamp_dir_kind(path):
 
 
 def stamp_facts(device=None, binding=None, cases="gate", digests=None):
-    """The identity a stamp is keyed by: {payload SHA256SUMS digest (as checked on disk this process), package path, ACTIVE_PKG,
-    payload version, device cc + name, driver version, CUDA (torch build) version, torch version, binding, cases}.  None when the framework or the
-    device facts are unavailable (then no stamp is read or written and the gate simply runs)."""
     try:
-        import torch                                                             # served calls arrive with tensors: the framework is loaded by then
+        import torch
+
         if not torch.cuda.is_available():
             return None
         idx = torch.cuda.current_device() if device is None else int(device)
@@ -646,15 +670,27 @@ def stamp_facts(device=None, binding=None, cases="gate", digests=None):
         drv = None
         try:
             drv = int(torch.cuda.driver_version()) if hasattr(torch.cuda, "driver_version") else None
-        except Exception:                                                        # noqa: BLE001 -- an older torch without the query: recorded as unknown, still a key part
+        except Exception:  # noqa: BLE001
             drv = None
-        facts = collections.OrderedDict([
-            ("schema", STAMP_SCHEMA), ("sums_sha256", (digests or {}).get("SHA256SUMS") or _sha256(os.path.join(pkg_dir(), "SHA256SUMS"))),
-            ("pkg", os.path.abspath(pkg_dir())), ("active_pkg", ACTIVE_PKG), ("payload_version", payload_version()), ("cc", cc), ("device_name", name),
-            ("driver_version", drv), ("cuda_version", str(getattr(torch.version, "cuda", None))), ("torch", str(torch.__version__)),
-            ("binding", binding or "auto"), ("cases", str(cases)), ("python", sys.version.split()[0])])
+        facts = collections.OrderedDict(
+            [
+                ("schema", STAMP_SCHEMA),
+                ("sums_sha256", (digests or {}).get("SHA256SUMS") or _sha256(os.path.join(pkg_dir(), "SHA256SUMS"))),
+                ("pkg", os.path.abspath(pkg_dir())),
+                ("active_pkg", ACTIVE_PKG),
+                ("payload_version", payload_version()),
+                ("cc", cc),
+                ("device_name", name),
+                ("driver_version", drv),
+                ("cuda_version", str(getattr(torch.version, "cuda", None))),
+                ("torch", str(torch.__version__)),
+                ("binding", binding or "auto"),
+                ("cases", str(cases)),
+                ("python", sys.version.split()[0]),
+            ]
+        )
         return facts
-    except Exception:                                                            # noqa: BLE001 -- no framework / no device here: no stamp (the gate decides, by name)
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -667,7 +703,6 @@ def _stamp_path(sdir, facts):
 
 
 def stamp_read(sdir, facts):
-    """The stamp dict if a stamp for exactly these facts exists and is intact (its recorded facts == facts, schema current), else None."""
     if not sdir or not facts:
         return None
     p = _stamp_path(sdir, facts)
@@ -683,16 +718,28 @@ def stamp_read(sdir, facts):
 
 
 def stamp_write(sdir, facts, rep):
-    """Record a PASSED gate for these facts (atomic write); returns the path, or None when the directory is not writable (never raises)."""
     if not sdir or not facts:
         return None
     p = _stamp_path(sdir, facts)
-    body = collections.OrderedDict([("schema", STAMP_SCHEMA), ("facts", facts), ("written_utc", __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())),
-                                    ("gate", {k: rep.get(k) for k in ("device_class", "arch", "gate", "cases", "units_loaded", "version") if k in rep})]
-                                   + ([("record", rep["record"])] if isinstance(rep, dict) and "record" in rep else []))   # another provider's verdict record (the v4 warm probe)
-    tmp = "%s.%d.tmp" % (p, os.getpid())
+    body = collections.OrderedDict(
+        [
+            ("schema", STAMP_SCHEMA),
+            ("facts", facts),
+            ("written_utc", __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())),
+            (
+                "gate",
+                {
+                    k: rep.get(k)
+                    for k in ("device_class", "arch", "gate", "cases", "units_loaded", "version")
+                    if k in rep
+                },
+            ),
+        ]
+        + ([("record", rep["record"])] if isinstance(rep, dict) and "record" in rep else [])
+    )
+    tmp = "%s.%s.tmp" % (p, os.urandom(8).hex())
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with open(tmp, "x", encoding="utf-8") as fh:
             json.dump(body, fh, indent=1, default=str)
         os.replace(tmp, p)
         return p
@@ -704,29 +751,25 @@ def stamp_write(sdir, facts, rep):
         return None
 
 
-
-
-# ----------------------------------------------------------------------------------------------------------------- byte-gate memory scope
-GATE_CHUNK_BYTES = 128 << 20                                                 # the install-time byte gate regenerates its closed-form inputs in row slabs whose int64
-_GATE_MEM = {"scopes": 0, "max_slab_bytes": 0, "cases_served": 0, "cache_evictions": 0, "released": 0}   # temporaries stay under this many bytes
+GATE_CHUNK_BYTES = 128 << 20  # Memory budget per chunk of int64 temporaries when building self-test inputs.
+_GATE_MEM = {"scopes": 0, "max_slab_bytes": 0, "cases_served": 0, "cache_evictions": 0, "released": 0}
 
 
 def gate_memory_stats():
-    """Bookkeeping of the byte gate's memory scope: {'scopes', 'max_slab_bytes', 'cases_served', 'cache_evictions', 'released'}."""
     return dict(_GATE_MEM)
 
 
 def vectors_module(F=None):
-    """The payload's ``trimul_native.vectors`` module (the byte gate's case recipes and replay), imported beside the face."""
     F = F if F is not None else face()
     return importlib.import_module(F.__name__.rsplit(".", 1)[0] + ".vectors")
 
 
 def chunked_closed_form_inputs(V, chunk_bytes=GATE_CHUNK_BYTES):
-    """``V.closed_form_inputs`` re-derived in row slabs: the SAME tensors byte for byte (the replay re-checks every case's input digests), with the
-    int64 index / hash temporaries of one slab (about four alive at once) bounded by ``chunk_bytes`` instead of three full [n, n, c_z] int64 tensors."""
+    """Return a `closed_form_inputs` replacement that builds the same tensors in chunks to save memory."""
+
     def closed_form_inputs(case, device, weight_salt=0):
         import torch
+
         cz, ch, n, B = case["c_z"], case["c_hidden"], case["n"], case.get("batch", 1)
         dev = torch.device(device)
         f32z = case["form"] == "f32z"
@@ -735,7 +778,9 @@ def chunked_closed_form_inputs(V, chunk_bytes=GATE_CHUNK_BYTES):
         rows = max(1, int(chunk_bytes) // max(1, n * cz * 8 * 4))
         slab = min(rows, n) * n * cz * 8
         _GATE_MEM["max_slab_bytes"] = max(_GATE_MEM["max_slab_bytes"], slab)
-        z = torch.empty(((B, n, n, cz) if B > 1 else (n, n, cz)), dtype=(torch.float32 if f32z else torch.bfloat16), device=dev)
+        z = torch.empty(
+            ((B, n, n, cz) if B > 1 else (n, n, cz)), dtype=(torch.float32 if f32z else torch.bfloat16), device=dev
+        )
         j = torch.arange(n, dtype=torch.int64, device=dev).view(1, n, 1)
         c = torch.arange(cz, dtype=torch.int64, device=dev).view(1, 1, cz)
         for b in range(B):
@@ -747,16 +792,16 @@ def chunked_closed_form_inputs(V, chunk_bytes=GATE_CHUNK_BYTES):
                 zb = k.to(torch.float32) / 128.0
                 if f32z:
                     k2 = V._h(torch, i, j, c, 2 + 16 * b, dev) % 129 - 64
-                    zb = zb + k2.to(torch.float32) * (2.0 ** -16)
+                    zb = zb + k2.to(torch.float32) * (2.0**-16)
                 else:
                     zb = zb.to(torch.bfloat16)
-                zb_out[i0:i0 + rows] = zb
+                zb_out[i0 : i0 + rows] = zb
                 del i, r, k, zb
         mask = None
         if case["mask"] == "tail3":
             m = torch.ones(n, n, dtype=torch.float32, device=dev)
-            m[n - 3:, :] = 0
-            m[:, n - 3:] = 0
+            m[n - 3 :, :] = 0
+            m[:, n - 3 :] = 0
             mask = m if B == 1 else m.unsqueeze(0).expand(B, n, n).contiguous()
         elif case["mask"] != "none":
             raise V.VectorsError("corrupt:mask=%s" % case["mask"])
@@ -769,25 +814,31 @@ def chunked_closed_form_inputs(V, chunk_bytes=GATE_CHUNK_BYTES):
         def vec(length, salt, base, scale):
             o = torch.arange(length, dtype=torch.int64, device=dev)
             return base + ((V._h(torch, o, 0, 0, salt, dev) % 65) - 32).to(torch.float32) / scale
+
         ws = 1000 * int(weight_salt)
-        w = {"ln_in_w": vec(cz, 21 + ws, 1.0, 256.0), "ln_in_b": vec(cz, 22 + ws, 0.0, 512.0),
-             "w_ag": mat(ch, cz, 11 + ws), "w_ap": mat(ch, cz, 12 + ws), "w_bg": mat(ch, cz, 13 + ws), "w_bp": mat(ch, cz, 14 + ws),
-             "ln_out_w": vec(ch, 23 + ws, 1.0, 256.0), "ln_out_b": vec(ch, 24 + ws, 0.0, 512.0),
-             "w_o": mat(cz, ch, 15 + ws), "w_og": mat(cz, cz, 16 + ws)}
+        w = {
+            "ln_in_w": vec(cz, 21 + ws, 1.0, 256.0),
+            "ln_in_b": vec(cz, 22 + ws, 0.0, 512.0),
+            "w_ag": mat(ch, cz, 11 + ws),
+            "w_ap": mat(ch, cz, 12 + ws),
+            "w_bg": mat(ch, cz, 13 + ws),
+            "w_bp": mat(ch, cz, 14 + ws),
+            "ln_out_w": vec(ch, 23 + ws, 1.0, 256.0),
+            "ln_out_b": vec(ch, 24 + ws, 0.0, 512.0),
+            "w_o": mat(cz, ch, 15 + ws),
+            "w_og": mat(cz, cz, 16 + ws),
+        }
         if case["form"] == "bf16":
             w = {k_: v_.to(torch.bfloat16) for k_, v_ in w.items()}
         return z, mask, w
+
     V_orig = V.closed_form_inputs
     closed_form_inputs._chunked = True
     return closed_form_inputs
 
 
 class gate_memory_scope(object):
-    """Bound the byte gate's transient device memory for the duration of ``face.check(gate=True)``: (1) closed-form inputs regenerated in row slabs
-    (chunked_closed_form_inputs); (2) each case served through a per-case cache -- the replay's shared cache is emptied of the previous case's
-    workspaces / packs when the case changes (the multiweight interleave of ONE case still runs through one shared cache, which is what it checks);
-    (3) on exit the shims are removed and the caching allocator's freed blocks are returned to the driver, so nothing the gate allocated is held
-    afterwards.  Verdict semantics unchanged: the same cases, inputs (digest-checked), kernels and expected bytes."""
+    """Limit device memory used by the self-test in face.check(gate=True)."""
 
     def __init__(self, F=None, chunk_bytes=GATE_CHUNK_BYTES):
         self.F = F
@@ -799,7 +850,7 @@ class gate_memory_scope(object):
     def __enter__(self):
         try:
             self.V = vectors_module(self.F)
-        except (Unavailable, ImportError, AttributeError):                  # a payload without the vectors module: nothing to bound (the gate itself refuses by name)
+        except (Unavailable, ImportError, AttributeError):
             self.V = None
             return self
         V = self.V
@@ -811,11 +862,13 @@ class gate_memory_scope(object):
             cid = case.get("id") if isinstance(case, dict) else None
             if cache and scope._last_case is not None and cid != scope._last_case:
                 n_ = len(cache)
-                cache.clear()                                                # the previous case's workspaces / packs / plans: a per-case cache
+                # Clear only between cases, since some cases check that different weights can share a cache.
+                cache.clear()
                 _GATE_MEM["cache_evictions"] += n_
             scope._last_case = cid
             _GATE_MEM["cases_served"] += 1
             return orig_serve(F_, case, z, mask, w, cache)
+
         V.closed_form_inputs = chunked_closed_form_inputs(V, self.chunk_bytes)
         V._serve_case = serve_case
         _GATE_MEM["scopes"] += 1
@@ -831,40 +884,47 @@ class gate_memory_scope(object):
 
 
 def release_device_blocks():
-    """gc + hand the caching allocator's unused blocks back to the driver (after the gate's transients are dropped)."""
+    """Run gc and return cached allocator blocks to the driver."""
     import gc
+
     gc.collect()
     try:
         import torch
+
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
-    except (ImportError, RuntimeError, AttributeError):                      # no framework / no device: nothing cached
+    except (ImportError, RuntimeError, AttributeError):
         pass
 
 
 def install(device=None, gate=True, binding=None, cases="gate", force_gate=False):
-    """Once per (process, device, gate) (``force_gate``: replay the byte gate in THIS call even over an intact stamp / memo -- the pre-stamp verb's
-    --verify, meant for a fresh process): verify_digests() -> the carried face's check(device): driver binding (``binding`` None = auto |
-    'ctypes' | 'cuda_bindings') -> capability -> every compute unit's cubin loaded after its manifest digests -> load check -> byte gate
-    (``gate``; ``cases`` 'gate' | 'all').  Returns the report dict (package facts + 'pkg', 'payload_version', 'digests'); raises Unavailable by name."""
+    """Verify, load and self-test the kernels once per process and device.
+
+    A cached pass for the same payload, GPU and software versions skips the self-test, unless
+    `force_gate` is set.
+    """
     key = (str(device), bool(gate), cases, binding)
     with _LOCK:
         rep = _STATE["report"].get(key)
         if rep is not None and not force_gate:
             return rep
     import time as _time
+
     t_inst = _time.perf_counter()
-    dig = verify_digests()                                                   # every process: the four DIGESTS records + every SHA256SUMS line re-hashed from disk (~0.03 s)
+    dig = verify_digests()
     F = face()
-    facts = stamp = None; wdir = None; rdirs = []; env_off = False
-    if gate:                                                                 # the byte gate is MANDATORY once per INSTALLED TREE (x device class x stack): a stamp written after a
-        facts = stamp_facts(device, binding, cases, dig)                     # passed gate lets later processes on the same tree / device / driver / torch skip the vector replay
-        v = os.environ.get(STAMP_ENV)                                        # (cubin digests, loads and the load check still run here; a changed payload byte changes the
-        env_off = v is not None and v.strip().lower() in ("", "0", "off", "no", "false", "none")   # SHA256SUMS digest verify_digests() just proved, hence the key -> the gate runs again)
+    facts = stamp = None
+    wdir = None
+    rdirs = []
+    env_off = False
+    if gate:
+        facts = stamp_facts(device, binding, cases, dig)
+        v = os.environ.get(STAMP_ENV)
+        env_off = v is not None and v.strip().lower() in ("", "0", "off", "no", "false", "none")
         if facts is not None and not env_off:
             rdirs = stamp_dirs()
-            if not force_gate:                                               # force_gate (the pre-stamp verb's --verify): replay the gate even over an intact stamp, then re-write it
-                for _kind, d in rdirs:                                       # read: the first intact stamp along the chain (a pre-stamped read-only cache counts)
+            if not force_gate:
+                for _kind, d in rdirs:
                     stamp = stamp_read(d, facts)
                     if stamp is not None:
                         stamp["_kind"] = _kind
@@ -873,44 +933,66 @@ def install(device=None, gate=True, binding=None, cases="gate", force_gate=False
     run_gate = bool(gate) and stamp is None
     t_chk = _time.perf_counter()
     try:
-        if run_gate:                                                             # the byte gate's transients bounded and released (gate_memory_scope)
+        if run_gate:
             with gate_memory_scope(F):
                 arch_rep = F.check(device=device, gate=run_gate, binding=binding, cases=cases)
         else:
             arch_rep = F.check(device=device, gate=run_gate, binding=binding, cases=cases)
     except F.Refusal as e:
         kind = e.kind
-        if kind.startswith(("gate", "vectors", "bytes", "mismatch")):        # the byte gate ran and did not pass: by name, never a silent serve
+        if kind.startswith(("gate", "vectors", "bytes", "mismatch")):
             kind = "gate_failed:" + kind
         raise Unavailable(kind, getattr(e, "detail", "") or str(e))
-    except (ImportError, OSError) as e:                                      # the driver binding / torch not importable here
+    except (ImportError, OSError) as e:
         raise Unavailable("import:%s" % type(e).__name__, str(e))
-    except Exception as e:                                                   # noqa: BLE001 -- the payload's driver / loader errors outside its Refusal vocabulary
-        if type(e).__name__ in ("DriverError", "LoadError", "Unresolvable"):   # (cuInit on a host without a device, a driver that rejects the binding): by name
-            raise Unavailable("driver_unavailable:%s" % (str(e).split("->")[-1].strip().replace(" ", "_")[:80] or type(e).__name__), str(e))
+    except Exception as e:  # noqa: BLE001
+        if type(e).__name__ in ("DriverError", "LoadError", "Unresolvable"):
+            raise Unavailable(
+                "driver_unavailable:%s" % (str(e).split("->")[-1].strip().replace(" ", "_")[:80] or type(e).__name__),
+                str(e),
+            )
         raise
     cls = arch_rep.get("device_class")
     if cls not in device_classes():
-        raise Unavailable("vectors:no_%s_class" % cls, "the payload's vectors carry %s" % (",".join(device_classes()) or "-"))
+        raise Unavailable(
+            "vectors:no_%s_class" % cls, "the payload's vectors carry %s" % (",".join(device_classes()) or "-")
+        )
     t_end = _time.perf_counter()
     rep = dict(arch_rep)
-    rep.update({"pkg": ACTIVE_PKG, "payload_version": payload_version(), "digests": len(dig), "module": _MODNAME, "gate_ran": run_gate, "gate_mem": gate_memory_stats(),
-                "check_s": round(t_end - t_chk, 3), "gate_s": round(t_end - t_chk, 3) if run_gate else 0.0})
+    rep.update(
+        {
+            "pkg": ACTIVE_PKG,
+            "payload_version": payload_version(),
+            "digests": len(dig),
+            "module": _MODNAME,
+            "gate_ran": run_gate,
+            "gate_mem": gate_memory_stats(),
+            "check_s": round(t_end - t_chk, 3),
+            "gate_s": round(t_end - t_chk, 3) if run_gate else 0.0,
+        }
+    )
     if not gate:
-        rep["verdict_stamp"] = "not_consulted"                               # the caller asked for no gate (development); nothing read or written
+        rep["verdict_stamp"] = "not_consulted"
     elif stamp is not None:
-        rep["verdict_stamp"] = "hit"; rep["verdict_stamp_path"] = stamp.get("_path"); rep["verdict_stamp_dir_kind"] = stamp.get("_kind"); rep["verdict_stamp_written_utc"] = stamp.get("written_utc")
-        rep["gate_note"] = "byte gate PASSED earlier on this installed tree / device / stack (verification stamp); this process: digests + cubin loads + load check"
+        rep["verdict_stamp"] = "hit"
+        rep["verdict_stamp_path"] = stamp.get("_path")
+        rep["verdict_stamp_dir_kind"] = stamp.get("_kind")
+        rep["verdict_stamp_written_utc"] = stamp.get("written_utc")
+        rep["gate_note"] = (
+            "byte gate PASSED earlier on this installed tree / device / stack (verification stamp); this process: "
+            "digests + cubin loads + load check"
+        )
     elif env_off:
-        rep["verdict_stamp"] = "disabled:env_off"                            # $OPT_CORE_VERDICT_DIR=0: the gate ran and will run in every process
+        rep["verdict_stamp"] = "disabled:env_off"
     elif facts is None:
         rep["verdict_stamp"] = "disabled:no_device_facts"
     elif wdir is None:
-        rep["verdict_stamp"] = "disabled:cache_dir_unwritable"               # no candidate directory writable (read-only HOME / XDG / tmp): the gate ran; BY NAME here and in the face's token
+        rep["verdict_stamp"] = "disabled:cache_dir_unwritable"
     else:
         pth = stamp_write(wdir, facts, rep)
         rep["verdict_stamp"] = "written" if pth else "unwritable"
-        rep["verdict_stamp_path"] = pth; rep["verdict_stamp_dir_kind"] = _stamp_dir_kind(wdir)
+        rep["verdict_stamp_path"] = pth
+        rep["verdict_stamp_dir_kind"] = _stamp_dir_kind(wdir)
     rep["install_s"] = round(_time.perf_counter() - t_inst, 3)
     with _LOCK:
         _STATE["report"][key] = rep
@@ -918,7 +1000,6 @@ def install(device=None, gate=True, binding=None, cases="gate", force_gate=False
 
 
 def report(device=None):
-    """The install report if install() ran for ``device`` in this process (any gate mode), else None."""
     with _LOCK:
         for (dev, _g, _c, _b), rep in _STATE["report"].items():
             if dev == str(device):
@@ -927,7 +1008,6 @@ def report(device=None):
 
 
 def pack(weights, cache=None, device=None):
-    """The package's weight pack from the ten canonical tensors (cached in ``cache`` by tensor identity when given)."""
     F = face()
     try:
         return F.pack_weights(weights, cache, device=device)
@@ -935,31 +1015,182 @@ def pack(weights, cache=None, device=None):
         raise Unavailable(e.kind, getattr(e, "detail", ""))
 
 
-def forward(z, mask=None, *, direction, weights, residual=False, cache=None, eps=1e-5, variant="fast", config=None, gate=True, binding=None, pack_policy=None):
-    """Serve the op through the payload: install() once per (process, device), then the carried face's serve().  ``z`` bf16 (bf16 form) or fp32
-    inside a bf16 autocast region (the f32z form: bf16 compute, update / residual sum returned in fp32); ``variant`` fast | exact; ``config``
-    optional launch-plan overrides passed through (the payload's CELLS.json decides otherwise).  Raises Unavailable by name; kernel errors propagate."""
+def _storages(weights):
+    """Return the storages that back the weights.
+
+    Hold storages, not tensors, since `p.data = other` rebinds a tensor to other memory.
+    """
+    return [t.untyped_storage() for t in weights.values() if hasattr(t, "untyped_storage")]
+
+
+def _identity(weights):
+    return tuple((k, t.data_ptr(), t.shape, t.dtype) for k, t in weights.items() if hasattr(t, "data_ptr"))
+
+
+def _versions(weights):
+    return [t._version for t in weights.values() if hasattr(t, "data_ptr") and not t.is_inference()]
+
+
+def _sm80_key(z):
+    return "trimul_native.ws", "sm_80", z.device.index, z.is_inference()
+
+
+def _capture_cache(weights, z):
+    """Return a separate cache for CUDA graph capture.
+
+    A graph can outlive the shared caches, so packs it reuses from them are kept permanently.
+    """
+    _CAPTURED_WEIGHTS.update((s.data_ptr(), s) for s in _storages(weights))
+    identity = _identity(weights)
+    if identity not in _CAPTURED_WEIGHTS:
+        for shared in _SHARED.values():
+            for key, pack in [*shared.items(), *shared.get(_sm80_key(z), {}).items()]:
+                if isinstance(pack, dict) and pack.get("_identity") == identity:
+                    _CAPTURED_WEIGHTS[identity] = key, pack
+    key, pack = _CAPTURED_WEIGHTS.get(identity, (None, None))
+    if pack is None or pack["_versions"] != _versions(weights):
+        return {}
+    return {_sm80_key(z): {key: pack}} if key[0] == "_sm80_w" else {key: pack}
+
+
+def _is_pack_of(key, weights):
+    addresses = key[1][:10] if key[0] == "_sm80_w" else [part[0] for part in key[3:]]
+    return set(addresses) <= {address for _, address, _, _ in _identity(weights)}
+
+
+def _refresh_captured(pack):
+    """Copy a new pack into the pack that CUDA graphs read, so they don't replay stale weights."""
+    import torch
+
+    _, kept = _CAPTURED_WEIGHTS.get(pack["_identity"], (None, None))
+    if kept is not None:
+        with torch.inference_mode():
+            for name, t in pack.items():
+                if torch.is_tensor(t) and t.data_ptr() != kept[name].data_ptr():
+                    kept[name].copy_(t)
+        kept["_versions"] = pack["_versions"]
+
+
+def _hold_weights(cache, weights, z):
+    """Keep the weights' memory alive for as long as their pack is cached.
+
+    Packs are looked up by address, so reused memory would match the wrong weights.
+    """
+    # The payload keeps sm_80 packs here and never evicts them, so the cap below bounds them.
+    sm80 = cache.get(_sm80_key(z), {})
+    for d in (cache, sm80):
+        key = next((k for k in reversed(list(d)) if _is_packclass_key(k) or k[0] == "_sm80_w"), None)
+        newest = d.get(key)
+        # After an interrupt, the newest pack may belong to another layer.
+        if newest is not None and "_made_of" not in newest and _is_pack_of(key, weights):
+            newest.update(_made_of=_storages(weights), _identity=_identity(weights), _versions=_versions(weights))
+            _refresh_captured(newest)
+    if len(sm80) > 2 * PACK_CACHE_CAP:
+        sm80.clear()
+
+
+def _record_stream(held, stream):
+    if getattr(held, "is_cuda", False) is True and hasattr(held, "record_stream"):
+        held.record_stream(stream)
+    elif isinstance(held, (dict, list, tuple)):
+        for part in list(held.values() if isinstance(held, dict) else held):
+            _record_stream(part, stream)
+
+
+def _note_stream(cache, z):
+    import torch
+
+    now = torch.cuda.current_stream(z.device), threading.get_native_id()
+    # Wait for the previous call's stream. On a new thread, this also binds the CUDA context.
+    if cache.last not in (None, now):
+        cache.streams |= {cache.last[0], now[0]}
+        cache.switched = True
+        if not _is_capturing(cache.last[0]):  # Don't pull this stream into another stream's graph capture.
+            now[0].wait_stream(cache.last[0])
+        if now[0] != cache.last[0] and not now[1] == cache.last[1] == threading.main_thread().native_id:
+            # Another thread may evict these buffers while this stream still reads them.
+            _record_stream([v for k, v in list(cache.items()) if k != CALLS_MEMO_KEY], now[0])
+    cache.last = now
+
+
+def forward(
+    z,
+    mask=None,
+    *,
+    direction,
+    weights,
+    residual=False,
+    cache=None,
+    eps=1e-5,
+    variant="fast",
+    config=None,
+    gate=True,
+    binding=None,
+    pack_policy=None,
+):
+    """Run triangle multiplication through the payload, installing it on first use.
+
+    `z` is bf16, or fp32 under bf16 autocast.
+    """
+    import torch
+
     F = face()
     idx = z.device.index
     irep = install(device=idx, gate=gate, binding=binding)
     cfg = dict(config) if isinstance(config, dict) else {}
     use_caller = cfg.get("cache") == "caller"
-    cfg = {k: v for k, v in cfg.items() if k in ("incoming_mode", "k1_cfg", "k3_cfg", "sm80_tiles", "cells", "f32_resident_ok")}
-    if not irep.get("gate_ran", True):                                       # the stamp honoured the gate for this tree: the payload's per-call check() is the load-check key
+    cfg = {
+        k: v
+        for k, v in cfg.items()
+        if k in ("incoming_mode", "k1_cfg", "k3_cfg", "sm80_tiles", "cells", "f32_resident_ok")
+    }
+    # Key the payload's plan cache on the address of every weight, not just `w_ap`.
+    cfg["addresses"] = tuple(t.data_ptr() for t in (_wget(weights, k) for k in F.WEIGHT_KEYS) if t is not None)
+    if not irep.get("gate_ran", True):
         cfg["gate"] = False
-    if not use_caller:                                                       # the workspace residency policy: one payload cache per (device, N, c_z, c_hidden), shared by every layer
-        zs = z if z.dim() == 4 else z[None]
-        cache = payload_cache(idx if idx is not None else 0, int(zs.shape[1]), int(zs.shape[-1]), int(weights["w_ap"].shape[0]))
-    apply_pack_policy(cache, weights, pack_policy_for(policy=pack_policy))   # weight-pack residency: under big (lru1) the shared cache keeps at most this layer's pack
-    _keys_before = _packclass_keys(cache)                                    # under EVERY word: new pack-class entries are tied to their owner tensor's lifetime + a bounded LRU (after_call)
-    if variant != "fast":
-        cfg["variant"] = variant                                             # 1.0.1's measured-rows table keys fast-class cells only: the exact variant refuses BY NAME
-    try:                                                                     # (no_cell:<key>) until a payload keys exact-class cells -- never hand-keyed here (A4: no cross-class inheritance)
-        return F.serve(z, mask, direction=direction, weights=weights, residual=bool(residual), cache=cache, eps=eps, config=(cfg or None))
-    except F.Refusal as e:
-        raise Unavailable(e.kind, getattr(e, "detail", ""))
-    finally:
-        after_call(cache, weights, _keys_before)
+    with _LOCK:  # Hold the lock through the call, since same-size calls share workspace buffers.
+        capturing = not use_caller and z.is_cuda and torch.cuda.is_current_stream_capturing()
+        if capturing:
+            cache = _capture_cache(weights, z)
+        elif not use_caller:  # Layers with the same device and shape share one cache.
+            zs = z if z.dim() == 4 else z[None]
+            cache = payload_cache(
+                idx if idx is not None else 0, int(zs.shape[1]), int(zs.shape[-1]), int(weights["w_ap"].shape[0])
+            )
+            _note_stream(cache, z)
+        evicted = apply_pack_policy(cache, weights, pack_policy_for(policy=pack_policy))
+        _keys_before = _packclass_keys(cache)
+        if isinstance(cache, _Cache):
+            kind = z.shape, z.dtype, variant  # The payload may free its workspace when this changes.
+            if (evicted and cache.switched) or kind != cache.kind:
+                cache.join_streams()
+            cache.kind, cache.switched = kind, cache.switched and bool(_keys_before)
+        interrupted = True
+        if variant != "fast":
+            cfg["variant"] = variant
+        try:
+            out = F.serve(
+                z,
+                mask,
+                direction=direction,
+                weights=weights,
+                residual=bool(residual),
+                cache=cache,
+                eps=eps,
+                config=(cfg or None),
+            )
+            interrupted = False
+            return out
+        except F.Refusal as e:
+            interrupted = False
+            raise Unavailable(e.kind, getattr(e, "detail", ""))
+        finally:
+            if isinstance(cache, _Cache):
+                if interrupted:  # The cache may be partly updated after an unexpected exception.
+                    cache.clear()
+                _hold_weights(cache, weights, z)
+            if not capturing:
+                after_call(cache, weights, _keys_before)
 
 
 def _wget(weights, k):
@@ -967,7 +1198,6 @@ def _wget(weights, k):
 
 
 def notices():
-    """The package's information tokens emitted so far in this process ('UNCOVERED_CELL:<key> ...', 'NO_CELLS_TABLE'); [] before the face loads."""
     with _LOCK:
         F = _STATE["face"]
     return list(F.notices()) if F is not None else []

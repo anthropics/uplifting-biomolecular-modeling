@@ -1,40 +1,8 @@
 // exactln_fwd.cu — a bit-for-bit replica of ATen's CUDA layer_norm forward for fp32 (and bf16) rows of width C (C % 4 == 0, C <= 1024),
 // scheduled one WARP per row (two rows per warp at C <= 64), many rows per CTA, rows read through arbitrary leading strides.
 //
-// What is replicated (torch 2.12.0, aten/src/ATen/native/cuda/layer_norm_kernel.cu, `vectorized_layer_norm_kernel<T, float>` — the kernel
-// `LayerNormKernelImplInternal` launches when T is float/half/bf16, N % 4 == 0, N <= 2^24 and X/Y/gamma/beta are 16-byte (T=float) aligned;
-// launch config `threads = (32, 4)`, one CTA per row (`launch_vectorized_layer_norm_kernel`); its fp32 arithmetic follows that source
-// (vectorized_layer_norm_kernel<float, float>) as nvcc compiles it for sm_90 in torch 2.12.0+cu130:
-//
-//   virtual thread t in [0,128) (thrx = threadIdx.x + 32*threadIdx.y) reads the float4 vectors v = t, t+128, ... of the row in that order and runs
-//   the ONLINE Welford update per element (cuWelfordOnlineSum):
-//       new_count = count + 1.0f                (FADD)
-//       delta     = val - mean                  (FADD)
-//       coef      = rcp_rn(new_count)           (MUFU.RCP + Newton step + slow path == IEEE round-to-nearest reciprocal, i.e. __frcp_rn)
-//       mean      = fma(delta, coef, mean)      (FFMA — the compiler contracted `mean + delta * coef`)
-//       sigma2    = fma(delta, val - mean, sigma2)   (FADD for val - NEW mean, then FFMA)
-//   then the warp tree `for offset in 16,8,4,2,1: wd = cuWelfordCombine(dataB = wd, dataA = shfl_down(wd, offset))` where the combine is
-//       count = A.count + B.count               (FADD)
-//       if (count > 0):                          (compiled form: B.count > -A.count — the same predicate for finite non-negative counts)
-//         delta = B.mean - A.mean                (FADD)
-//         coef  = rcp_rn(count)
-//         nB    = coef * B.count                 (FMUL)
-//         nA    = A.count * coef                 (FMUL)
-//         mean  = fma(A.mean, nA, nB * B.mean)   (FMUL, FFMA)
-//         sigma2 = fma(nB, A.count * (delta * delta), A.sigma2 + B.sigma2)   (FMUL, FMUL, FADD, FFMA)
-//       else: mean = 0, sigma2 = 0
-//   then the shared-memory tree over the 4 warps (blockDim.y = 4 > 1): W0 = C(W0, W2); W1 = C(W1, W3); W0 = C(W0, W1) with the same combine —
-//   for C <= 512 the warps 1..3 hold data only when C > 128, but the combines with EMPTY partials (0,0,0) are still executed (they are identities
-//   except for inf/NaN/-0.0 corner cases, so they are executed here too);
-//   var  = div_rn(sigma2, float(C))            (IEEE division: MUFU.RCP + FFMA refinement + FCHK slow path)
-//   rstd = rsqrtf(var + eps)                    (FADD; MUFU.RSQ behind the non-FTZ denormal scaling — `rsqrt.approx.f32`)
-//   y    = fma(rstd * (x - mean), gamma, beta)  (FADD, FMUL, FFMA)   [gamma only: (rstd*(x-mean))*gamma; no affine: rstd*(x-mean)]
-//   mean/rstd of the row are lane (0,0)'s values; eps is the double 1e-5 cast to float on the host (static_cast<T_ACC>(eps)).
-//
-// Every fp32 operation below is written with an explicit round-to-nearest intrinsic so that no compiler flag (fmad / contraction) can change it;
-// compile WITHOUT --use_fast_math / --ftz (rsqrtf must keep its non-FTZ expansion, denormals must survive FADD/FMUL/FFMA as in ATen's build).
-// The schedule (which lane computes which row, how many rows per CTA, strided row gather) changes no bits: each output element's arithmetic is the
-// sequence above on the same operands.
+// layer_norm_row and its helpers are from PyTorch 2.12's aten/src/ATen/native/cuda/layer_norm_kernel.cu (BSD-3-Clause, see NOTICE).
+// Modified by Anthropic PBC (last changed 2026-12-12): each row is computed within one warp instead of by a thread block.
 //
 // Layout served: row r of `rows`; the row's first element is X + (r / inner) * stride_outer + (r % inner) * stride_inner (element strides, 64-bit
 // products), its C elements contiguous; Y is written contiguous (row r at Y + r*C) — exactly what layer_norm_cuda produces (it copies a
@@ -43,55 +11,84 @@
 
 namespace exactln {
 
-struct WD { float mean, sigma2, count; };
+// This file follows PyTorch 2.12.1's aten/src/ATen/native/cuda/layer_norm_kernel.cu.
 
-__device__ __forceinline__ WD wd_empty() { WD w; w.mean = 0.f; w.sigma2 = 0.f; w.count = 0.f; return w; }
+// A set of values: their mean, the sum of their squared distances from it, and how many there are.
+struct Welford {
+  float mean, sigma2, count;
+};
 
-// cuWelfordOnlineSum<float, /*rms_norm=*/false> (same source file) as compiled for sm_90, torch 2.12.0+cu130
-__device__ __forceinline__ WD online(WD w, float val) {
-  const float new_count = __fadd_rn(w.count, 1.0f);
-  const float delta = __fsub_rn(val, w.mean);
-  const float coef = __frcp_rn(new_count);
-  const float new_mean = __fmaf_rn(delta, coef, w.mean);
-  const float diff = __fsub_rn(val, new_mean);
-  WD r;
-  r.mean = new_mean;
-  r.sigma2 = __fmaf_rn(delta, diff, w.sigma2);
-  r.count = new_count;
-  return r;
+// Add one value to a set. Follows cuWelfordOnlineSum.
+__device__ __forceinline__ Welford welford_add(Welford set, float value) {
+  const float delta = __fsub_rn(value, set.mean);
+  const float count = set.count + 1.f;
+  const float mean = __fmaf_rn(delta, __frcp_rn(count), set.mean);
+  const float sigma2 = __fmaf_rn(delta, __fsub_rn(value, mean), set.sigma2);
+  return {mean, sigma2, count};
 }
 
-// cuWelfordCombine<false>(dataB = self, dataA = other) as compiled
-__device__ __forceinline__ WD combine(WD b, WD a) {
-  WD r;
-  const float count = __fadd_rn(a.count, b.count);
-  r.count = count;
-  if (count > 0.f) {
-    const float delta = __fsub_rn(b.mean, a.mean);
-    const float coef = __frcp_rn(count);
-    const float nB = __fmul_rn(coef, b.count);
-    const float nA = __fmul_rn(a.count, coef);
-    r.mean = __fmaf_rn(a.mean, nA, __fmul_rn(nB, b.mean));
-    const float d2 = __fmul_rn(delta, delta);
-    const float t = __fmul_rn(a.count, d2);
-    r.sigma2 = __fmaf_rn(nB, t, __fadd_rn(a.sigma2, b.sigma2));
-  } else {
-    r.mean = 0.f;
-    r.sigma2 = 0.f;
+// Merge two sets. Follows cuWelfordCombine. Swapping them, or skipping an empty one, can change the result.
+__device__ __forceinline__ Welford welford_combine(Welford b, Welford a) {
+  const float delta = __fsub_rn(b.mean, a.mean);
+  const float count = a.count + b.count;
+  const float coef = count > 0.f ? __frcp_rn(count) : 0.f;
+  const float share_a = __fmul_rn(a.count, coef);
+  const float share_b = __fmul_rn(b.count, coef);
+  const float mean = __fmaf_rn(share_a, a.mean, __fmul_rn(share_b, b.mean));
+  const float spread = __fmul_rn(__fmul_rn(delta, delta), a.count);
+  const float sigma2 = __fmaf_rn(spread, share_b, __fadd_rn(a.sigma2, b.sigma2));
+  return {mean, sigma2, count};
+}
+
+// Apply LayerNorm in place to a row of C values, with the same bits as PyTorch's CUDA layer_norm.
+//
+// C is a multiple of 4, up to 1024. LANES neighboring lanes of a warp hold the row, and `lane` counts
+// them from 0. LANES is 32, or 16 if C <= 64, in which case each half of the warp has its own row.
+// x[k][j] is column 4 * (LANES * k + lane) + j, and likewise for weight and bias. Entries past the
+// end of the row are padding. HAS_BIAS requires HAS_WEIGHT. All 32 lanes call this together.
+template <int C, int LANES, bool HAS_WEIGHT, bool HAS_BIAS, int K>
+__device__ __forceinline__ void layer_norm_row(float (&x)[K][4], const float (&weight)[K][4], const float (&bias)[K][4],
+                                               int lane, float eps) {
+  constexpr unsigned ALL_LANES = 0xffffffff;
+
+  // Find the mean and variance. Follows compute_stats, which splits the row among four warps.
+  // Here each lane keeps one set for each of those warps.
+  Welford sets[4] = {};
+  for (int k = 0; k < K; ++k) {
+    if (4 * (LANES * k + lane) < C) {
+      for (int j = 0; j < 4; ++j) sets[k % 4] = welford_add(sets[k % 4], x[k][j]);
+    }
   }
-  return r;
+
+  // Merge each warp's 32 lanes into lane 0, then merge the warps. If LANES is 16, the other 16 count as empty.
+  for (int w = 0; w < 4 && w < K; ++w) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+      Welford other = {};
+      if (offset < LANES) {
+        other.mean = __shfl_down_sync(ALL_LANES, sets[w].mean, offset, LANES);
+        other.sigma2 = __shfl_down_sync(ALL_LANES, sets[w].sigma2, offset, LANES);
+        other.count = __shfl_down_sync(ALL_LANES, sets[w].count, offset, LANES);
+      }
+      sets[w] = welford_combine(sets[w], other);
+    }
+  }
+  const Welford row = welford_combine(welford_combine(sets[0], sets[2]), welford_combine(sets[1], sets[3]));
+  const float mean = __shfl_sync(ALL_LANES, row.mean, 0, LANES);
+  const float variance = __fdiv_rn(__shfl_sync(ALL_LANES, row.sigma2, 0, LANES), C);
+
+  // Normalize, then apply the weight and bias. Follows vectorized_layer_norm_kernel_impl.
+  const float rstd = rsqrtf(__fadd_rn(variance, eps));
+  for (int k = 0; k < K; ++k) {
+    for (int j = 0; j < 4; ++j) {
+      const float y = __fmul_rn(rstd, __fsub_rn(x[k][j], mean));
+      if (HAS_BIAS) x[k][j] = __fmaf_rn(weight[k][j], y, bias[k][j]);
+      else if (HAS_WEIGHT) x[k][j] = __fmul_rn(weight[k][j], y);
+      else x[k][j] = y;
+    }
+  }
 }
 
-template <int WIDTH>
-__device__ __forceinline__ WD shfl_down_wd(WD w, int offset) {
-  WD o;
-  o.mean = __shfl_down_sync(0xffffffffu, w.mean, offset, WIDTH);
-  o.sigma2 = __shfl_down_sync(0xffffffffu, w.sigma2, offset, WIDTH);
-  o.count = __shfl_down_sync(0xffffffffu, w.count, offset, WIDTH);
-  return o;
-}
-
-// bf16 storage without cuda_bf16.h (NVRTC has no include path here): the upper 16 bits of an fp32
+// Raw bf16 bits, since cuda_bf16.h is not on NVRTC's include path here.
 struct bf16_t { unsigned short u; };
 template <typename T> struct Vec4;
 template <> struct alignas(16) Vec4<float> { float v[4]; };
@@ -112,152 +109,87 @@ template <> __device__ __forceinline__ bf16_t from_f32<bf16_t>(float x) {
   return r;
 }
 
-// AFFINE: 0 = none, 1 = gamma only, 2 = beta only, 3 = gamma and beta (ATen's four branches)
-// C: row width (multiple of 4, <= 1024).  ROWS_PER_WARP: 1 (C >= 128) or 2 (C <= 64: lanes 0-15 / 16-31 hold one row each; ATen's data lanes
-// of a 64-wide row are lanes 0..15 of warp 0, whose first tree step combines each with an EMPTY lane 16..31 partner — done explicitly here).
+// AFFINE: 0 = none, 1 = gamma only, 3 = gamma and beta.
+// C: row width, a multiple of 4 up to 1024.
+// ROWS_PER_WARP: 1, or 2 for C <= 64 with lanes 0-15 and 16-31 each holding one row.
 template <int C, int ROWS_PER_WARP>
 struct Geo {
   static_assert(C % 4 == 0 && C >= 4 && C <= 1024, "C must be a multiple of 4 in [4, 1024]");
   static_assert(ROWS_PER_WARP == 1 || (ROWS_PER_WARP == 2 && C <= 64), "two rows per warp only for C <= 64");
-  static constexpr int NVEC = C / 4;                 // float4 vectors per row (n_vec_to_read)
-  static constexpr int LANES = 32 / ROWS_PER_WARP;   // lanes serving one row
-  static constexpr int KMAX = (NVEC + 127) / 128;    // vectors per virtual thread (1 for C <= 512, 2 for C <= 1024); virtual thread t = 32*w + vl reads vectors t + 128*k
-  __device__ static __forceinline__ bool has(int w, int k, int vl) { return (32 * w < NVEC) && (ROWS_PER_WARP == 1 || w == 0) && (128 * k + 32 * w + vl < NVEC); }
+  static constexpr int NVEC = C / 4;
+  static constexpr int LANES = 32 / ROWS_PER_WARP;
+  static constexpr int KMAX = (NVEC + LANES - 1) / LANES;  // Vectors read per lane.
+  __device__ static __forceinline__ bool has(int k, int vl) { return LANES * k + vl < NVEC; }
 };
 
-// gamma / beta: this lane's vectors (fp32 values; a bf16 gamma is widened exactly like static_cast<T_ACC>)
 template <typename TPAR, int C, int AFFINE, int RPW>
 __device__ __forceinline__ void load_params(const TPAR* __restrict__ G, const TPAR* __restrict__ Bt, int vl,
-                                            float (&g)[4][Geo<C, RPW>::KMAX][4], float (&bt)[4][Geo<C, RPW>::KMAX][4]) {
+                                            float (&g)[Geo<C, RPW>::KMAX][4], float (&bt)[Geo<C, RPW>::KMAX][4]) {
   using GE = Geo<C, RPW>;
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
+  for (int k = 0; k < GE::KMAX; ++k) {
+    const int v = GE::LANES * k + vl;
 #pragma unroll
-    for (int k = 0; k < GE::KMAX; ++k) {
-      const int v = 128 * k + 32 * w + vl;
+    for (int j = 0; j < 4; ++j) { g[k][j] = 1.f; bt[k][j] = 0.f; }
+    if (GE::has(k, vl)) {
+      if (AFFINE & 1) { Vec4<TPAR> gv = reinterpret_cast<const Vec4<TPAR>*>(G)[v];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) { g[w][k][j] = 1.f; bt[w][k][j] = 0.f; }
-      if (GE::has(w, k, vl)) {
-        if (AFFINE & 1) { Vec4<TPAR> gv = reinterpret_cast<const Vec4<TPAR>*>(G)[v];
+        for (int j = 0; j < 4; ++j) g[k][j] = to_f32(gv.v[j]); }
+      if (AFFINE & 2) { Vec4<TPAR> bv = reinterpret_cast<const Vec4<TPAR>*>(Bt)[v];
 #pragma unroll
-          for (int j = 0; j < 4; ++j) g[w][k][j] = to_f32(gv.v[j]); }
-        if (AFFINE & 2) { Vec4<TPAR> bv = reinterpret_cast<const Vec4<TPAR>*>(Bt)[v];
-#pragma unroll
-          for (int j = 0; j < 4; ++j) bt[w][k][j] = to_f32(bv.v[j]); }
-      }
+        for (int j = 0; j < 4; ++j) bt[k][j] = to_f32(bv.v[j]); }
     }
   }
 }
 
-// one row's load into registers: x[w][k][j] = fp32 value of vector (128k + 32w + vl), element j (zeros where the lane holds no data)
+// Load this lane's part of a row as fp32, padded with zeros.
 template <typename TIN, int C, int RPW>
-__device__ __forceinline__ void load_row(const TIN* __restrict__ xrow, int vl, float (&x)[4][Geo<C, RPW>::KMAX][4]) {
+__device__ __forceinline__ void load_row(const TIN* __restrict__ xrow, int vl, float (&x)[Geo<C, RPW>::KMAX][4]) {
   using GE = Geo<C, RPW>;
   const Vec4<TIN>* xv = reinterpret_cast<const Vec4<TIN>*>(xrow);
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
+  for (int k = 0; k < GE::KMAX; ++k) {
+    const int v = GE::LANES * k + vl;
+    if (GE::has(k, vl)) {
+      Vec4<TIN> d = xv[v];
 #pragma unroll
-    for (int k = 0; k < GE::KMAX; ++k) {
-      const int v = 128 * k + 32 * w + vl;
-      if (GE::has(w, k, vl)) {
-        Vec4<TIN> d = xv[v];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) x[w][k][j] = to_f32(d.v[j]);
-      } else {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) x[w][k][j] = 0.f;
-      }
-    }
-  }
-}
-
-// ATen's layer_norm of the row held in registers (the online sums, the (32,4)-CTA trees, var, rstd, the affine pass), stored to yrow when `live`.
-// All 32 lanes of the warp call this (full-mask shuffles); `sub` selects which of the warp's ROWS_PER_WARP rows this lane serves.
-template <typename TOUT, int C, int AFFINE, int RPW>
-__device__ __forceinline__ void ln_row(const float (&x)[4][Geo<C, RPW>::KMAX][4], const float (&g)[4][Geo<C, RPW>::KMAX][4],
-                                       const float (&bt)[4][Geo<C, RPW>::KMAX][4], int vl, int sub, float eps, bool live, TOUT* __restrict__ yrow) {
-  using GE = Geo<C, RPW>;
-  WD part[4];
-#pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    part[w] = wd_empty();
-#pragma unroll
-    for (int k = 0; k < GE::KMAX; ++k) {
-      if (GE::has(w, k, vl)) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) part[w] = online(part[w], x[w][k][j]);
-      }
-    }
-  }
-  // the warp trees (virtual warps that hold no data reduce to EMPTY exactly and are skipped)
-  WD R[4];
-#pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    if (32 * w < GE::NVEC && (RPW == 1 || w == 0)) {
-      WD wd = part[w];
-      if (RPW == 1) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) wd = combine(wd, shfl_down_wd<32>(wd, off));
-      } else {
-        // C <= 64: ATen's offset-16 partner of every data lane is an EMPTY lane; then offsets 8..1 among the 16 lanes of this row
-        wd = combine(wd, wd_empty());
-#pragma unroll
-        for (int off = GE::LANES / 2; off > 0; off >>= 1) wd = combine(wd, shfl_down_wd<GE::LANES>(wd, off));
-      }
-      R[w] = wd;
+      for (int j = 0; j < 4; ++j) x[k][j] = to_f32(d.v[j]);
     } else {
-      R[w] = wd_empty();
-    }
-  }
-  // the block tree of the (32,4) CTA: offset 2 then offset 1 (virtual lane 0's values are the row's; every lane computes the same expressions)
-  WD W0 = combine(R[0], R[2]);
-  WD W1 = combine(R[1], R[3]);
-  W0 = combine(W0, W1);
-  // thread (0,0): meansigmabuf = {mean, sigma2 / float(N)}; broadcast from the row's virtual lane 0
-  const int src = (RPW == 1) ? 0 : (sub * GE::LANES);
-  const float mean = __shfl_sync(0xffffffffu, W0.mean, src);
-  const float sigma2 = __shfl_sync(0xffffffffu, W0.sigma2, src);
-  const float var = __fdiv_rn(sigma2, static_cast<float>(C));
-  const float rstd = rsqrtf(__fadd_rn(var, eps));
-  if (!live) return;
-  Vec4<TOUT>* yv = reinterpret_cast<Vec4<TOUT>*>(yrow);
 #pragma unroll
-  for (int w = 0; w < 4; ++w) {
-#pragma unroll
-    for (int k = 0; k < GE::KMAX; ++k) {
-      const int v = 128 * k + 32 * w + vl;
-      if (GE::has(w, k, vl)) {
-        Vec4<TOUT> out;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const float u = __fmul_rn(rstd, __fsub_rn(x[w][k][j], mean));
-          float y;
-          if (AFFINE == 3)      y = __fmaf_rn(u, g[w][k][j], bt[w][k][j]);
-          else if (AFFINE == 1) y = __fmul_rn(u, g[w][k][j]);
-          else if (AFFINE == 2) {
-            // ATen's beta-only branch as nvcc compiled it for sm_90: element 0 of each float4 is FMUL then FADD (two roundings), elements
-            // 1..3 are the contracted FFMA rstd*(x-mean)+beta (one rounding), as nvcc contracts that source line for sm_90.
-            if (j == 0) y = __fadd_rn(u, bt[w][k][j]);
-            else        y = __fmaf_rn(rstd, __fsub_rn(x[w][k][j], mean), bt[w][k][j]);
-          }
-          else                  y = u;
-          out.v[j] = from_f32<TOUT>(y);
-        }
-        yv[v] = out;
-      }
+      for (int j = 0; j < 4; ++j) x[k][j] = 0.f;
     }
   }
 }
 
-// a row index r in [0, rows) -> element offset of that row in a tensor whose rows form an (outer, inner) stride pair (plan()'s collapse)
+// Normalize one register-held row in place, and store it when `live`.
+//
+// All 32 lanes of the warp must call this.
+template <typename TOUT, int C, int AFFINE, int RPW>
+__device__ __forceinline__ void ln_row(float (&x)[Geo<C, RPW>::KMAX][4], const float (&g)[Geo<C, RPW>::KMAX][4],
+                                       const float (&bt)[Geo<C, RPW>::KMAX][4], int vl, float eps, bool live, TOUT* __restrict__ yrow) {
+  using GE = Geo<C, RPW>;
+  static_assert(AFFINE != 2, "beta needs gamma");
+  layer_norm_row<C, GE::LANES, (AFFINE & 1) != 0, (AFFINE & 2) != 0>(x, g, bt, vl, eps);
+  if (!live) return;
+#pragma unroll
+  for (int k = 0; k < GE::KMAX; ++k) {
+    const int v = GE::LANES * k + vl;
+    if (GE::has(k, vl)) {
+      Vec4<TOUT> out;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) out.v[j] = from_f32<TOUT>(x[k][j]);
+      *reinterpret_cast<Vec4<TOUT>*>(yrow + 4 * v) = out;
+    }
+  }
+}
+
+// Return the element offset of row r from its (outer, inner) strides.
 __device__ __forceinline__ long long row_off(long long r, int inner, long long stride_outer, long long stride_inner) {
   const long long o = r / inner, i = r - o * inner;
   return o * stride_outer + i * stride_inner;
 }
 
-// TIN: x storage; TPAR: gamma/beta storage (== TIN for a plain call; float with a bf16 x for an autocast call, whose widening of x is fused
-// into the load); TOUT: y storage (TIN for a plain call, float for the autocast call; bf16 with a float x = the caller's `.to(bfloat16)` fused).
-// Row r of `rows`: read at X + row_off(r, inner, stride_outer, stride_inner), written contiguous at Y + r*C.
+// Replicate ATen's LayerNorm forward on strided rows, writing Y contiguously.
 template <typename TIN, typename TPAR, typename TOUT, int C, int AFFINE, int ROWS_PER_WARP>
 __global__ void __launch_bounds__(256) exactln_fwd(const TIN* __restrict__ X, const TPAR* __restrict__ G, const TPAR* __restrict__ Bt,
                                                    TOUT* __restrict__ Y, int rows, int inner, long long stride_outer, long long stride_inner,
@@ -265,33 +197,38 @@ __global__ void __launch_bounds__(256) exactln_fwd(const TIN* __restrict__ X, co
   using GE = Geo<C, ROWS_PER_WARP>;
   const float eps = static_cast<float>(eps_d);
   const int lane = threadIdx.x & 31;
-  const int vl = (ROWS_PER_WARP == 1) ? lane : (lane & (GE::LANES - 1));   // virtual lane
-  const int sub = (ROWS_PER_WARP == 1) ? 0 : (lane / GE::LANES);           // which of the warp's rows this lane serves
+  const int vl = (ROWS_PER_WARP == 1) ? lane : (lane & (GE::LANES - 1));
+  const int sub = (ROWS_PER_WARP == 1) ? 0 : (lane / GE::LANES);
   const int warp_in_block = threadIdx.x >> 5;
   const int warps_per_block = blockDim.x >> 5;
   const long long first = ((long long)blockIdx.x * warps_per_block + warp_in_block) * ROWS_PER_WARP + sub;
 
-  float g[4][GE::KMAX][4], bt[4][GE::KMAX][4];
+  float g[GE::KMAX][4], bt[GE::KMAX][4];
   load_params<TPAR, C, AFFINE, ROWS_PER_WARP>(G, Bt, vl, g, bt);
 
-  // Lanes whose row is out of range still take part in the shuffles of their warp (full-mask shuffles): they run the loop on a clamped row and skip the store.
-  const long long warp_first = first - sub;                      // the warp's first row (sub 0)
+  // Out-of-range lanes still join the full-mask shuffles on a clamped row and skip the store.
+  const long long warp_first = first - sub;
   for (long long rw = warp_first; rw < rows; rw += row_step) {
     const long long r_raw = rw + sub;
     const bool live = r_raw < rows;
     const long long r = live ? r_raw : (rows - 1);
-    float x[4][GE::KMAX][4];
+    float x[GE::KMAX][4];
     load_row<TIN, C, ROWS_PER_WARP>(X + row_off(r, inner, stride_outer, stride_inner), vl, x);
-    ln_row<TOUT, C, AFFINE, ROWS_PER_WARP>(x, g, bt, vl, sub, eps, live, Y + r * (long long)C);
+    ln_row<TOUT, C, AFFINE, ROWS_PER_WARP>(x, g, bt, vl, eps, live, Y + r * (long long)C);
   }
 }
 
-// The pair-track residual add fused with the NEXT block's LayerNorm [E4]: for row r (the natural row order of the fp32 pair tensor z),
-//   z_new[r] = z[r] + float(u[urow(r)])        torch's promote-add of the bf16 update: one FADD.RN per element (ATen's add: `a + alpha*b`, alpha = 1)
-//   ln[lrow(r)] = LayerNorm(z_new[r]) -> TLN  the replica above on the fp32 sum held in registers (the bits the next block's own LayerNorm call
-//                                             would produce reading z_new back), stored fp32 or as the consumer's bf16 cast
-// u's rows and the LN output's rows are (outer, inner) stride pairs: the ending node's transposed update u = y.transpose(-2,-3) is gathered and the
-// ending node's LayerNorm(z_new.transpose(-2,-3)) is scattered without a transpose copy.  z / z_new contiguous [rows, C] fp32.
+// Fuse the pair residual add with the next block's LayerNorm.
+//
+// For each row r of the fp32 pair tensor z:
+//     z_new[r] = z[r] + float(u[urow(r)])
+//     ln[lrow(r)] = LayerNorm(z_new[r])
+// The add matches torch's promote-add of the bf16 update: one fp32 addition per element (ATen's add:
+// `a + alpha*b`, alpha = 1).
+// The LayerNorm runs the replica above on the fp32 sum held in registers, giving the bits that the
+// next block's own LayerNorm call would produce from z_new. Its output is stored as fp32 or cast to
+// bf16. Rows of u and of the LayerNorm output are addressed by (outer, inner) strides, so
+// transposed layouts need no copy. z and z_new are contiguous [rows, C] fp32.
 template <typename TU, typename TLN, int C, int AFFINE, int ROWS_PER_WARP>
 __global__ void __launch_bounds__(256) exactln_resid_fwd(const float* __restrict__ Z, const TU* __restrict__ U, const float* __restrict__ G,
                                                          const float* __restrict__ Bt, float* __restrict__ Znew, TLN* __restrict__ L, int rows,
@@ -306,7 +243,7 @@ __global__ void __launch_bounds__(256) exactln_resid_fwd(const float* __restrict
   const int warps_per_block = blockDim.x >> 5;
   const long long first = ((long long)blockIdx.x * warps_per_block + warp_in_block) * ROWS_PER_WARP + sub;
 
-  float g[4][GE::KMAX][4], bt[4][GE::KMAX][4];
+  float g[GE::KMAX][4], bt[GE::KMAX][4];
   load_params<float, C, AFFINE, ROWS_PER_WARP>(G, Bt, vl, g, bt);
 
   const long long warp_first = first - sub;
@@ -314,23 +251,20 @@ __global__ void __launch_bounds__(256) exactln_resid_fwd(const float* __restrict
     const long long r_raw = rw + sub;
     const bool live = r_raw < rows;
     const long long r = live ? r_raw : (rows - 1);
-    float x[4][GE::KMAX][4], uu[4][GE::KMAX][4];
+    float x[GE::KMAX][4], uu[GE::KMAX][4];
     load_row<float, C, ROWS_PER_WARP>(Z + r * (long long)C, vl, x);
     load_row<TU, C, ROWS_PER_WARP>(U + row_off(r, u_inner, u_so, u_si), vl, uu);
     Vec4<float>* zv = reinterpret_cast<Vec4<float>*>(Znew + r * (long long)C);
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
+    for (int k = 0; k < GE::KMAX; ++k) {
+      if (GE::has(k, vl)) {
+        Vec4<float> out;
 #pragma unroll
-      for (int k = 0; k < GE::KMAX; ++k) {
-        if (GE::has(w, k, vl)) {
-          Vec4<float> out;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) { x[w][k][j] = __fadd_rn(x[w][k][j], uu[w][k][j]); out.v[j] = x[w][k][j]; }
-          if (live) zv[128 * k + 32 * w + vl] = out;
-        }
+        for (int j = 0; j < 4; ++j) { x[k][j] = __fadd_rn(x[k][j], uu[k][j]); out.v[j] = x[k][j]; }
+        if (live) zv[GE::LANES * k + vl] = out;
       }
     }
-    ln_row<TLN, C, AFFINE, ROWS_PER_WARP>(x, g, bt, vl, sub, eps, live, L + row_off(r, l_inner, l_so, l_si));
+    ln_row<TLN, C, AFFINE, ROWS_PER_WARP>(x, g, bt, vl, eps, live, L + row_off(r, l_inner, l_so, l_si));
   }
 }
 
