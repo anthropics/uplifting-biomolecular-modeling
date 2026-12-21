@@ -1,14 +1,8 @@
-# Caliby optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.12.10 (/usr/local/bin/python, the
-# interpreter of the public python:3.12.10-slim-bookworm image: Debian 12, CPython built --enable-optimizations --with-lto --enable-shared)
-# with gcc 12.2 (build-essential), less this kit (caliby/opt) and its shared core (common/opt_core) — those two install editable on top
-# (README.md 'Setup'). pip 25.1.1, setuptools 84.0.0 and wheel 0.45.1 are part of the stack (pip replaces the interpreter's bundled one;
-# the source distributions below — ihm, antlr4-python3-runtime, p_tqdm and the three upstream packages — build with them at install).
-# torch 2.6.0 is PyPI's CUDA 12.4 build (torch.__version__ 2.6.0+cu124): it loads the CUDA 12.4 runtime, cuBLAS, cuDNN 9.1 and NCCL 2.21
-# from the nvidia-*-cu12 wheels below — no CUDA toolkit is installed in the system; triton 3.2.0 compiles the kit's fused LCP kernel at
-# first use with its own ptxas and the system C compiler. The GPU driver is the host's and must run CUDA 12.4 (driver 550 or newer).
-# caliby 0.1, atomworks-caliby 1.0.0 and protpardelle 1.3.2 are upstream at the pinned commits (stock/PINS.json): the three `@ git+https`
-# lines are that pin; environment/Dockerfile installs the same trees from the archives in caliby/stock/ in their place, and every other
-# line of this file, with --no-deps.
+# Pinned packages for the Caliby kit under Python 3.12.10.
+# Excludes caliby/opt and common/opt_core, which are installed in editable mode.
+# torch 2.6.0 is the CUDA 12.4 build and needs driver 550 or newer.
+# The git pins must match the upstream commits in stock/PINS.json.
+# Triton needs a C compiler such as gcc to build kernels on first use.
 absl-py==2.5.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3
@@ -31,7 +25,7 @@ biotite==1.6.0
 biotraj==1.2.2
 bleach==6.4.0
 caliby @ git+https://github.com/ProteinDesignLab/caliby.git@41d31560c3c73d7980d94f40f3c852b90bfab5c0
-certifi==2026.7.22
+certifi==2026.10.18
 cffi==2.1.1
 charset-normalizer==3.4.9
 click==8.4.2
@@ -88,7 +82,7 @@ jupyterlab_pygments==0.3.0
 jupyterlab_server==2.28.0
 jupyterlab_widgets==3.0.16
 lark==1.3.1
-lightning==2.6.5
+lightning==2.6.6
 lightning-utilities==0.15.3
 markdown-it-py==4.2.0
 MarkupSafe==3.0.3
@@ -151,11 +145,10 @@ pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
 Pygments==2.20.0
-pymol_remote==1.1.0
 pyparsing==3.1.1
 python-dateutil==2.9.0.post0
 python-json-logger==4.1.0
-pytorch-lightning==2.6.5
+pytorch-lightning==2.6.6
 pytz==2026.3.post1
 PyYAML==6.0.3
 pyzmq==27.1.0

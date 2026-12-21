@@ -1,7 +1,4 @@
-# PDB 1BRS barnase (chains A-D; 110 aa) x4 + the Trp-cage mini-protein (PDB 1L2Y; chains E, F; 20 aa) x2, single-sequence mode: 4*110 + 2*20 = 480 tokens
-# = 30*16 — the N = 0 (mod 16) integer-specialization class INSIDE the 300-511-token window the K2B flash triangle attention serves on `fast` / `big`
-# (the 398-token input beside it is that window's N != 0 class). The `warm` verb's third input: no kernel class these sizes meet compiles
-# at first use after `warm`.
+# Barnase x4 (PDB 1BRS) and Trp-cage x2 (PDB 1L2Y): 480 tokens, no MSA.
 version: 1
 sequences:
   - protein:

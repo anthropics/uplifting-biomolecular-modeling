@@ -2,12 +2,12 @@ Third-party notices
 
 1. boltz (https://github.com/jwohlwend/boltz), version 2.2.1 — MIT License,
    Copyright (c) 2024 Jeremy Wohlwend, Gabriele Corso, Saro Passaro.
-   - boltz_trunk_levers.py re-implements the forward passes of several boltz modules (derived work); its
-     PairWeightedAveraging / OuterProductMean excerpts likewise.
+   - boltz_trunk_levers.py re-implements the forward passes of several boltz modules (derived work); the
+     PairWeightedAveraging / OuterProductMean excerpts in ../msa2/ and ../exact_speedups/ likewise.
    - boltz_flash_triattn_patch.py wraps boltz.model.layers.triangular_attention, whose files carry the headers
      "Copyright 2021 AlQuraishi Laboratory" and "Copyright 2021 DeepMind Technologies Limited" (OpenFold-derived code),
      licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0); the patch mirrors that
-     module's forward-pass control flow. No Apache-licensed source file is redistributed here.
+     module's forward-pass control flow.
 
    The MIT License notice of boltz, which travels with the derived portions:
 

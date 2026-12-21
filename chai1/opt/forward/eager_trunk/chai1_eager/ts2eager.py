@@ -1,20 +1,28 @@
-# Derived from the exported TorchScript archives of Chai-1 (chai_lab 0.6.1, Copyright 2024 Chai Discovery, Inc., Apache-2.0).
-"""ts2eager — turn the *printed TorchScript code tree* of an exported Chai-1 component (archive `code/__torch__/**.py`) into plain
-eager-PyTorch callables with exactly the traced op order and dtype casts.
+# Derived from the exported TorchScript archives of Chai-1 (chai_lab 0.6.1, Copyright 2024 Chai
+# Discovery, Inc., Apache-2.0).
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): converts the
+# exported code to eager PyTorch at run time.
+"""Convert the TorchScript source of an exported Chai-1 component into eager PyTorch.
 
-    tree = TSCodeTree("code_trees/trunk")                      # parsed class files
-    root = build_module(tree, "__torch__.chai.model.af3.trunk.Trunk", state_dict, device)   # eager object tree (params = plain tensors)
-    s, z = root.forward_256(**kwargs)                          # methods compiled lazily from the TorchScript source
+The conversion preserves the ops, their order, and the dtype casts.
+"""
 
-No TorchScript executor is involved: every `torch.X(...)` line of the trace is executed by the Python interpreter against eager ATen ops
-(`TorchShim` maps the schema-style names TorchScript prints — torch.to(x, 6), torch.slice, torch.linear, torch.size ... — onto their eager
-equivalents; integer ScalarType codes are converted to torch.dtype; prim::NumToTensor shape arithmetic stays on CPU int64 scalars)."""
 import os, re, glob, types, ast, zipfile, typing, __future__
 import torch
 import torch.nn.functional as F
 
-DTYPES = {0: torch.uint8, 1: torch.int8, 2: torch.int16, 3: torch.int32, 4: torch.int64, 5: torch.float16, 6: torch.float32,
-          7: torch.float64, 11: torch.bool, 15: torch.bfloat16}
+DTYPES = {
+    0: torch.uint8,
+    1: torch.int8,
+    2: torch.int16,
+    3: torch.int32,
+    4: torch.int64,
+    5: torch.float16,
+    6: torch.float32,
+    7: torch.float64,
+    11: torch.bool,
+    15: torch.bfloat16,
+}
 
 
 def _dt(d):
@@ -23,15 +31,18 @@ def _dt(d):
 
 class TorchShim:
     """Object bound to the name `torch` inside transpiled method bodies."""
+
     Tensor = torch.Tensor
 
-    def __getattr__(self, n):          # everything not shimmed below is the eager torch function of the same name
+    def __getattr__(self, n):
         return getattr(torch, n)
 
     @staticmethod
     def to(x, *a, **k):
         if len(a) >= 1 and isinstance(a[0], int):
-            return x.to(_dt(a[0]), non_blocking=bool(a[1]) if len(a) > 1 else False, copy=bool(a[2]) if len(a) > 2 else False)
+            return x.to(
+                _dt(a[0]), non_blocking=bool(a[1]) if len(a) > 1 else False, copy=bool(a[2]) if len(a) > 2 else False
+            )
         if len(a) >= 1 and torch.is_tensor(a[0]):
             return x.to(a[0])
         if "dtype" in k:
@@ -75,7 +86,9 @@ class TorchShim:
         return x.new_empty(size, dtype=_dt(dtype)) if dtype is not None else x.new_empty(size)
 
     @staticmethod
-    def scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
+    def scaled_dot_product_attention(
+        q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
+    ):
         return F.scaled_dot_product_attention(q, k, v, attn_mask, dropout_p, is_causal, scale=scale)
 
     @staticmethod
@@ -90,7 +103,8 @@ class TorchShim:
 
     @staticmethod
     def cdist(x1, x2, p=2.0, compute_mode=None):
-        return torch._VF.cdist(x1, x2, p, compute_mode)      # TorchScript passes the int enum; the python wrapper wants a string
+        # TorchScript passes compute_mode as an int, which the Python wrapper rejects.
+        return torch._VF.cdist(x1, x2, p, compute_mode)
 
     @staticmethod
     def index(x, indices):
@@ -152,14 +166,14 @@ class TorchShim:
     @staticmethod
     def feature_dropout(x, p, train):
         if p == 0.0:
-            return x            # aten::feature_dropout returns `input` itself for p == 0 (no RNG draw); keep it allocation-free
+            return x
         return torch.feature_dropout(x, p, train)
 
 
 class _Prim:
     @staticmethod
     def NumToTensor(n):
-        return torch.tensor(n)    # CPU 0-dim (int64 for ints) — shape arithmetic only
+        return torch.tensor(n)  # CPU 0-dim tensor, used only for shape arithmetic.
 
     @staticmethod
     def device(x):
@@ -183,7 +197,6 @@ class _Constants:
             setattr(self, k, v)
 
 
-# ------------------------------------------------------------------------------------------------------------------------------
 class TSClass:
     __slots__ = ("qualname", "name", "params", "buffers", "attrs", "methods_src", "file")
 
@@ -193,7 +206,8 @@ class TSClass:
 
 
 class TSCodeTree:
-    """Parses every class in a `code/__torch__` tree (as extracted from the .pt zip) into TSClass records."""
+    """Parse every class in a `code/__torch__` tree into TSClass records."""
+
     _re_class = re.compile(r"^class (\w+)\((\w+)\):\s*$")
     _re_attr = re.compile(r"^  (\w+) : (.+)$")
     _re_ann = re.compile(r'^  __annotations__\["([^"]+)"\] = (.+)$')
@@ -201,16 +215,19 @@ class TSCodeTree:
     _re_def = re.compile(r"^  def (\w+)\(")
 
     def __init__(self, root, sources=None):
-        """``sources``: {path relative to the code tree: text} -- the class files as text (``archive_sources``); then no file under ``root`` is read."""
+        """Parse the class files under `root`, or those in `sources` if given.
+
+        `sources` maps paths relative to the code tree to file text.
+        """
         self.root = root
         self.classes = {}
         base = os.path.join(root, "__torch__")
         if sources is not None:
             for rel in sorted(sources):
-                self._parse_file(rel, rel[:-3].replace("/", "."), text=sources[rel])   # the member's name is kept as the record's file; it is never opened
+                self._parse_file(rel, rel[:-3].replace("/", "."), text=sources[rel])
             return
         for f in glob.glob(os.path.join(root, "**", "*.py"), recursive=True):
-            rel = os.path.relpath(f, root)[:-3].replace(os.sep, ".")      # __torch__.torch.nn.modules.linear.___torch_mangle_476
+            rel = os.path.relpath(f, root)[:-3].replace(os.sep, ".")
             self._parse_file(f, rel)
 
     def _parse_file(self, path, modprefix, text=None):
@@ -249,7 +266,7 @@ class TSCodeTree:
 
 
 class EagerTSModule:
-    """One node of the eager object tree. Submodules / parameters are plain attributes; TorchScript methods compile lazily."""
+    """Eager version of one TorchScript module that compiles methods on first access."""
 
     def __init__(self, tscls, path, runtime):
         object.__setattr__(self, "_ts", tscls)
@@ -257,7 +274,7 @@ class EagerTSModule:
         object.__setattr__(self, "_rt", runtime)
         object.__setattr__(self, "training", False)
 
-    def __getattr__(self, name):        # only called when normal lookup fails -> lazily compile a TorchScript method
+    def __getattr__(self, name):
         ts = object.__getattribute__(self, "_ts")
         if name in ts.methods_src:
             fn = object.__getattribute__(self, "_rt").compile(ts, name)
@@ -286,10 +303,25 @@ class EagerTSModule:
 class Runtime:
     def __init__(self, tree, constants, verbose=False):
         self.tree, self.verbose = tree, verbose
-        self.globals = {"torch": TorchShim(), "ops": OpsShim(), "CONSTANTS": _Constants(constants), "annotate": lambda t, v: v,
-                        "unchecked_cast": lambda t, v: v, "uninitialized": lambda t: None, "Tensor": torch.Tensor,
-                        "List": typing.List, "Dict": typing.Dict, "Optional": typing.Optional, "Tuple": typing.Tuple, "__torch__": None,
-                        "__builtins__": __builtins__, "number": float, "Device": torch.device, "NoneType": type(None), "Final": typing.Final}
+        self.globals = {
+            "torch": TorchShim(),
+            "ops": OpsShim(),
+            "CONSTANTS": _Constants(constants),
+            "annotate": lambda t, v: v,
+            "unchecked_cast": lambda t, v: v,
+            "uninitialized": lambda t: None,
+            "Tensor": torch.Tensor,
+            "List": typing.List,
+            "Dict": typing.Dict,
+            "Optional": typing.Optional,
+            "Tuple": typing.Tuple,
+            "__torch__": None,
+            "__builtins__": __builtins__,
+            "number": float,
+            "Device": torch.device,
+            "NoneType": type(None),
+            "Final": typing.Final,
+        }
         self._cache = {}
 
     def compile(self, tscls, meth):
@@ -299,9 +331,15 @@ class Runtime:
             tree = ast.parse(src, f"<ts:{tscls.qualname}.{meth}>")
             fn = tree.body[0]
             if isinstance(fn, ast.FunctionDef) and len(fn.body) > 8:
-                fn.body = _insert_frees(fn)          # free every SSA value right after its last use (the TS interpreter does the same)
+                fn.body = _insert_frees(fn)  # Free each value after its last use, as the TorchScript interpreter does.
             ast.fix_missing_locations(tree)
-            code = compile(tree, f"<ts:{tscls.qualname}.{meth}>", "exec", flags=__future__.annotations.compiler_flag, dont_inherit=True)
+            code = compile(
+                tree,
+                f"<ts:{tscls.qualname}.{meth}>",
+                "exec",
+                flags=__future__.annotations.compiler_flag,
+                dont_inherit=True,
+            )
             ns = {}
             exec(code, self.globals, ns)
             self._cache[key] = ns[meth]
@@ -311,8 +349,7 @@ class Runtime:
 
 
 def _insert_frees(fn):
-    """Straight-line traced bodies keep every intermediate alive as a Python local until return; insert `del name` after the
-    statement that last reads it. (Pure liveness bookkeeping — op order and values are untouched.)"""
+    """Insert `del` after each local's last use so intermediates are freed early."""
     args = {a.arg for a in fn.args.args} - {"self"}
     last_use, stored = {}, set()
     for i, st in enumerate(fn.body):
@@ -342,7 +379,7 @@ def _insert_frees(fn):
 
 
 def build_module(tree, root_qualname, state_dict, device=None, constants=None, verbose=False, param_dtype=None):
-    """Instantiate the eager object tree for `root_qualname`, filling parameters/buffers from `state_dict` (keys = dotted instance paths)."""
+    """Build the eager object tree for `root_qualname`, filling its tensors from `state_dict`."""
     rt = Runtime(tree, constants or {}, verbose=verbose)
     missing, used = [], set()
 
@@ -371,18 +408,30 @@ def build_module(tree, root_qualname, state_dict, device=None, constants=None, v
     root = make(root_qualname, "")
     unused = [k for k in state_dict if k not in used]
     if missing or unused:
-        print(f"[ts2eager] WARNING missing params {missing[:5]} ({len(missing)}) unused state_dict keys {unused[:5]} ({len(unused)})")
+        print(
+            f"[ts2eager] WARNING missing params {missing[:5]} ({len(missing)}) unused state_dict keys "
+            f"{unused[:5]} ({len(unused)})"
+        )
     root._rt_info = dict(n_params=len(used), missing=missing, unused=unused)
     return root
 
 
 def load_constants_from_pt(pt_path):
-    """Read the tensor constants (archive/constants.pkl + constants/<key> blobs) of a TorchScript .pt -> {"c0": tensor, ...}.
-    Uses a real unpickler with persistent_load (storage dtype per constant), so mixed int64/float64/... constants are decoded correctly."""
+    """Return the tensor constants of a TorchScript .pt as {"c0": tensor, ...}."""
     import zipfile, pickle, io
-    st_dtype = {"LongStorage": torch.int64, "FloatStorage": torch.float32, "DoubleStorage": torch.float64, "IntStorage": torch.int32,
-                "HalfStorage": torch.float16, "BFloat16Storage": torch.bfloat16, "BoolStorage": torch.bool, "ByteStorage": torch.uint8,
-                "CharStorage": torch.int8, "ShortStorage": torch.int16}
+
+    st_dtype = {
+        "LongStorage": torch.int64,
+        "FloatStorage": torch.float32,
+        "DoubleStorage": torch.float64,
+        "IntStorage": torch.int32,
+        "HalfStorage": torch.float16,
+        "BFloat16Storage": torch.bfloat16,
+        "BoolStorage": torch.bool,
+        "ByteStorage": torch.uint8,
+        "CharStorage": torch.int8,
+        "ShortStorage": torch.int16,
+    }
     out = {}
     with zipfile.ZipFile(pt_path) as z:
         names = z.namelist()
@@ -394,9 +443,14 @@ def load_constants_from_pt(pt_path):
         class _U(pickle.Unpickler):
             def find_class(self, mod, name):
                 if name == "_rebuild_tensor_v2":
-                    return torch._utils._rebuild_tensor_v2
+                    return lambda *place: torch._utils._rebuild_tensor(*place[:4])
                 if mod.startswith("torch") and name in st_dtype:
                     return name
+                if (mod, name) != ("collections", "OrderedDict"):
+                    raise pickle.UnpicklingError(
+                        f"{pt_path} wasn't loaded, because it asks for {mod}.{name}, which could run "
+                        "code. Don't use that file."
+                    )
                 return super().find_class(mod, name)
 
             def persistent_load(self, pid):
@@ -413,8 +467,9 @@ def load_constants_from_pt(pt_path):
         out[f"c{i}"] = t[0] if (t.dim() == 1 and t.numel() == 1) else (t if t.dim() else t)
     return out
 
+
 def extract_code_tree(pt_path, dest):
-    """Extract archive `code/` of a TorchScript .pt into dest/ (dest/__torch__/...). Returns dest."""
+    """Extract the archive's `code/` directory into `dest` and return `dest`."""
     with zipfile.ZipFile(pt_path) as z:
         for n in z.namelist():
             if "/code/" in n:
@@ -426,26 +481,33 @@ def extract_code_tree(pt_path, dest):
     return dest
 
 
-def archive_sources(pt_path):
-    """{path relative to the archive's `code/`: text} of every class file in a TorchScript .pt -- the text extract_code_tree would write,
-    read the way TSCodeTree reads a file (universal newlines)."""
-    out = {}
-    with zipfile.ZipFile(pt_path) as z:
-        for n in z.namelist():
-            if "/code/" in n and n.endswith(".py"):
-                out[n.split("/code/", 1)[1]] = z.read(n).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    return out
+def archive_sources(pt_path, to_run=False):
+    """Return {path relative to `code/`: text} for each class file in a TorchScript .pt.
+
+    If `to_run` is set, raise unless the code's hash matches an official Chai-1 file.
+    """
+    from chai1_opt import changes
+
+    members = []  # Reuse the hashed bytes so that the verified code is the code that runs.
+    if changes.code_sum(pt_path, members.extend) not in changes.ORIGINAL_CODE and to_run:
+        raise RuntimeError(
+            f"the code in {pt_path} does not match the official file, so the kit will not run it. If you trust "
+            "that file, use mode off."
+        )
+    return {
+        n.split("/code/", 1)[1]: text.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        for n, text in members
+        if "/code/" in n and n.endswith(".py")
+    }
 
 
 def load_eager_component(pt_path, root_qualname=None, device="cuda", code_dir=None, state_dict=None, verbose=False):
-    """One-stop: code tree + constants + weights of an exported Chai-1 component -> eager root object.
-    If state_dict is None the weights are read with torch.jit.load(pt_path, map_location='cpu').state_dict()."""
+    """Load an exported Chai-1 component and return its root EagerTSModule."""
     code_dir = code_dir or (pt_path + ".code")
-    # the class files are parsed from the archive's own members: a tree already at code_dir (a shared or temp path) is neither read nor
-    # written here, so no file found on disk is ever compiled; extract_code_tree stays for a caller who wants the files
-    tree = TSCodeTree(code_dir, sources=archive_sources(pt_path))
+    # Parse class files from the archive itself, never from files on disk at `code_dir`.
+    tree = TSCodeTree(code_dir, sources=archive_sources(pt_path, to_run=True))
     if root_qualname is None:
-        # the root class is the only one never referenced as an attribute type
+        # The root is the only class never used as an attribute type.
         referenced = {t for c in tree.classes.values() for t in c.attrs.values()}
         roots = [q for q in tree.classes if q not in referenced]
         assert len(roots) == 1, roots

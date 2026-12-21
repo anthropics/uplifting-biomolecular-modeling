@@ -1,8 +1,5 @@
-"""``opt_manifest.json`` beside the outputs: the activation report of the run plus what identifies the run — the pins, the GPU,
-the stack key, the configure line, the seed(s), the command line, the exit code, the timing records the lever modules wrote, the
-accelerator census account (``kernels``), the core block (``core``: the opt_core version and package dir the run imported) — one schema
-for every command and every mode (the stock arm carries its clean-environment record under ``stock_env_proof``). ``partial`` lists the
-levers of the mode that could not run on the box (``[]`` when the activation is whole)."""
+"""Write and read `opt_manifest.json`, recording a run's settings, environment and results."""
+
 from __future__ import annotations
 
 import json
@@ -19,23 +16,30 @@ FILENAME = "opt_manifest.json"
 SCHEMA = 1
 
 
-def build(rep: Optional[dict], command: str, argv=None, exit_code=None, extra: Optional[dict] = None, designs: Optional[dict] = None) -> dict:
+def build(
+    rep: Optional[dict],
+    command: str,
+    argv=None,
+    exit_code=None,
+    extra: Optional[dict] = None,
+    designs: Optional[dict] = None,
+) -> dict:
     rep = dict(rep or {})
     p = stack.pins()
     man = {
         "schema": SCHEMA,
         "package": "boltzgen_opt",
         "package_version": rep.get("package_version") or stack.package_version(),
-        "core": core_manifest.core_block(),                               # the opt_core this run imported: version + package dir
+        "core": core_manifest.core_block(),
         "mode": rep.get("mode"),
         "form": rep.get("form"),
         "active": bool(rep.get("active")),
         "levers_applied": rep.get("levers_applied"),
         "levers_fallback": rep.get("levers_fallback"),
-        "fallback_reasons": rep.get("fallback_reasons"),                # why each lever that fell back did (the classifier's own words)
+        "fallback_reasons": rep.get("fallback_reasons"),
         "levers_unavailable": rep.get("levers_unavailable"),
-        "partial": stack.partial_levers(rep),                             # the levers that fell back when the activation is partial; [] when whole
-        "designs": designs,                                                # the design census (design.designs_census; the DESIGNS line) — its one place: step, requested, produced, oom_skipped (the batches upstream's own handler skipped on a CUDA out-of-memory, every mode), featurizer_skipped, stale, reuse, output_dir, config; null before a run
+        "partial": stack.partial_levers(rep),  # Optimizations that could not run.
+        "designs": designs,  # Counts of designs and skipped batches.
         "switches": rep.get("switches"),
         "boltzgen": {"version": rep.get("boltzgen_version") or stack.boltzgen_version(), "pin": p["boltzgen_version"]},
         "gpu": rep.get("gpu"),

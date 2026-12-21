@@ -1,17 +1,17 @@
-"""Lever pae_stream_m (AtlasFold-M twin of pae_stream): the stock ConfidenceHead_Multimer PRE-ALLOCATES two fp32 sample stacks before its
-per-sample loop — pae_logits AND pde_logits [B, N, L, L, 64] (confidence_head.py L488-491; 11.25 GiB each at N=5, L=3,072) — and
-model_multimer.inference (L393-431) then soft-maxes the whole PAE stack once more and reduces it with compute_pae/ptm/iptm/chain_tm_scores
-_from_probs and compute_pde.  Every one of those reductions is per sample.  This lever runs the stock per-sample body unchanged and reduces
-each sample's PAE/PDE logits IMMEDIATELY with the STOCK functions (same softmax, same bin centers, same masks, same asym_id), keeping only what
-model_multimer.inference returns anyway: pae/pde planes [B,N,L,L], ptm/iptm [B,N], chain_ptm [B,N,C], interface_iptm [B,N,C,C].  The later stock
-calls receive the reduced values through a small carrier (torch.softmax on it is answered through __torch_function__) and return them as they
-are.  Chain / chain-pair scores are evaluated on blocks of the STOCK [N, Lc, Lc, bins] shape (this sample in its own slot) so every
-reduction sees the stock geometry and element offsets (CUDA row reductions split their vectorized loop by the row's base alignment, which for
-unpadded chain lengths depends on the sample slot); the full-plane reductions keep stock geometry because the head runs at the padded bucket
-length.  One sample's [L,L,64] logits+probs alive at a time instead of 2N+1 stacks.  Same functions per sample -> identical values (CPU unit test:
-torch.equal).  plddt / experimentally_resolved logits stay stock (small).
-Site: atlasfold.model.network.confidence_head:ConfidenceHead_Multimer.forward + atlasfold.model.utils.confidence_metrics:compute_pde/
-compute_pae_from_probs/compute_ptm_from_probs/compute_iptm_from_probs/compute_chain_tm_scores_from_probs."""
+"""Reduce AtlasFold multimer PAE and PDE logits one sample at a time.
+
+Upstream ConfidenceHead_Multimer allocates fp32 PAE and PDE logits of shape [B, N, L, L, 64], as in
+confidence_head.py L488-491, which model_multimer.inference (L393-431) then reduces. Here upstream's
+per-sample body runs unchanged, each sample is reduced with the upstream metric functions, and the
+patched metric functions return the stored results.
+
+Patches atlasfold.model.network.confidence_head:ConfidenceHead_Multimer.forward +
+atlasfold.model.utils.confidence_metrics:compute_pde/compute_pae_from_probs/compute_ptm_from_probs/compute_iptm_from_probs/compute_chain_tm_scores_from_probs.
+
+Chain and chain-pair scores use upstream's geometry and element offsets, because CUDA row reductions
+split their vectorized loop by the row's base alignment.
+"""
+
 from __future__ import annotations
 
 import torch
@@ -24,15 +24,26 @@ NAME = "LOCAL.atlasfold.pae_stream_m"
 
 
 class StreamedM:
-    """Carrier for the already-reduced per-sample confidence values of AtlasFold-M (what model_multimer.inference computes from the stacks)."""
+    """Hold reduced confidence metrics in place of PAE and PDE logits."""
+
     __slots__ = ("pae", "pde", "ptm", "iptm", "chain_ptm", "interface_iptm", "shape", "ndim", "is_probs")
 
     def __init__(self, pae, pde, ptm, iptm, chain_ptm, interface_iptm, logits_shape):
-        self.pae, self.pde, self.ptm, self.iptm, self.chain_ptm, self.interface_iptm = pae, pde, ptm, iptm, chain_ptm, interface_iptm
-        self.shape = tuple(logits_shape); self.ndim = len(self.shape); self.is_probs = False
+        self.pae, self.pde, self.ptm, self.iptm, self.chain_ptm, self.interface_iptm = (
+            pae,
+            pde,
+            ptm,
+            iptm,
+            chain_ptm,
+            interface_iptm,
+        )
+        self.shape = tuple(logits_shape)
+        self.ndim = len(self.shape)
+        self.is_probs = False
 
     @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):        # model_multimer.inference: pae_probs = torch.softmax(pae_logits, dim=-1)
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        # Make softmax a no-op for the call in model_multimer.inference: pae_probs = torch.softmax(pae_logits, dim=-1).
         if func in (torch.softmax, torch.nn.functional.softmax) and args and isinstance(args[0], StreamedM):
             args[0].is_probs = True
             return args[0]
@@ -43,10 +54,11 @@ class StreamedM:
 
 
 def _chain_tm_scores_slot(stock, probs_i, i: int, N: int, bin_centers, asym_id, mask):
-    """compute_chain_tm_scores_from_probs (confidence_metrics.py L243-366) for ONE sample, evaluated on blocks of the STOCK shape:
-    each chain / chain-pair block is an [N, Lc, Lc, bins] tensor whose slot i holds this sample (other slots zero) and row i of the stock
-    function's result is kept.  Same shapes and element offsets as the stock call on the N-stack -> the same CUDA reduction geometry per
-    element (row base alignment included), at the cost of N-fold work on the small chain blocks only."""
+    """Compute chain pTM and interface ipTM for sample i.
+
+    Follows compute_chain_tm_scores_from_probs (confidence_metrics.py L243-366). Zeros stand in for
+    the other samples so that CUDA reductions see the same layout as upstream.
+    """
     B = probs_i.shape[0]
     valid_mask = mask[:, 0].bool()
     chain_ids_by_batch = [torch.unique(asym_id[b][valid_mask[b]], sorted=True) for b in range(B)]
@@ -54,8 +66,10 @@ def _chain_tm_scores_slot(stock, probs_i, i: int, N: int, bin_centers, asym_id, 
     chain_ptm = torch.full((B, 1, max_chains), torch.nan, dtype=probs_i.dtype, device=probs_i.device)
     interface_iptm = torch.full((B, 1, max_chains, max_chains), torch.nan, dtype=probs_i.dtype, device=probs_i.device)
     for b, chain_ids in enumerate(chain_ids_by_batch):
-        chain_indices = [torch.nonzero(valid_mask[b] & (asym_id[b] == cid), as_tuple=False).squeeze(-1) for cid in chain_ids]
-        p1 = probs_i[b, 0]                                                     # [L, L, bins]
+        chain_indices = [
+            torch.nonzero(valid_mask[b] & (asym_id[b] == cid), as_tuple=False).squeeze(-1) for cid in chain_ids
+        ]
+        p1 = probs_i[b, 0]  # [L, L, bins]
         for ci, idx in enumerate(chain_indices):
             blk = torch.zeros((N, len(idx), len(idx), p1.shape[-1]), dtype=p1.dtype, device=p1.device)
             blk[i] = p1[idx][:, idx]
@@ -68,9 +82,15 @@ def _chain_tm_scores_slot(stock, probs_i, i: int, N: int, bin_centers, asym_id, 
                 blk = torch.zeros((N, len(pair), len(pair), p1.shape[-1]), dtype=p1.dtype, device=p1.device)
                 blk[i] = p1[pair][:, pair]
                 pm = torch.ones((N, len(pair)), dtype=torch.bool, device=p1.device)
-                pa = torch.cat((torch.zeros(len(idx_i), dtype=asym_id.dtype, device=p1.device), torch.ones(len(chain_indices[cj]), dtype=asym_id.dtype, device=p1.device)))
+                pa = torch.cat(
+                    (
+                        torch.zeros(len(idx_i), dtype=asym_id.dtype, device=p1.device),
+                        torch.ones(len(chain_indices[cj]), dtype=asym_id.dtype, device=p1.device),
+                    )
+                )
                 score = stock["compute_iptm_from_probs"](blk, bin_centers, pa, pm)[i]
-                interface_iptm[b, 0, ci, cj] = score; interface_iptm[b, 0, cj, ci] = score
+                interface_iptm[b, 0, ci, cj] = score
+                interface_iptm[b, 0, cj, ci] = score
                 del blk
     return chain_ptm, interface_iptm
 
@@ -86,10 +106,20 @@ def install(mode: str, tag: str, settings: dict):
         return Installed("pae_stream_m", False, reason="no_ConfidenceHead_Multimer")
     ledger = Ledger(NAME, impl="per-sample(compute_pde,compute_*_from_probs)", origin="kit")
     stock_forward = CH.ConfidenceHead_Multimer.forward
-    stock = {n: getattr(CM, n) for n in ("compute_pde", "compute_pae_from_probs", "compute_ptm_from_probs", "compute_iptm_from_probs", "compute_chain_tm_scores_from_probs")}
+    stock = {
+        n: getattr(CM, n)
+        for n in (
+            "compute_pde",
+            "compute_pae_from_probs",
+            "compute_ptm_from_probs",
+            "compute_iptm_from_probs",
+            "compute_chain_tm_scores_from_probs",
+        )
+    }
 
     def forward(self, batch, s, z, x_pred, kernel_backend: str = "torch"):
-        # == stock ConfidenceHead_Multimer.forward (confidence_head.py L436-514) with the N-stacks of pae/pde logits replaced by per-sample reduction
+        # This is upstream's ConfidenceHead_Multimer.forward (confidence_head.py L436-514) with the
+        # N-stacks of pae/pde logits replaced by per-sample reduction.
         s, z, x_pred = map(lambda x: x.detach(), (s, z, x_pred))
         device = s.device
         dtype = get_context_dtype(device.type)
@@ -100,7 +130,7 @@ def install(mode: str, tag: str, settings: dict):
         mask = batch["seq_mask"]
         distogram_boundaries = torch.linspace(self.min_dist, self.max_dist, self.num_bins - 1, device=device)
 
-        def compute_confidences_single(s, z, mask, coords):               # verbatim stock inner body
+        def compute_confidences_single(s, z, mask, coords):  # This is upstream's inner body, verbatim.
             s = s.clone()
             cbeta_idx = batch["pseudo_beta"]
             distogram = CH.get_distogram(coords, cbeta_idx, distogram_boundaries)
@@ -120,28 +150,38 @@ def install(mode: str, tag: str, settings: dict):
         exp_resolved_logits = torch.zeros(B, N, L, 37, device=device)
         pae_bin_centers = CH.get_bin_centers(0.0, self.max_pae_error, self.num_pae_bins, device=device)
         pde_bin_centers = CH.get_bin_centers(0.0, self.max_pde_error, self.num_pde_bins, device=device)
-        m1 = mask.unsqueeze(1)                                               # [B, 1, L] == model_multimer.inference's mask
+        m1 = mask.unsqueeze(1)  # [B, 1, L], as in model_multimer.inference.
         red = {"pae": [], "pde": [], "ptm": [], "iptm": [], "chain_ptm": [], "interface_iptm": []}
         for i in range(N):
             logits = compute_confidences_single(s, z, mask, x_pred[:, i])
             plddt_logits[:, i] = logits["plddt"]
             exp_resolved_logits[:, i] = logits["experimentally_resolved"]
-            with torch.autocast(device.type, enabled=False):              # == model_multimer.inference L393-425, one sample
-                pae_i = logits.pop("pae").unsqueeze(1)                       # [B, 1, L, L, bins] fp32
+            # Reduce as in model_multimer.inference L393-425, one sample at a time.
+            with torch.autocast(device.type, enabled=False):
+                pae_i = logits.pop("pae").unsqueeze(1)  # [B, 1, L, L, bins] fp32
                 pde_i = logits.pop("pde").unsqueeze(1)
-                red["pde"].append(stock["compute_pde"](pde_i, pde_bin_centers, m1)); del pde_i
-                probs = torch.softmax(pae_i, dim=-1); del pae_i
+                red["pde"].append(stock["compute_pde"](pde_i, pde_bin_centers, m1))
+                del pde_i
+                probs = torch.softmax(pae_i, dim=-1)
+                del pae_i
                 red["pae"].append(stock["compute_pae_from_probs"](probs, pae_bin_centers, m1))
                 red["ptm"].append(stock["compute_ptm_from_probs"](probs, pae_bin_centers, m1))
                 red["iptm"].append(stock["compute_iptm_from_probs"](probs, pae_bin_centers, batch["asym_id"], m1))
                 cp, ii = _chain_tm_scores_slot(stock, probs, i, N, pae_bin_centers, batch["asym_id"], m1)
-                red["chain_ptm"].append(cp); red["interface_iptm"].append(ii); del probs
+                red["chain_ptm"].append(cp)
+                red["interface_iptm"].append(ii)
+                del probs
         ledger.serve("N%dxL%d" % (N, L))
-        carrier = StreamedM(*(torch.cat(red[k], dim=1) for k in ("pae", "pde", "ptm", "iptm", "chain_ptm", "interface_iptm")),
-                            logits_shape=(B, N, L, L, self.num_pae_bins))
+        carrier = StreamedM(
+            *(torch.cat(red[k], dim=1) for k in ("pae", "pde", "ptm", "iptm", "chain_ptm", "interface_iptm")),
+            logits_shape=(B, N, L, L, self.num_pae_bins),
+        )
         out = {}
         out["experimentally_resolved"] = {"logits": exp_resolved_logits}
-        out["plddt"] = {"logits": plddt_logits, "bin_centers": CH.get_bin_centers(0.0, 1.0, self.num_plddt_bins, device=device)}
+        out["plddt"] = {
+            "logits": plddt_logits,
+            "bin_centers": CH.get_bin_centers(0.0, 1.0, self.num_plddt_bins, device=device),
+        }
         out["pae"] = {"logits": carrier, "bin_centers": pae_bin_centers}
         out["pde"] = {"logits": carrier, "bin_centers": pde_bin_centers}
         return out
@@ -174,12 +214,25 @@ def install(mode: str, tag: str, settings: dict):
     forward.__wrapped_stock__ = stock_forward
     forward.__qualname__ = "ConfidenceHead_Multimer.forward[atlasfold_opt:pae_stream_m]"
     CH.ConfidenceHead_Multimer.forward = forward
-    for n, f in (("compute_pde", compute_pde), ("compute_pae_from_probs", compute_pae_from_probs), ("compute_ptm_from_probs", compute_ptm_from_probs),
-                 ("compute_iptm_from_probs", compute_iptm_from_probs), ("compute_chain_tm_scores_from_probs", compute_chain_tm_scores_from_probs)):
-        f.__wrapped_stock__ = stock[n]; setattr(CM, n, f)
+    for n, f in (
+        ("compute_pde", compute_pde),
+        ("compute_pae_from_probs", compute_pae_from_probs),
+        ("compute_ptm_from_probs", compute_ptm_from_probs),
+        ("compute_iptm_from_probs", compute_iptm_from_probs),
+        ("compute_chain_tm_scores_from_probs", compute_chain_tm_scores_from_probs),
+    ):
+        f.__wrapped_stock__ = stock[n]
+        setattr(CM, n, f)
 
     def _restore():
         CH.ConfidenceHead_Multimer.forward = stock_forward
         for n, f in stock.items():
             setattr(CM, n, f)
-    return Installed("pae_stream_m", True, lines=[lambda: ledger.line(tag)], gates=[ledger.gate], facts={"scope": "multimer-only", "restore": _restore})
+
+    return Installed(
+        "pae_stream_m",
+        True,
+        lines=[lambda: ledger.line(tag)],
+        gates=[ledger.gate],
+        facts={"scope": "multimer-only", "restore": _restore},
+    )

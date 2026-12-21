@@ -1,40 +1,59 @@
-"""Test fixtures: a scratch model root = the REAL kit bytes (copied from this tree's opt/datapath/pipeline_tf) + a FAKE stock
-``borzoi_sad.py`` (a stand-in script with the stock's option grammar; it runs without TensorFlow) pinned in a scratch ``stock/PINS.json``.
-Nothing here touches the tree; the kit is never executed (its entry imports TensorFlow) — only located, checked and, for the swap,
-its exec argv computed."""
+"""Test fixtures with stub upstream Borzoi scripts."""
+
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import shutil
+import tarfile
 
 from .. import kit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TREE_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))                  # borzoi/
+TREE_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 REAL_KIT = os.path.join(TREE_ROOT, kit.KIT_RELPATH)
-TREE_OPT = os.path.join(TREE_ROOT, "opt")                                           # the package directory under test (borzoi_opt's parent): a CHILD interpreter binds THIS tree through PYTHONPATH=TREE_OPT whether or not some borzoi_opt is pip-installed on the interpreter
+TREE_OPT = os.path.join(TREE_ROOT, "opt")
+
+
+def write_pinned_functions(lib) -> None:
+    """Write upstream's dna_1hot and SeqNN.__call__ into a stub baskerville package."""
+    with tarfile.open(os.path.join(TREE_ROOT, "stock", "baskerville-544073b.tar.gz")) as archive:
+        for module, name, head in ("dna", "dna_1hot", ""), ("seqnn", "__call__", "class SeqNN:\n"):
+            source = (
+                archive.extractfile(next(m for m in archive if m.name.endswith(f"src/baskerville/{module}.py")))
+                .read()
+                .decode()
+            )
+            node = next(n for n in ast.walk(ast.parse(source)) if getattr(n, "name", "") == name)
+            (lib / f"{module}.py").write_text(head + ast.get_source_segment(source, node, padded=True) + "\n")
 
 
 def installed_here() -> str | None:
-    """The borzoi_opt a CLEAN child interpreter imports with no PYTHONPATH (i.e. the pip-installed package and its site .pth), when that
-    package is THIS tree's; else None. Tests of the INSTALLED state (the autoload .pth firing at interpreter start) skip by name without it —
-    `pip install -e opt` is the documented install; a PYTHONPATH-only interpreter (a CPU gate importing the tree) has no .pth to fire."""
+    """Return the installed borzoi_opt path if it comes from this repository, else None."""
     import subprocess, sys
+
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "BORZOI_OPT") and not k.startswith("KIT_")}
     try:
-        p = subprocess.run([sys.executable, "-s", "-c", "import borzoi_opt._autoload, borzoi_opt; print(borzoi_opt.__file__)"], env=env, cwd=os.sep,
-                           capture_output=True, text=True, timeout=60)
+        p = subprocess.run(
+            [sys.executable, "-s", "-c", "import borzoi_opt._autoload, borzoi_opt; print(borzoi_opt.__file__)"],
+            env=env,
+            cwd=os.sep,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     where = (p.stdout or "").strip().splitlines()[-1:] if p.returncode == 0 else []
-    if not where: return None
+    if not where:
+        return None
     return where[0] if os.path.realpath(where[0]).startswith(os.path.realpath(TREE_OPT) + os.sep) else None
 
+
 FAKE_STOCK = '''#!/usr/bin/env python
-"""A stand-in for the stock borzoi_sad.py: the stock's option grammar (borzoi_sad.py main(), add_option calls), no model. Writes
-<out_dir>/fake_stock.json with what it saw and exits 0."""
+"""Stub with upstream's option grammar (borzoi_sad.py main(), add_option calls) and no model."""
 from __future__ import print_function
 from optparse import OptionParser
 import json, os, sys
@@ -70,10 +89,10 @@ def sha256(path: str) -> str:
 
 
 def make_root(tmp_path, *, stock_script: str = FAKE_STOCK, pin_sha: str | None = None) -> dict:
-    """A scratch model root: <root>/opt/datapath/pipeline_tf (the real kit bytes), <root>/stock/PINS.json, and a stock checkout at
-    <root>/stock_checkout/src/scripts/borzoi_sad.py (+ borzoi_sed.py). Returns paths + the env to set (MODEL_OPT, BORZOI_DIR)."""
     root = os.path.join(str(tmp_path), "borzoi")
-    shutil.copytree(REAL_KIT, os.path.join(root, kit.KIT_RELPATH), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(
+        REAL_KIT, os.path.join(root, kit.KIT_RELPATH), ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
     scripts = os.path.join(root, "stock_checkout", "src", "scripts")
     os.makedirs(scripts)
     sad = os.path.join(scripts, kit.ENTRY)
@@ -83,18 +102,36 @@ def make_root(tmp_path, *, stock_script: str = FAKE_STOCK, pin_sha: str | None =
     open(sed, "w").write(stock_script.replace("fake_stock.json", "fake_sed.json"))
     os.chmod(sed, 0o755)
     os.makedirs(os.path.join(root, "stock"))
-    pins = {"schema": "borzoi_opt.pins/1", "stock_scripts": {
-        kit.ENTRY: {"path": "src/scripts/" + kit.ENTRY, "sha256": pin_sha or sha256(sad), "bytes": os.path.getsize(sad)},
-        kit.SED_ENTRY: {"path": "src/scripts/" + kit.SED_ENTRY, "sha256": sha256(sed), "bytes": os.path.getsize(sed)}}}
+    pins = {
+        "schema": "borzoi_opt.pins/1",
+        "stock_scripts": {
+            kit.ENTRY: {
+                "path": "src/scripts/" + kit.ENTRY,
+                "sha256": pin_sha or sha256(sad),
+                "bytes": os.path.getsize(sad),
+            },
+            kit.SED_ENTRY: {
+                "path": "src/scripts/" + kit.SED_ENTRY,
+                "sha256": sha256(sed),
+                "bytes": os.path.getsize(sed),
+            },
+        },
+    }
     json.dump(pins, open(os.path.join(root, "stock", "PINS.json"), "w"), indent=1)
-    return {"root": root, "kit_dir": os.path.join(root, kit.KIT_RELPATH), "stock_sad": sad, "stock_sed": sed,
-            "env": {"MODEL_OPT": root, "BORZOI_DIR": os.path.join(root, "stock_checkout")}}
+    return {
+        "root": root,
+        "kit_dir": os.path.join(root, kit.KIT_RELPATH),
+        "stock_sad": sad,
+        "stock_sed": sed,
+        "env": {"MODEL_OPT": root, "BORZOI_DIR": os.path.join(root, "stock_checkout")},
+    }
 
 
 def clean_env(monkeypatch, extra: dict | None = None) -> None:
-    """No KIT_* / BORZOI_OPT / MODEL_OPT / BORZOI_DIR / PYTHONPATH from the outside; then `extra`."""
+    """Clear kit environment variables and PYTHONPATH, then set `extra`."""
     for k in list(os.environ):
         if k.startswith("KIT_") or k in ("BORZOI_OPT", "MODEL_OPT", "BORZOI_DIR", "PYTHONPATH", "MODEL_OPT_TARGET_GPU"):
             monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("MODEL_OPT_VERBOSE", "1")
     for k, v in (extra or {}).items():
         monkeypatch.setenv(k, v)

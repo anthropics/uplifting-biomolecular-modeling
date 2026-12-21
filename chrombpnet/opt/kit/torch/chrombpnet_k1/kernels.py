@@ -83,7 +83,7 @@ def transpose_weight(w, pad_to=None):
 
 class K1BPNetV3(torch.nn.Module):
     def __init__(self, bpnet, head_pad=16, counts_mode="exact", head="serial", counts_form=None):
-        super().__init__(); self.counts_mode = counts_mode; self.head = head; self.counts_form = counts_form   # k1r4.22: the per-arch dense order (None = the H100 order)
+        super().__init__(); self.counts_mode = counts_mode; self.head = head; self.counts_form = counts_form   # the per-arch dense order (None = the H100 order)
         self.iwt = transpose_weight(bpnet.iconv.weight); self.ib = bpnet.iconv.bias.detach().float().contiguous(); self.iK = int(bpnet.iconv.kernel_size[0])
         self.rwt = [transpose_weight(c.weight) for c in bpnet.rconvs]; self.rb = [c.bias.detach().float().contiguous() for c in bpnet.rconvs]
         self.dils = [int(c.dilation[0]) for c in bpnet.rconvs]

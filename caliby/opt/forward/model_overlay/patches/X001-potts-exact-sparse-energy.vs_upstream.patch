@@ -1,0 +1,455 @@
+--- a/caliby/model/seq_denoiser/denoisers/seq_design/potts.py
++++ b/caliby/model/seq_denoiser/denoisers/seq_design/potts.py
+@@ -12,6 +12,10 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # Modified by Richard Shuai (2025).
++#
++# From Caliby's caliby/model/seq_denoiser/denoisers/seq_design/potts.py.
++# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): adds a faster
++# sampler, which uses CUDA graphs and sparse couplings, and can sample several sequences at once.
+ 
+ """Layers for building Potts models.
+ 
+@@ -441,6 +445,12 @@
+ 
+         return S_sample, U_sample
+ 
++    def sample_multiseq(self, n_seqs: int, *args, **kwargs):
++        """Return `n_seqs` (S, U) pairs, matching `n_seqs` calls to `sample()`."""
++        kwargs.setdefault("temperature", 0.1)  # Use the defaults of `sample()`, not those of `sample_potts()`.
++        kwargs.setdefault("verbose", False)
++        return sample_potts_multiseq(n_seqs, *args, **kwargs)
++
+ 
+ def compute_potts_energy(
+     *,
+@@ -665,6 +675,17 @@
+         U_trajectory (list[torch.Tensor]): List of sampled energies through time
+             each with shape `(num_batch)`.
+     """
++    _lvl = _fast_sampler_level()
++    if _lvl > 0 and not _x_fs.is_patched():
++        _why = _x_fs.refusal(proposal, rejection_step, differentiable_penalty, bool(h.is_cuda), return_trajectory)  # Reason this call can't use the fast sampler, or None.
++        if _why is None:
++            with torch.cuda.device_of(h), _x_fs.gpu_lock(h.device):  # Capture CUDA graphs on the device that holds h.
++                return _sample_potts_fast(
++                    h, J, edge_idx, mask_i, mask_ij, S, mask_sample, num_sweeps, temperature, temperature_init,
++                    annealing_fraction, penalty_func, verbose, _lvl,
++                )
++        _x_fs.note_stock(_why)  # Fall back to upstream's sampler and log the reason.
++
+     S_reduced, h, J, mask_sample_reduced = normalize_potts_inputs(
+         S=S,
+         h=h,
+@@ -788,6 +809,410 @@
+         return S, U
+ 
+ 
++# Fast sampler, enabled by CALIBY_FAST_SAMPLER.
++#
++# Level 1 avoids per-sweep host syncs but keeps upstream's ops and random draws. Level 2 also
++# captures one sweep as a CUDA graph and replays it. Used only for the dlmc proposal on CUDA with
++# `differentiable_penalty=True` and no rejection step or trajectory.
++import os as _os
++
++import caliby_opt.fast_sampler as _x_fs
++
++
++def _fast_sampler_level() -> int:
++    try:
++        return int(_os.environ.get("CALIBY_FAST_SAMPLER", "0"))
++    except ValueError:
++        return 0
++
++
++def _categorical_sample_nocheck(logits_in: torch.Tensor, generator: Optional[torch.Generator] = None) -> torch.Tensor:
++    """Replicate torch.distributions.Categorical(logits=logits_in).sample() bit for bit.
++
++    Skips the validity checks, which sync with the host. `generator=None` uses the device default.
++    """
++    B, N, C = logits_in.shape
++    logits = logits_in - logits_in.logsumexp(dim=-1, keepdim=True)   # Categorical.__init__
++    probs = F.softmax(logits, dim=-1)                                 # Categorical.probs
++    probs_2d = probs.reshape(-1, C)                                   # Categorical.sample
++    # Exponential draws, as in the multinomial fast path (Distributions.cpp).
++    q = torch.empty_like(probs_2d).exponential_(1, generator=generator)
++    q = probs_2d / q
++    S = q.argmax(dim=-1, keepdim=True)                                # argmax_out(result, q, -1, keepdim=True)
++    return S.T.reshape(B, N)
++
++
++
++# KIT: modified (2026-08-23) to add an exact energy for sparse J. Enabled by
++# CALIBY_X_SPARSE_EXACT.
++#
++# With sparse J, the fast sampler rebuilds the J_ij of upstream's dense path and sums it the same
++# way. Used only when each edge_idx row has distinct, in-range indices.
++
++
++def _x_sparse_exact_level() -> int:
++    try:
++        return int(_os.environ.get("CALIBY_X_SPARSE_EXACT", "0"))
++    except ValueError:
++        return 0
++
++
++class _XSparseExactEnergy:
++    """Compute upstream's dense Potts energy bit for bit from sparse [B, N, K, C, C] couplings."""
++
++    def __init__(self, J, edge_idx, mask_i, mask_ij, level):
++        B, N, K, C, C2 = J.shape
++        assert C == C2 and edge_idx.shape == (B, N, K)
++        dev = J.device
++        self.B, self.N, self.K, self.C, self.level = B, N, K, C, level
++        ei = edge_idx.long()
++        # Require in-range, distinct neighbors, since upstream sums duplicates when building dense J.
++        in_range = bool(((ei >= 0) & (ei < N)).all().item())
++        srt = ei.sort(dim=-1).values
++        distinct = bool((srt[..., 1:] != srt[..., :-1]).all().item()) if K > 1 else True
++        self.ok = in_range and distinct
++        if not self.ok:
++            return
++        # Build masks exactly as _fold_symmetry_pos builds them for the dense tensor.
++        mi = mask_i
++        mi_j = torch.gather(mi, 1, ei.reshape(B, N * K)).reshape(B, N, K)
++        m = (mask_ij > 0) * (mi[:, :, None] * mi_j)
++        J_m = (J.new_zeros(()) + J) * m[..., None, None]  # Adding 0.0 matches upstream's zeros.index_add_(J).
++        # Per-edge lookup table, transposed so that the neighbor's state s_j selects a row.
++        self.T = J_m.transpose(-1, -2).contiguous().view(B * N * K, C, C)
++        b_ar = torch.arange(B, device=dev)[:, None, None]
++        i_ar = torch.arange(N, device=dev)[None, :, None]
++        self.lin = ((b_ar * N + i_ar) * N + ei).reshape(-1)  # Row index into the buffer viewed as [B*N*N, C].
++        self.jflat = (b_ar * N + ei).reshape(-1)  # Index into S.view(-1) giving s_j for each edge.
++        self.e_ar = torch.arange(B * N * K, device=dev)
++        self.buf = torch.zeros(B, N, N, C, device=dev, dtype=J.dtype) if level >= 2 else None
++
++    def fork(self):
++        """Return a copy that shares the lookup tables but has its own energy buffer."""
++        import copy as _copy
++        o = _copy.copy(self)
++        o.buf = torch.zeros_like(self.buf) if self.buf is not None else None
++        return o
++
++    def energy(self, S, h_m):
++        """Return the same (U, U_i) as _compute_potts_energy_reduced on the dense couplings."""
++        B, N, K, C = self.B, self.N, self.K, self.C
++        s_j = S.reshape(-1)[self.jflat]  # [B*N*K]
++        vals = self.T[self.e_ar, s_j]  # [B*N*K, C]
++        if self.buf is None:
++            J_ij = torch.zeros(B, N, N, C, device=S.device, dtype=vals.dtype)
++        else:
++            J_ij = self.buf
++            J_ij.zero_()
++        J_ij.view(B * N * N, C).index_copy_(0, self.lin, vals)  # Slots without an edge stay +0.0.
++        # Below are upstream's lines, verbatim, to keep the same reduction order.
++        J_i = J_ij.sum(2)
++        U_i = h_m + J_i
++        U = (torch.gather(U_i, -1, S[..., None]) - 0.5 * torch.gather(J_i, -1, S[..., None])).sum((1, 2))
++        return U, U_i
++
++
++def _x_sparse_try_build(J, edge_idx, mask_i, mask_ij):
++    lvl = _x_sparse_exact_level()
++    if lvl <= 0 or J.dim() != 5 or J.shape[2] == J.shape[1] or not J.is_cuda or mask_i is None or mask_ij is None:
++        return None
++    if _x_fs.by_neighbor():
++        return None
++    if _x_fs.too_large("CALIBY_X_SPARSE_EXACT", J):
++        return None
++    xe = _XSparseExactEnergy(J, edge_idx, mask_i, mask_ij, lvl)
++    if not xe.ok:
++        _x_fs.report.lose("edge_idx has a duplicate or out-of-range neighbor. With constraints, rounding may then differ from the original's", "CALIBY_X_SPARSE_EXACT")
++        return None
++    return xe
++
++
++def _anneal_schedule(num_sweeps, temperature, temperature_init, annealing_fraction):
++    """The temperature schedule of upstream's sample_potts, with the same code."""
++    num_iterations = num_sweeps
++    num_iterations_annealing = int(annealing_fraction * num_iterations)
++    temperatures = np.linspace(temperature_init, temperature, num_iterations_annealing).tolist() + [temperature] * (
++        num_iterations - num_iterations_annealing
++    )
++    return temperatures
++
++
++def _mask_h(h, mask_S, temperature):
++    """The h masking of upstream's sample_potts, with the same code."""
++    h_numerical_zero = h.max() + 1e3 * max(1.0, temperature)
++    return torch.where(mask_S > 0, h, h_numerical_zero * torch.ones_like(h))
++
++
++def _require_finite(h, J, temperatures):
++    """Raise if probabilities could be non-finite, as the fast sampler skips Categorical's check."""
++    if not torch.isfinite(h.abs().max() / min(map(abs, temperatures)) + J.sum()):
++        raise RuntimeError(f"Can't sample because the probabilities are not finite. Either the temperature ({temperatures[-1]}) is 0 or extreme, "
++                           "or the model's weights are damaged. The default temperature is 0.01.")
++
++
++def _hoisted_constants(h, J, mask_i, mask_ij, _xe, S_reduced, mask_mutatable):
++    """Return h_m, J_m and mask_update, which upstream recomputes every sweep."""
++    h_m = h * mask_i[..., None] if mask_i is not None else h
++    if _xe is None:
++        J_m = J * mask_ij[..., None, None] if mask_ij is not None else J
++    else:
++        J_m = None  # KIT: J_m is not needed, since _xe masks J itself.
++    mask_update = torch.ones_like(S_reduced) > 0
++    if mask_mutatable is not None:
++        mask_update = mask_update * (mask_mutatable > 0)
++    return h_m, J_m, mask_update
++
++
++def _make_sweep(h_m, J_m, _xe, edge_idx, mask_update, penalty_func, C, generator=None):
++    """Build one DLMC sweep matching _potts_proposal_dlmc followed by a categorical draw.
++
++    `generator` is the Philox generator for the draw, or None for the device default.
++    """
++    dt = 0.1
++
++    def sweep(S_cur, T_scalar, invT_tensor):
++        if _xe is None:
++            U, U_i = _compute_potts_energy_reduced(S=S_cur, h=h_m, J=J_m, edge_idx=edge_idx, mask_i=None, mask_ij=None)
++        else:
++            U, U_i = _xe.energy(S_cur, h_m)  # KIT: exact sparse energy.
++        if penalty_func is not None:
++            O = F.one_hot(S_cur, C).float()
++            with torch.enable_grad():
++                O.requires_grad = True
++                U_penalty = penalty_func(O)
++                U_i_adjustment = torch.autograd.grad(U_penalty.sum(), [O])[0].detach()
++                U_penalty = U_penalty.detach()
++                U_i_adjustment = U_i_adjustment - torch.gather(U_i_adjustment, -1, S_cur[..., None])
++            U_i = U_i + U_i_adjustment
++            U = U + U_penalty
++        if invT_tensor is None:
++            logP_j = F.log_softmax(-U_i / T_scalar, dim=-1)
++        else:
++            # CUDA's tensor/cpu-scalar true division computes a * (1/b) in float32 (BinaryDivTrueKernel.cu); replicate it
++            # with a device-resident reciprocal so the graph has no host scalar.
++            logP_j = F.log_softmax((-U_i) * invT_tensor, dim=-1)
++        O = F.one_hot(S_cur, C).float()
++        logP_i = torch.gather(logP_j, -1, S_cur[..., None])
++        log_Q_ij = F.logsigmoid(logP_j - logP_i)
++        rate = torch.exp(log_Q_ij - logP_j)
++        logP_ij = logP_j + (-(-dt * rate).expm1()).log()
++        p_flip = ((1.0 - O) * logP_ij.exp()).sum(-1, keepdim=True)
++        logP_ii = (1.0 - p_flip).clamp(1e-5).log()
++        logP_ij = (1.0 - O) * logP_ij + O * logP_ii
++        S_new = _categorical_sample_nocheck(logP_ij, generator)
++        return torch.where(mask_update, S_new, S_cur)
++
++    return sweep
++
++
++def _final_energy(S_reduced, h_m, J_m, _xe, edge_idx):
++    if _xe is None:
++        U, _ = _compute_potts_energy_reduced(S=S_reduced, h=h_m, J=J_m, edge_idx=edge_idx, mask_i=None, mask_ij=None)
++    else:
++        U, _ = _xe.energy(S_reduced, h_m)  # KIT: exact sparse energy.
++    return U
++
++
++def _sample_potts_fast(
++    h, J, edge_idx, mask_i, mask_ij, S, mask_sample, num_sweeps, temperature, temperature_init, annealing_fraction,
++    penalty_func, verbose, level,
++):
++    S_reduced, h, J, mask_sample_reduced = normalize_potts_inputs(S=S, h=h, J=J, mask_i=mask_i, mask_S=mask_sample)
++    # KIT: None unless CALIBY_X_SPARSE_EXACT is set and J is sparse.
++    _xe = _x_sparse_try_build(J, edge_idx, mask_i, mask_ij)
++    mask_S, mask_mutatable, S_reduced = init_sampling_masks(-h, mask_sample_reduced, S_reduced)
++    h = _mask_h(h, mask_S, temperature)
++
++    temperatures = _anneal_schedule(num_sweeps, temperature, temperature_init, annealing_fraction)
++    _require_finite(h, J, temperatures)
++    num_iterations = num_sweeps
++
++    h_m, J_m, mask_update = _hoisted_constants(h, J, mask_i, mask_ij, _xe, S_reduced, mask_mutatable)
++    B, N, C = h.shape
++    sweep = _make_sweep(h_m, J_m, _xe, edge_idx, mask_update, penalty_func, C)
++
++    if level >= 2 and S_reduced.is_cuda and _x_fs.may_capture(penalty_func):
++        dev = S_reduced.device
++        S_static = S_reduced.clone()
++        invT_static = torch.empty((), dtype=torch.float32, device=dev)
++        invT_sched = torch.tensor(
++            [float(np.float32(1.0) / np.float32(T_i)) for T_i in temperatures], dtype=torch.float32, device=dev
++        )
++        # Warm up on a side stream before capture, then restore the RNG state.
++        rng_state = torch.cuda.get_rng_state(dev)
++        s = _x_fs.own_stream(dev)
++        s.wait_stream(torch.cuda.current_stream(dev))
++        with torch.cuda.stream(s):
++            invT_static.copy_(invT_sched[0])
++            for _ in range(2):
++                sweep(S_static, None, invT_static)
++        torch.cuda.current_stream(dev).wait_stream(s)
++        torch.cuda.synchronize(dev)
++        torch.cuda.set_rng_state(rng_state, dev)
++        g = torch.cuda.CUDAGraph()
++        with _x_fs.capture(g, stream=s):
++            S_out = sweep(S_static, None, invT_static)
++            S_static.copy_(S_out)
++        for i in range(num_iterations):
++            invT_static.copy_(invT_sched[i])
++            g.replay()
++        S_reduced = S_static
++    else:
++        for T_i in temperatures:
++            S_reduced = sweep(S_reduced, T_i, None)
++
++    U = _final_energy(S_reduced, h_m, J_m, _xe, edge_idx)
++    if verbose:
++        eff = num_iterations * float(mask_update.float().sum(1).mean().item()) / S_reduced.shape[1]
++        print(f"Effective number of sweeps: {eff}")
++    S = map_potts_indices_to_af3(S_reduced)
++    return S, U
++
++
++# Concurrent multi-sequence sampling, enabled by CALIBY_X_MULTISEQ.
++#
++# Runs `n_seqs` chains on separate CUDA streams in one CUDA graph, replayed once per sweep. Each
++# chain's random draws match those of the corresponding serial `sample_potts` call. Calls outside
++# the fast sampler's CUDA graph path run serially.
++import caliby_opt.multiseq as _x_ms
++
++
++def _x_multiseq_level() -> int:
++    return _x_ms.level()
++
++
++def _x_multiseq_refusal(h, n_seqs, proposal, rejection_step, differentiable_penalty, return_trajectory=False) -> Optional[str]:
++    """Return why the device or sampler settings rule out concurrent sampling, or None."""
++    return _x_ms.refusal(_fast_sampler_level(), proposal, rejection_step, differentiable_penalty, bool(h.is_cuda), return_trajectory)
++
++
++def sample_potts_multiseq(
++    n_seqs: int,
++    h: torch.Tensor,
++    J: torch.Tensor,
++    edge_idx: torch.LongTensor,
++    mask_i: torch.Tensor,
++    mask_ij: torch.Tensor,
++    S: Optional[torch.LongTensor] = None,
++    mask_sample: Optional[torch.Tensor] = None,
++    num_sweeps: int = 100,
++    temperature: float = 1.0,
++    temperature_init: float = 1.0,
++    annealing_fraction: float = 0.8,
++    penalty_func: Optional[Callable[[torch.LongTensor], torch.Tensor]] = None,
++    differentiable_penalty: bool = True,
++    rejection_step: bool = False,
++    proposal: Literal["dlmc", "chromatic"] = "dlmc",
++    verbose: bool = False,
++    edge_idx_coloring: Optional[torch.LongTensor] = None,
++    mask_ij_coloring: Optional[torch.Tensor] = None,
++):
++    """Return the same (S, U) pairs as `n_seqs` serial calls to `sample_potts()`."""
++    reason = _x_multiseq_refusal(h, n_seqs, proposal, rejection_step, differentiable_penalty)
++    if reason is not None or n_seqs < 2 or _x_fs.is_patched() or not _x_fs.may_capture(penalty_func):
++        if reason is not None:
++            _x_ms.note_serial(reason)
++        return [
++            sample_potts(h, J, edge_idx, mask_i, mask_ij, S=S, mask_sample=mask_sample, num_sweeps=num_sweeps,
++                         temperature=temperature, temperature_init=temperature_init, annealing_fraction=annealing_fraction,
++                         penalty_func=penalty_func, differentiable_penalty=differentiable_penalty,
++                         rejection_step=rejection_step, proposal=proposal, verbose=verbose,
++                         edge_idx_coloring=edge_idx_coloring, mask_ij_coloring=mask_ij_coloring)
++            for _ in range(n_seqs)
++        ]
++    with torch.cuda.device_of(h), _x_fs.gpu_lock(h.device):  # A CUDA graph belongs to the current device, so switch to the device holding h.
++        return [
++            draw
++            for n in _x_fs.groups_that_fit(J, n_seqs)
++            for draw in _sample_potts_multiseq(n, h, J, edge_idx, mask_i, mask_ij, S, mask_sample, num_sweeps, temperature,
++                                               temperature_init, annealing_fraction, penalty_func, verbose)
++        ]
++
++
++def _sample_potts_multiseq(n_seqs, h, J, edge_idx, mask_i, mask_ij, S, mask_sample, num_sweeps, temperature,
++                           temperature_init, annealing_fraction, penalty_func, verbose):
++    from opt_core.diffusion_loop import rng as _rng
++
++    dev = h.device
++    S_given, h, J, mask_sample_reduced = normalize_potts_inputs(S=S, h=h, J=J, mask_i=mask_i, mask_S=mask_sample)
++    # KIT: None unless CALIBY_X_SPARSE_EXACT is set and J is sparse.
++    xe0 = _x_sparse_try_build(J, edge_idx, mask_i, mask_ij)
++    B, N, C = h.shape
++
++    # Each serial call draws once for its initial sequence and once per sweep.
++    g0 = _rng.default_generator(dev)
++    seed, base = int(g0.initial_seed()), int(g0.get_offset())
++    inc = _rng.philox_increment(lambda g: torch.empty(B * N, C, device=dev, dtype=h.dtype).exponential_(1, generator=g), dev, seed)
++    unit = (1 + num_sweeps) * inc
++    items = []
++    mask_S = mask_mutatable = None
++    for s in range(n_seqs):
++        g0.set_offset(base + s * unit)  # Skip the draws reserved for earlier sequences.
++        mask_S, mask_mutatable, S_s = init_sampling_masks(-h, mask_sample_reduced, S_given)
++        # Sweep draws start right after the initial-sequence draw.
++        gen = _rng.positioned_generator(dev, seed, base + s * unit + inc)
++        items.append((S_s, gen))
++    g0.set_offset(base + n_seqs * unit)  # Leave the default generator where the serial loop would.
++    rng_record = {"seed": seed, "base": base, "increment": inc, "unit": unit, "after": base + n_seqs * unit}
++
++    h = _mask_h(h, mask_S, temperature)  # mask_S does not depend on the random draws, so every sequence shares it.
++    temperatures = _anneal_schedule(num_sweeps, temperature, temperature_init, annealing_fraction)
++    _require_finite(h, J, temperatures)
++    invT_sched = torch.tensor([float(np.float32(1.0) / np.float32(T_i)) for T_i in temperatures], dtype=torch.float32, device=dev)
++    invT_static = torch.empty((), dtype=torch.float32, device=dev)  # Inverse temperature, updated before each replay.
++
++    cur = torch.cuda.current_stream(dev)
++    chains = []  # Per sequence: (sweep, S_static, stream, xe, h_m, J_m, mask_update, generator).
++    for s, (S_s, gen) in enumerate(items):
++        # Give each sequence its own energy buffer but share the lookup tables.
++        xe = xe0 if s == 0 else (xe0.fork() if xe0 is not None else None)
++        h_m, J_m, mask_update = _hoisted_constants(h, J, mask_i, mask_ij, xe, S_s, mask_mutatable)
++        sweep = _make_sweep(h_m, J_m, xe, edge_idx, mask_update, penalty_func, C, generator=gen)
++        S_static = S_s.clone()
++        # Warm up on a side stream before capture, then restore the generator.
++        with _rng.generator_checkpoint([gen], dev):
++            side = _x_fs.own_stream(dev)
++            side.wait_stream(cur)
++            with torch.cuda.stream(side):
++                invT_static.copy_(invT_sched[0])
++                for _ in range(2):
++                    sweep(S_static, None, invT_static)
++            cur.wait_stream(side)
++            torch.cuda.synchronize(dev)
++        chains.append((sweep, S_static, _x_fs.own_stream(dev), xe, h_m, J_m, mask_update, gen))
++
++    # Capture one sweep of every sequence in a single graph, each on its own stream. Registered
++    # generators advance on each replay, as in eager mode.
++    graph = torch.cuda.CUDAGraph()
++    _rng.register_generators(graph, [c[7] for c in chains], dev)
++    with _x_fs.capture(graph, stream=side):
++        cap = torch.cuda.current_stream(dev)
++        for c in chains:
++            c[2].wait_stream(cap)
++        try:
++            for sweep, S_static, st, *_ in chains:
++                with torch.cuda.stream(st):
++                    S_out = sweep(S_static, None, invT_static)
++                    S_static.copy_(S_out)
++        finally:  # Stream capture can't end until all forked streams rejoin it.
++            for c in chains:
++                cap.wait_stream(c[2])
++    torch.cuda.synchronize(dev)
++    for i in range(num_sweeps):
++        invT_static.copy_(invT_sched[i])
++        graph.replay()
++
++    out = []
++    for sweep, S_static, st, xe, h_m, J_m, mask_update, gen in chains:
++        U = _final_energy(S_static, h_m, J_m, xe, edge_idx)
++        if verbose:
++            eff = num_sweeps * float(mask_update.float().sum(1).mean().item()) / S_static.shape[1]
++            print(f"Effective number of sweeps: {eff}")
++        out.append((map_potts_indices_to_af3(S_static), U))
++    _x_ms.note_served(n_seqs, rng_record)
++    del chains, graph
++    return out
++
+ def init_sampling_masks(
+     logits_init: torch.Tensor,
+     mask_sample: Optional[torch.Tensor] = None,

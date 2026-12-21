@@ -1,5 +1,5 @@
-"""configs/<gpu>.env: one file per GPU class, the SAME statements — only the MODEL_OPT_TARGET_GPU default and the comments name the card. A twin that
-drifts from configs/h100.env in any statement fails here."""
+"""Check that every configs/<gpu>.env matches h100.env, ignoring comments and the GPU name."""
+
 import glob
 import os
 import re
@@ -12,7 +12,7 @@ LABEL = re.compile(r"\$\{MODEL_OPT_TARGET_GPU:-[A-Za-z0-9_]+\}")
 
 
 def statements(path: str) -> list:
-    """The file's shell statements: comment lines dropped, trailing `  # ...` comments stripped, the card label default normalised."""
+    """Return a config's non-comment lines with the default GPU name masked."""
     out = []
     for line in open(path, encoding="utf-8").read().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):

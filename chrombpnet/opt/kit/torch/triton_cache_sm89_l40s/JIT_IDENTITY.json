@@ -1,6 +1,5 @@
 {
  "backend_hash": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2024 NVIDIA Corporation\nBuilt on Tue_Feb_27_16:15:50_PST_2024\nCuda compilation tools, release 12.4, V12.4.99\nBuild cuda_12.4.r12.4/compiler.33961263_0\n-89",
- "build_artefact_note": "cubin/.so shas are a datum (ptxas/host gcc are not deterministic across boxes of one class); a difference is printed on the R8 line, never a refusal",
  "build_artefacts": {
   "150a47ba4a21e62e/__triton_launcher.so": "4cc4058fe961411a",
   "178fe305e55193d6/_gap_serial_kernel.cubin": "0219d8fb1fad7a2f",
@@ -19,7 +18,6 @@
   "e7fbd0e5bafd221d/_im2col_dot_kernel.cubin": "7f6131e0673d3fef"
  },
  "build_dir": "<kit>/torch/triton_cache_sm89_l40s",
- "build_dir_note": "the frozen cache home (kit-relative); apply() relocates every group into the process dir",
  "build_dir_populated": "/tmp/populate_sm89_canonical",
  "canonical_populate_path": "/opt/cbp_build/chrombpnet_k1/kernels.py",
  "cudnn": 90100,
@@ -180,10 +178,8 @@
  "identity_key": "3ddf85c90227d095",
  "ir_files": 50,
  "kernels_jit_sha256_16": "6223b20cd268d4ac",
- "kernels_sha256_16": "7026b40a233544fb",
+ "kernels_sha256_16": "9f2cfe2be5932875",
  "populate_path": "/opt/cbp_build/chrombpnet_k1/kernels.py",
- "populated_by": "apply() + predict() at B=1,2,4,32,64,256 on NVIDIA L40S from the package at canonical_populate_path (kernels.py sha256[:16] b260804bbe9a18b2 = kernels_sha256_16)",
- "recaptured": "captured for kernels.py sha256[:16] b260804bbe9a18b2; apply() uses a shipped cache only when kernels_sha256_16 equals the sha256[:16] of the installed package's kernels.py, else the kernels compile on first use (said on the printed line)",
  "record_version": 2,
  "target": "cuda-89-32",
  "torch": "2.4.1+cu124",

@@ -1,15 +1,20 @@
-"""`python -m colabfold_opt ...` == `colabfold-opt ...` (cli.py). Statement one is the core pin gate (_core_gate, the package's copy of the
-shared core's kit template: an absent or another opt_core is `NOT ACTIVE: reason=core_missing:opt_core …` / `reason=core_mismatch: …`, exit 3);
-a package import that then fails because a module of the core is missing is `NOT ACTIVE: core_missing:<module>`, exit 3 (_autoload.core_missing)
-— never a traceback."""
+"""Run the `colabfold-opt` CLI via `python -m colabfold_opt`."""
+
+import os
 import sys
 
-from ._autoload import TAG, core_missing                  # os / sys only
-from ._core_gate import gate                             # standard library only
+# Like run.sh, keep the current directory off sys.path.
+if __name__ == "__main__" and not getattr(sys.flags, "safe_path", False):
+    if os.path.isdir(".") and os.path.isdir(sys.path[0]) and os.path.samefile(sys.path[0], "."):
+        del sys.path[0]
+    os.environ["PYTHONSAFEPATH"] = "1"
+
+from ._autoload import TAG, core_missing
+from ._core_gate import gate
 
 
 def main(argv=None):
-    gate(__file__, tag=TAG)                               # the pinned core, or NOT ACTIVE and exit 3 — before any opt_core import
+    gate(__file__, tag=TAG)  # Check opt_core before anything imports from it.
     try:
         from .cli import main as cli_main
     except ImportError as e:

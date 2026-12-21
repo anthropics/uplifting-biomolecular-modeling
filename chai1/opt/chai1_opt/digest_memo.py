@@ -1,12 +1,5 @@
-"""On-disk memo of weights sha256 digests.
+"""Cache sha256 digests of weight files, keyed by stat fields."""
 
-A match is decided by digest only. The memo maps a file's
-(realpath, st_size, st_mtime_ns, st_ino) to the sha256 computed from the
-file's full contents; those stat fields select a memo entry, they never
-decide the match. An entry is written only after a full sha256 completes,
-atomically (temporary file + os.replace). `check` passes refresh=True: the
-file is hashed afresh and its entry rewritten.
-"""
 import hashlib
 import json
 import os
@@ -24,10 +17,17 @@ def sha256_file(path, chunk=CHUNK):
     return h.hexdigest()
 
 
+def real_path(path):
+    from opt_core import weights_folder  # Deferred so opt_core's version can be checked first.
+
+    return weights_folder.real(path)
+
+
 def stat_key(path):
-    real = os.path.realpath(path)
+    real = real_path(path)
     st = os.stat(real)
-    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino])
+    # Inode and ctime detect a replaced file.
+    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns])
 
 
 def _load(memo_path):
@@ -48,13 +48,7 @@ def _store(memo_path, table):
 
 
 def digest(path, memo_dir, refresh=False, hasher=sha256_file):
-    """Return (sha256_hex, cached_utc).
-
-    cached_utc is None when the digest was computed by this call (refresh=True,
-    or no entry for the file's stat key); otherwise the UTC time at which the
-    memoised digest was computed. A hasher exception propagates and nothing
-    is written.
-    """
+    """Return (hexdigest, cached_utc), where cached_utc is None if just computed."""
     key = stat_key(path)
     memo_path = os.path.join(memo_dir, MEMO_NAME)
     if not refresh:
@@ -72,5 +66,4 @@ def digest(path, memo_dir, refresh=False, hasher=sha256_file):
 
 
 def word(status, cached_utc):
-    """status ('pinned' | 'unknown' | the kit's own word) + ' (cached digest <utc>)' when served from the memo."""
-    return status if cached_utc is None else "%s (cached digest %s)" % (status, cached_utc)
+    return status if cached_utc is None else "%s (checksum cached at %s)" % (status, cached_utc)

@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
-"""Refuse unless the pinned upstream is installed: boltzgen 0.3.2 with the files of the pinned wheel (stock/PINS.json ``boltzgen_version``, ``wheel``).
+"""Check that the installed boltzgen's version and .py files match the pinned wheel.
 
-usage: python -I stock/check_pins.py [--quiet]      exit 0 = pinned; 3 = not (one line per refusal on stderr)
+A different torch build triggers a warning, not an error. This script uses only the standard
+library, so it can run before the kit is imported.
 
-Reads only package metadata and file bytes (no torch and no boltzgen import — either would load the CUDA stack): the installed ``boltzgen``
-distribution's version must be the pin, and every ``boltzgen/*.py`` file the wheel's RECORD lists must be on disk with the RECORD's sha256 — so an
-install of the wheel in stock/, a package-index install of the same version and a git install at the tag all pass (same bytes), and an editable
-checkout at another commit, a patched site-packages or another version is refused by name.
-
-The torch / CUDA stack is a RECORD here, not a gate: the pinned stack is PINS ``stack_of_record`` (torch 2.13.0+cu130, CUDA 13.0). A torch that is
-that build prints nothing about it; any other torch (or none) prints ONE line to stderr, ``STACK not pinned: torch <version> (pinned: torch
-2.13.0+cu130)``, and the check still passes — the package names the stack it runs on again at activation (its KERNELS census line). Software pins
-only: the weights are pinned by digest in PINS ``weights`` and checked where they are fetched (``run.sh install --weights DIR``). Standard library
-only, so run.sh can call it on the interpreter as installed, before anything of the kit is imported.
+    python -I stock/check_pins.py [--quiet]
 """
+
 import base64
 import hashlib
 import importlib.metadata as md
@@ -33,7 +26,7 @@ def read_pins(path=None):
 
 
 def wheel_record(wheel_path):
-    """{relative path: sha256 hex} for the package's files in the wheel (RECORD carries urlsafe-b64 sha256)."""
+    """Return {path: sha256 hex} for the package's files listed in the wheel's RECORD."""
     out = {}
     with zipfile.ZipFile(wheel_path) as z:
         rec = next(n for n in z.namelist() if n.endswith(".dist-info/RECORD"))
@@ -41,13 +34,13 @@ def wheel_record(wheel_path):
             parts = line.split(",")
             if len(parts) < 2 or not parts[1].startswith("sha256=") or not parts[0].startswith(PACKAGE + "/"):
                 continue
-            b64 = parts[1][len("sha256="):]
+            b64 = parts[1][len("sha256=") :]
             out[parts[0]] = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).hex()
     return out
 
 
 def _sha(path):
-    h = hashlib.sha256()                                     # its own digest loop by design: this checker runs before the kit or its core is importable
+    h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
@@ -55,8 +48,7 @@ def _sha(path):
 
 
 def torch_build():
-    """torch's version as its installed distribution states it, WITHOUT importing torch, completed with the local tag of ``torch/version.py``
-    (``__version__``) when the metadata carries none (2.13.0 + version.py 2.13.0+cu130 -> 2.13.0+cu130); None when torch is not installed."""
+    """Return the installed torch version without importing torch, or None."""
     try:
         dist = md.distribution("torch")
     except md.PackageNotFoundError:
@@ -70,7 +62,7 @@ def torch_build():
     full = m.group(1) if m else None
     if full and "+" not in version and full.split("+")[0] == version:
         version = full
-    if "+" not in version:                                                   # a build with no local tag anywhere: name its CUDA from version.py so the line says what it is
+    if "+" not in version:
         m = re.search(r"^cuda\b[^=\n]*=\s*['\"]([^'\"]*)['\"]", src, re.M)
         cuda = (m.group(1) or None) if m else None
         version = f"{version}+cu{cuda.replace('.', '')}" if cuda else f"{version} (CUDA build unknown)"
@@ -78,17 +70,19 @@ def torch_build():
 
 
 def stack_record(pins):
-    """The stack record: ``{"torch", "pinned_torch", "pinned", "line"}`` — ``line`` is None when the installed torch is the pinned build
-    (same version, same local tag), else the one ``STACK not pinned: …`` line."""
     want = str(pins["stack_of_record"]["torch"])
     found = torch_build()
     pinned = found is not None and found == want
-    line = None if pinned else f"STACK not pinned: {'torch ' + found if found else 'torch not installed'} (pinned: torch {want})"
+    line = (
+        None
+        if pinned
+        else f"STACK mismatch: {'torch ' + found if found else 'torch not installed'} (expected torch {want})"
+    )
     return {"torch": found, "pinned_torch": want, "pinned": pinned, "line": line}
 
 
 def check(pins=None, wheel_path=None):
-    """(bad, detail): bad = refusal lines (empty = pinned); detail = what was found (``detail["stack"]`` is the stack record, never a refusal)."""
+    """Return (errors, detail), where no errors means boltzgen matches the pins."""
     pins = pins or read_pins()
     want = pins["boltzgen_version"]
     wheel_path = wheel_path or os.path.join(HERE, os.path.basename(pins["wheel"]["file"]))
@@ -97,11 +91,23 @@ def check(pins=None, wheel_path=None):
         dist = md.distribution(PACKAGE)
     except md.PackageNotFoundError:
         detail[PACKAGE] = None
-        return [f"{PACKAGE} is not installed; want {PACKAGE}=={want} (pip install --no-deps {pins['wheel']['file']})"], detail
+        return [
+            (
+                f"{PACKAGE} is not installed, expected {PACKAGE}=={want} (pip install --no-deps "
+                f"{pins['wheel']['file']}). If you installed it with 'pip install --user' or put it on PYTHONPATH, "
+                "use a virtual environment instead"
+            )
+        ], detail
     bad = []
-    d = {"version": dist.version, "location": str(dist.locate_file("")), "pinned": False, "files_checked": 0, "files_differ": []}
+    d = {
+        "version": dist.version,
+        "location": str(dist.locate_file("")),
+        "pinned": False,
+        "files_checked": 0,
+        "files_differ": [],
+    }
     if dist.version != want:
-        bad.append(f"{PACKAGE} {dist.version} installed; want {want}")
+        bad.append(f"{PACKAGE} {dist.version} is installed, expected version {want}")
     if os.path.isfile(wheel_path):
         base = dist.locate_file("")
         differ = []
@@ -114,11 +120,14 @@ def check(pins=None, wheel_path=None):
                 differ.append(rel)
         d["files_differ"] = differ
         if differ:
-            bad.append(f"{PACKAGE} {dist.version} at {base}: {len(differ)} file(s) differ from the pinned wheel ({differ[:3]}...)")
+            bad.append(
+                f"{PACKAGE} {dist.version} at {base}: {len(differ)} file(s) differ from the "
+                f"expected wheel ({differ[:3]}...)"
+            )
         if d["files_checked"] == 0:
-            bad.append(f"the pinned wheel {wheel_path} lists no {PACKAGE} .py files")
+            bad.append(f"the expected wheel {wheel_path} contains no {PACKAGE} .py files")
     else:
-        bad.append(f"pinned wheel not found: {wheel_path} (stock/PINS.json wheel.file)")
+        bad.append(f"wheel not found: {wheel_path} (set in stock/PINS.json wheel.file)")
     d["pinned"] = not bad
     detail[PACKAGE] = d
     return bad, detail
@@ -131,10 +140,16 @@ def main():
     if not quiet:
         b = detail.get(PACKAGE) or {}
         if b.get("pinned"):
-            print(f"{PACKAGE} {b['version']}: pinned ({b['files_checked']} files match the wheel) at {b['location']}")
-        print(f"torch {s['torch'] or 'not installed'}: {'the pinned stack' if s['pinned'] else 'not the pinned stack'} (stock/PINS.json stack_of_record: torch {s['pinned_torch']}); python {detail['python']}")
-    if s["line"]:                                                            # the record, on stderr whatever --quiet says; never a refusal
-        print(f"{s['line']} — proceeding (the package names the stack it runs on at activation)", file=sys.stderr)
+            print(
+                f"{PACKAGE} {b['version']} at {b['location']}: required version found "
+                f"({b['files_checked']} files match the wheel)"
+            )
+        print(
+            f"torch {s['torch'] or 'not installed'}: {'matches' if s['pinned'] else 'differs from'} the tested "
+            f"version ({s['pinned_torch']}). Python {detail['python']}"
+        )
+    if s["line"]:
+        print(f"{s['line']}. Continuing anyway.", file=sys.stderr)
     if bad:
         for line in bad:
             print(f"check_pins: {line}", file=sys.stderr)

@@ -1,17 +1,12 @@
-# E1 optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.12.10 (/usr/local/bin/python, the CPython of
-# the official `python:3.12.10-slim-bookworm` image: Debian 12, gcc 12.2), less this kit (e1/opt) and the shared core (common/opt_core) — those two
-# install editable on top (README.md 'Setup'). pip 25.1.1 replaces the interpreter's bundled pip. torch 2.8.0 is PyPI's CUDA 12.8 build
-# (torch.__version__ 2.8.0+cu128): it loads the CUDA 12.8 runtime, cuBLAS, cuDNN 9.10 and NCCL 2.27 from the nvidia-*-cu12 wheels below (no CUDA
-# toolkit is installed beside them); flash_attn 2.8.3.post1 is the prebuilt wheel of the Dao-AILab v2.8.3.post1 release for this torch (stock/PINS.json
-# flash_attn_wheel); triton 3.4.0 builds the hub RMSNorm kernel, the kit's kernels and the compiled flex-attention at first use with the system C
-# compiler. Stock E1 1.0.0 is the git install of Profluent-AI/E1 at commit bfd2620a (stock/PINS.json upstream; its dependency list brings ipykernel
-# and the Jupyter client packages; debugpy is named by the address of its platform-independent wheel, the build this stack holds — by version alone pip
-# would take the cp312 manylinux build). The GPU driver is the host's and must run CUDA 12.8 (driver 570 or newer). environment/Dockerfile installs
-# this file with --no-deps.
+# Pinned Python 3.12 packages for the E1 optimization kit.
+#
+# Excludes e1/opt, which is installed afterward as an editable package. The torch build targets CUDA
+# 12.8, so the host driver must be 570 or newer. Triton compiles kernels on first use and needs a
+# system C compiler.
 asttokens==3.0.0
 biotite==1.5.0
 biotraj==1.2.2
-certifi==2025.10.5
+certifi==2026.10.18
 charset-normalizer==3.4.4
 click==8.3.0
 comm==0.2.3
@@ -41,7 +36,8 @@ msgpack==1.1.2
 nest-asyncio==1.6.0
 networkx==3.5
 numpy==2.3.4
-nvidia-cublas-cu12==12.8.4.1
+# This cuBLAS is newer than the one torch asks for, so keep --no-deps.
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cupti-cu12==12.8.90
 nvidia-cuda-nvrtc-cu12==12.8.93
 nvidia-cuda-runtime-cu12==12.8.90

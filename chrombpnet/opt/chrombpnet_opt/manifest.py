@@ -1,9 +1,8 @@
-"""opt_manifest.json — what was active when a pred_bw job's outputs were produced, written beside them (the directory of the -op prefix).
+"""Record the mode and optimizations used to produce `pred_bw` outputs.
 
-Carries the activation report (mode, route, the kit's resolution, the GPU), the command as run (the arm's argv and the wrapper's), the
-kit's identity (root, version, integrity verdict), the deterministic recipe block, the stock arm's environment proof, the driver-cache
-source, the exit code and a UTC timestamp. Everything volatile about a run lives here and nowhere else.
+The manifest is written to the directory of the `-op` prefix.
 """
+
 import datetime as _dt
 import json
 import os
@@ -14,7 +13,18 @@ FILENAME = "opt_manifest.json"
 EXCLUDED_REPORT_KEYS = ()
 
 
-def build(report, *, command=None, argv=None, arm_argv=None, exit_code=None, det=None, env_proof=None, env_stripped=None, extra=None) -> dict:
+def build(
+    report,
+    *,
+    command=None,
+    argv=None,
+    arm_argv=None,
+    exit_code=None,
+    det=None,
+    env_proof=None,
+    env_stripped=None,
+    extra=None,
+) -> dict:
     rep = {k: v for k, v in (report or {}).items() if k not in EXCLUDED_REPORT_KEYS}
     return {
         "schema": SCHEMA,
@@ -23,20 +33,28 @@ def build(report, *, command=None, argv=None, arm_argv=None, exit_code=None, det
         "route": rep.get("route"),
         "active": bool(rep.get("active")),
         "reason": rep.get("reason"),
-        "levers_applied": list(rep.get("levers_applied") or []),  # the levers the kit's stamp evidences (stack.applied); [] on the stock arm
-        "partial": list(rep.get("partial") or []),                # the levers that fell back by the kit's stamp (exit 3)
+        "levers_applied": list(rep.get("levers_applied") or []),
+        "partial": list(rep.get("partial") or []),
         "partial_reasons": list(rep.get("partial_reasons") or []),
         "partial_detection": rep.get("partial_detection"),
-        "refused": rep.get("refused"),                            # the kit refused the mode by name (a lever of the class's set could not start); exit 3
-        "ignored": list(rep.get("ignored") or []),                # kit-internal names found in the caller's environment, removed for the run
-        "gated": list(rep.get("gated") or []),                    # the kit's declared rules taken (exit-neutral, by name)
-        "incomplete": rep.get("incomplete"),                      # "<ok>/<n>" when the outputs fall short of the request (exit 1), else None
+        "refused": rep.get("refused"),  # Set when the kit rejected the requested mode.
+        "ignored": list(rep.get("ignored") or []),
+        "gated": list(rep.get("gated") or []),
+        "incomplete": rep.get("incomplete"),  # Completed/total item count, set when outputs are missing.
         "det": det,
-        "kit": {"root": rep.get("kit"), "version": rep.get("kit_version"), "integrity": rep.get("kit_integrity"), "documented_form": rep.get("documented_form")},
+        "kit": {
+            "root": rep.get("kit"),
+            "version": rep.get("kit_version"),
+            "integrity": rep.get("kit_integrity"),
+            "documented_form": rep.get("documented_form"),
+        },
         "gpu": rep.get("gpu"),
-        "stack": {"package_version": rep.get("package_version"), "python": _platform.python_version(), "target_gpu": os.environ.get("MODEL_OPT_TARGET_GPU") or None,
-                  "notes": list(rep.get("notes") or [])},
-        "cache_tar": rep.get("cache_tar"),
+        "stack": {
+            "package_version": rep.get("package_version"),
+            "python": _platform.python_version(),
+            "target_gpu": os.environ.get("MODEL_OPT_TARGET_GPU") or None,
+            "notes": list(rep.get("notes") or []),
+        },
         "env_proof": env_proof,
         "env_stripped": env_stripped,
         "command": command,
@@ -50,15 +68,14 @@ def build(report, *, command=None, argv=None, arm_argv=None, exit_code=None, det
 
 
 def output_dir(output_prefix: str) -> str:
-    d = os.path.dirname(os.path.abspath(output_prefix))
-    return d or os.getcwd()
+    return os.path.realpath(os.path.expanduser(os.path.dirname(output_prefix)))
 
 
 def write(out_dir: str, report, **kw) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, FILENAME)
     man = build(report, **kw)
-    tmp = path + ".tmp"
+    tmp = "{}.{}.tmp".format(path, os.urandom(4).hex())  # Other jobs may be writing to the same directory.
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(man, fh, indent=1, default=str, sort_keys=False)
         fh.write("\n")

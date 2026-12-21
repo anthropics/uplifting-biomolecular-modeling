@@ -1,7 +1,4 @@
-# PDB 1BRS barnase (chains A-F; 110 aa) x6 + barstar (chains G-J; 89 aa) x4 + the Trp-cage mini-protein (PDB 1L2Y; chains K, L; 20 aa) x2, single-sequence mode:
-# 6*110 + 4*89 + 2*20 = 1056 tokens = 66*16 — the >= 1,024-token class, N = 0 (mod 16): the fused cells' 1,024+-row configurations, the exact tier's
-# residual-fused LayerNorm cubins (from 725 tokens) and the large-N classes of the NVRTC / Triton cells compile here once instead of on a user's first
-# large input. The `warm` verb's fourth input.
+# Barnase x6, barstar x4 (PDB 1BRS) and Trp-cage x2 (PDB 1L2Y): 1056 tokens, no MSA.
 version: 1
 sequences:
   - protein:

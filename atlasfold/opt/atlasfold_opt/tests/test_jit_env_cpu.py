@@ -1,4 +1,5 @@
-"""jit_env — the first-use compile caches keyed by the running stack under MODEL_OPT_JIT_ROOT (CPU: a dict environment, tmp dirs)."""
+"""CPU tests for `jit_env`, which puts compile caches in a directory named by a cache key."""
+
 import os
 
 from atlasfold_opt import cli
@@ -10,13 +11,22 @@ def test_no_root_touches_nothing():
 
 
 def test_root_keys_unset_caches_and_keeps_preset_dirs(tmp_path):
-    kept = tmp_path / "mine"; kept.mkdir()
-    env = {cli.JIT_ROOT_ENV: str(tmp_path / "jit"), cli.JIT_KEY_ENV: "torch9.9.9-cu130-sm90", "TRITON_CACHE_DIR": str(kept)}
+    kept = tmp_path / "mine"
+    kept.mkdir()
+    env = {
+        cli.JIT_ROOT_ENV: str(tmp_path / "jit"),
+        cli.JIT_KEY_ENV: "torch9.9.9-cu130-sm90",
+        "TRITON_CACHE_DIR": str(kept),
+    }
     note = cli.jit_env(env)
     assert note.startswith(f"jit_root={tmp_path / 'jit'} cache_key=torch9.9.9-cu130-sm90 ")
-    assert env["TRITON_CACHE_DIR"] == str(kept) and "TRITON_CACHE_DIR=kept" in note                     # a pre-set existing directory is the caller's
+    assert env["TRITON_CACHE_DIR"] == str(kept) and "TRITON_CACHE_DIR=kept" in note
     for var, sub in (("TORCHINDUCTOR_CACHE_DIR", "inductor"), ("TORCH_EXTENSIONS_DIR", "torch_extensions")):
-        assert env[var] == os.path.join(str(tmp_path / "jit"), "torch9.9.9-cu130-sm90", sub) and os.path.isdir(env[var]) and f"{var}=keyed" in note
+        assert (
+            env[var] == os.path.join(str(tmp_path / "jit"), "torch9.9.9-cu130-sm90", sub)
+            and os.path.isdir(env[var])
+            and f"{var}=keyed" in note
+        )
     assert env[cli.JIT_KEY_ENV] == "torch9.9.9-cu130-sm90"
 
 

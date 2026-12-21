@@ -1,0 +1,7 @@
+# GCN4 leucine zipper homodimer, which folds well without an MSA.
+version: 1
+sequences:
+  - protein:
+      id: [A, B]
+      sequence: RMKQLEDKVEELLSKNYHLENEVARLKKLVGER
+      msa: empty

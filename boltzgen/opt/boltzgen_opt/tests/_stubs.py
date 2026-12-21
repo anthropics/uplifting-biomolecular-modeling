@@ -1,11 +1,5 @@
-"""Stubs for the CPU tests: a minimal ``boltzgen`` package (the classes and functions the kit modules patch at import, a
-``configure`` command that writes ``steps.yaml`` + per-step configs, a ``resources/main.py`` whose ``main(config, [])`` writes a
-marker) with a ``boltzgen-0.3.2.dist-info`` so ``importlib.metadata`` reports the pinned version, and a minimal
-``pytorch_lightning`` (``Trainer.predict``, ``LightningModule``, ``seed_everything``). Real ``torch`` (CPU) is required: the kit
-modules import it. ``materialize(root)`` writes the stubs under ``root`` and returns the directory to put first on PYTHONPATH.
+"""Stub boltzgen, cuEquivariance and pytorch_lightning packages for CPU tests."""
 
-The stubs let the real kit modules (``bg_hook``, ``bg_graph_patch``, ``xa_fastinit``, ``xa_hoist``, `big`'s ``sz_levers``, `fast`'s ``fl_levers``) import and
-patch as they do in a real process, so the activation, refusal, late-activation and exit-tally rules are exercised on the kits' own bytes."""
 from __future__ import annotations
 
 import os
@@ -15,6 +9,9 @@ import textwrap
 
 FILES = {
     "boltzgen/__init__.py": '__version__ = "0.3.2"\n',
+    "boltzgen/data/data.py": "class Structure:\n    concatenate = classmethod(lambda cls: None)\n",
+    "boltzgen/data/parse/pdb_parser.py": "gemmi = None\n",
+    "boltzgen/data/parse/schema.py": "def parse_range(): pass\nclass YamlDesignParser:\n    parse_file = parse_boltzgen_schema = lambda self: None\n",
     "boltzgen/model/__init__.py": "",
     "boltzgen/model/models/__init__.py": "",
     "boltzgen/model/models/boltz.py": textwrap.dedent('''
@@ -37,9 +34,9 @@ FILES = {
             def load_checkpoint_weights(self, checkpoint_path):
                 self.loaded = getattr(self, "loaded", []) + [checkpoint_path]
             def predict_step(self, batch, *a, **kw):
-                if isinstance(batch, dict) and batch.get("raise"):            # test seam: a call that raises
+                if isinstance(batch, dict) and batch.get("raise"):
                     raise RuntimeError(batch["raise"])
-                if isinstance(batch, dict) and batch.get("switch"):           # test seam: upstream's design-checkpoint switch inside predict_step (boltz.py l.1220-1235)
+                if isinstance(batch, dict) and batch.get("switch"):  # Simulate upstream's checkpoint switch in predict_step (boltz.py l.1220-1235).
                     self.current_checkpoint_index += 1
                     if 0 <= self.current_checkpoint_index < len(self.checkpoint_paths):
                         self.load_checkpoint_weights(self.checkpoint_paths[self.current_checkpoint_index])
@@ -69,14 +66,14 @@ FILES = {
     "boltzgen/model/modules/trunk.py": textwrap.dedent('''
         import torch
 
-        class TokenDistanceModule(torch.nn.Module):                      # big's td_chunk patches .forward (sz_levers.install)
+        class TokenDistanceModule(torch.nn.Module):
             def forward(self, z, feats, pair_mask, relative_position_encoding, use_kernels=False):
                 return z
         '''),
     "boltzgen/model/layers/transition.py": textwrap.dedent('''
         import torch
 
-        class Transition(torch.nn.Module):                               # upstream's pair Transition (boltzgen/model/layers/transition.py); no lever patches it
+        class Transition(torch.nn.Module):
             def forward(self, x, chunk_size=None):
                 return x
         '''),
@@ -92,7 +89,7 @@ FILES = {
             def forward(self, *a, **kw):
                 return None
 
-        class AtomDiffusion(torch.nn.Module):                            # fast's fl_levers wraps .preconditioned_network_forward (the sampler context)
+        class AtomDiffusion(torch.nn.Module):
             def sample(self, atom_mask, num_sampling_steps=None, multiplicity=1, step_scale=None, noise_scale=None, **kw):
                 return {}
             def preconditioned_network_forward(self, noised_atom_coords, sigma, network_condition_kwargs, training=True):
@@ -103,7 +100,7 @@ FILES = {
         import torch
         from torch import nn
 
-        class SingleConditioning(nn.Module):                               # fast's cond_dedup wraps .forward; the statements of upstream's (encoders.py l.131-198) at toy width
+        class SingleConditioning(nn.Module):  # Upstream's code (encoders.py l.131-198) at toy width.
             def __init__(self, token_s=8, dim_fourier=4):
                 super().__init__()
                 self.norm_single = nn.LayerNorm(2 * token_s)
@@ -126,7 +123,7 @@ FILES = {
         from torch import nn, sigmoid
         from boltzgen.model.layers.attention import AttentionPairBias
 
-        class AdaLN(nn.Module):                                            # fast's cond_dedup replaces .forward; upstream's statements (transformers.py l.19-33) at toy width
+        class AdaLN(nn.Module):  # Upstream's code (transformers.py l.19-33) at toy width.
             def __init__(self, dim, dim_single_cond):
                 super().__init__()
                 self.a_norm = nn.LayerNorm(dim, elementwise_affine=False, bias=False)
@@ -139,7 +136,7 @@ FILES = {
                 a = sigmoid(self.s_scale(s)) * a + self.s_bias(s)
                 return a
 
-        class ConditionedTransitionBlock(nn.Module):                      # .forward replaced (l.36-66)
+        class ConditionedTransitionBlock(nn.Module):  # As in upstream transformers.py l.36-66.
             def __init__(self, dim_single, dim_single_cond, expansion_factor=2):
                 super().__init__()
                 dim_inner = int(dim_single * expansion_factor)
@@ -154,7 +151,7 @@ FILES = {
                 a = self.output_projection(s) * self.b_to_a(b)
                 return a
 
-        class DiffusionTransformerLayer(nn.Module):                        # .forward replaced (l.141-205)
+        class DiffusionTransformerLayer(nn.Module):  # As in upstream transformers.py l.141-205.
             def __init__(self, heads=2, dim=8, dim_single_cond=None, post_layer_norm=False):
                 super().__init__()
                 dim_single_cond = dim if dim_single_cond is None else dim_single_cond
@@ -188,7 +185,7 @@ FILES = {
                     bias_l = bias[:, :, :, i]
                     a = layer(a, s, bias_l if not use_uniform_bias else bias, mask, to_keys, multiplicity)
                 return a
-        class AtomTransformer(nn.Module):                                  # exact's hoist replaces .forward (upstream l.212-263: windows folded into the batch, bias repeated)
+        class AtomTransformer(nn.Module):  # As in upstream transformers.py l.212-263.
             def __init__(self, attn_window_queries, attn_window_keys, **diffusion_transformer_kwargs):
                 super().__init__()
                 self.attn_window_queries = attn_window_queries
@@ -213,6 +210,8 @@ FILES = {
     "boltzgen/model/loss/diffusion.py": "def weighted_rigid_align(*a, **kw): return None\n",
     "boltzgen/task/__init__.py": "",
     "boltzgen/task/predict/__init__.py": "",
+    "boltzgen/task/predict/data_from_generated.py": "class FromGeneratedDataModule:\n    def init_dataset(self): pass\n",
+    "boltzgen/task/predict/data_from_yaml.py": "class FromYamlDataModule:\n    def __init__(self): pass\n",
     "boltzgen/task/predict/writer.py": textwrap.dedent('''
         import hashlib, json, os
         class BasePredictionWriter:
@@ -223,8 +222,7 @@ FILES = {
             def on_predict_end(self, trainer, pl_module):
                 return None
         class DesignWriter(BasePredictionWriter):
-            """The stub design writer: one .cif-named text file and one .npz-named byte file per design of the batch, whose bytes are a
-            pure function of the tensors it is handed (so a background write can be compared byte for byte with a synchronous one)."""
+            """Write two files per design, whose bytes depend only on the input tensors."""
             def __init__(self, output_dir):
                 super().__init__(write_interval="batch")
                 self.failed = 0
@@ -237,7 +235,7 @@ FILES = {
                 if prediction.get("exception"):
                     self.failed += 1
                     return
-                if os.environ.get("BGSTUB_WRITER_FAIL") == "1":          # test switch: the write itself fails (as a full disk or a bad path would)
+                if os.environ.get("BGSTUB_WRITER_FAIL") == "1":
                     raise OSError(28, "stub writer: injected write failure")
                 mult = getattr(getattr(getattr(trainer, "datamodule", None), "cfg", None), "multiplicity", 1)
                 coords = prediction["coords"]
@@ -261,7 +259,7 @@ FILES = {
         import json, os, sys
 
         def main(config, args):
-            """The stub step: writes <run_dir>/<step>.done with what the process saw (env, sys.path, modules)."""
+            """Write <run_dir>/<step>.done with the environment, sys.path and modules of this process."""
             run_dir = os.path.dirname(os.path.dirname(os.path.abspath(config)))
             step = os.path.splitext(os.path.basename(config))[0]
             rec = {"config": config, "step_env": os.environ.get("BOLTZGEN_PIPELINE_STEP"), "pythonpath": os.environ.get("PYTHONPATH"),
@@ -271,7 +269,7 @@ FILES = {
                    "seeded": "pytorch_lightning" in sys.modules and getattr(sys.modules["pytorch_lightning"], "LAST_SEED", None)}
             with open(os.path.join(run_dir, step + ".done"), "w") as fh:
                 json.dump(rec, fh)
-            calls = os.environ.get("BOLTZGEN_STUB_CALLS")               # test seam: "128,100" = one triangle attention + one triangle multiplication per token count, through the front-end
+            calls = os.environ.get("BOLTZGEN_STUB_CALLS")  # Token counts at which to call the triangle kernels, such as 128,100.
             if calls:
                 import torch
                 for n in (int(x) for x in calls.split(",") if x):
@@ -280,7 +278,7 @@ FILES = {
                     triangle_attention(q, q, q, bias)
                     triangle_multiplicative_update(torch.zeros(1, n, n, 8))
 
-        if __name__ == "__main__":                                       # upstream's step entry `python main.py <config>`: how `boltzgen run` and the kits' runner (its CPU steps) start a step
+        if __name__ == "__main__":
             main(sys.argv[1], sys.argv[2:])
         '''),
     "boltzgen/cli/__init__.py": "",
@@ -303,8 +301,7 @@ FILES = {
             return p
 
         def resolution_line(args):
-            """Upstream's `Using kernels: <bool> [device capability: (M, m)]` (PipelineBuilder, cli/boltzgen.py l.920-931); the card is the
-            test seam BOLTZGEN_STUB_KERNELS_CC ("9,0"; unset = a CPU box, printed as (0, 0) with kernels off)."""
+            """Upstream's `Using kernels` line (PipelineBuilder, cli/boltzgen.py l.920-931)."""
             cc = tuple(int(x) for x in os.environ.get("BOLTZGEN_STUB_KERNELS_CC", "0,0").split(","))
             use = {"auto": cc[0] >= 8, "true": True, "false": False}[args.use_kernels]
             print(f"Using kernels: {use} [device capability: ({cc[0]}, {cc[1]})]")
@@ -336,10 +333,7 @@ FILES = {
         '''),
     "boltzgen-0.3.2.dist-info/METADATA": "Metadata-Version: 2.1\nName: boltzgen\nVersion: 0.3.2\n",
     "boltzgen-0.3.2.dist-info/RECORD": "",
-    # --- the accelerator library, stubbed with the names the census binds (kernels.py): the package attributes upstream's front-end
-    # resolves at call time, the two modules' reference implementations and thresholds, the _ext capability flags, a -cu13 dist-info.
-    # Seams: STUB_CUEQ_BROKEN_BUILD=1 routes every call to the reference path (a build whose kernels never serve);
-    # STUB_CUEQ_TRITON_BROKEN=1 binds triangle_multiplicative_update to the package's own raise-stub (its triton components failed).
+    # Stub cuEquivariance packages. STUB_CUEQ_BROKEN_BUILD and STUB_CUEQ_TRITON_BROKEN simulate bad installs.
     "cuequivariance_ops_torch/__init__.py": textwrap.dedent('''
         import os
         from ._version import __version__
@@ -424,8 +418,10 @@ CUEQ_PREFIXES = ("cuequivariance_ops_torch", "cuequivariance_torch")
 
 
 def materialize(root: str, cueq: bool = True) -> str:
-    """Write the stubs under ``root``; ``cueq=False`` replaces the accelerator library by a package that fails to import (the census then
-    reads it as absent — also where a real cuequivariance is installed behind the stubs' path)."""
+    """Write the stubs under `root` and return the directory to put on PYTHONPATH.
+
+    With `cueq=False`, cuequivariance_ops_torch fails to import.
+    """
     site = os.path.join(root, "stub_site")
     for rel, content in FILES.items():
         if not cueq and rel.startswith(CUEQ_PREFIXES):
@@ -445,20 +441,34 @@ def opt_home() -> str:
 
 
 def core_home() -> str:
-    """common/opt_core: the directory the pinned core imports from (installed with the package by `run.sh install`)."""
+    """Return the directory that opt_core is imported from."""
     import opt_core
+
     return os.path.dirname(os.path.dirname(os.path.abspath(opt_core.__file__)))
 
 
 def clean_env(site: str, gpu: str = "NVIDIA H100 80GB HBM3,81559", extra_path: str = "", **more) -> dict:
-    """An environment for a fresh interpreter: the stubs, the package and its core on PYTHONPATH, no kit switch, the test GPU seam."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("XA_", "BG_", "SZ_", "FL_", "HL_", "BOLTZGEN_OPT", "BOLTZGEN_PIPELINE", "CUEQ_")) and k != "PYTHONPATH"}
+    """Return a clean child environment with the stubs, kit and opt_core on PYTHONPATH."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("XA_", "BG_", "SZ_", "FL_", "HL_", "BOLTZGEN_OPT", "BOLTZGEN_PIPELINE", "CUEQ_"))
+        and k != "PYTHONPATH"
+    }
     env["PYTHONPATH"] = os.pathsep.join(x for x in (site, opt_home(), core_home(), extra_path) if x)
     env["BOLTZGEN_OPT_TEST_GPU"] = gpu
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["BOLTZGEN_STUB_SITE"] = site
+    if not gpu:  # Also hide the GPU from nvidia-smi.
+        with open(os.path.join(site, "nvidia-smi"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fh.name, 0o755)
+        env["PATH"] = site + os.pathsep + env["PATH"]
     env["BOLTZGEN_OPT_HOME"] = opt_home()
     env["KMP_AFFINITY"] = "disabled"
     env["OMP_NUM_THREADS"] = "2"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"                                   # never leave __pycache__ inside the carried kit directories
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # Keep __pycache__ out of the kit directories.
+    env["MODEL_OPT_VERBOSE"] = "1"
     env.update(more)
     return env
 
@@ -467,23 +477,29 @@ PTH_NAME = "boltzgen_opt_test_stubs.pth"
 
 
 def site_pth(site: str):
-    """Make the stubs importable in a child that strips PYTHONPATH (the stock arm): a .pth in this interpreter's site-packages
-    naming the stub directory. Needs a writable site-packages (run the tests in a venv with the package installed editable);
-    returns the .pth path (remove it with ``remove_site_pth``) or raises with the reason."""
+    """Make the stubs importable via a .pth in a writable site-packages and return its path."""
     import site as _site
+
     for d in _site.getsitepackages():
         if os.access(d, os.W_OK):
-            p = os.path.join(d, PTH_NAME)
+            p = os.path.join(d, PTH_NAME.replace(".pth", f".{os.getpid()}.pth"))
             with open(p, "w", encoding="utf-8") as fh:
-                fh.write(site + "\n")
+                # Prepend the stubs only in processes started with clean_env.
+                fh.write(
+                    f"import os, sys; p = {site!r}; os.environ.get('BOLTZGEN_STUB_SITE') == p and p not in sys.path "
+                    "and sys.path.insert(0, p)\n"
+                )
             return p
-    raise RuntimeError("no writable site-packages for the stub .pth: run the tests in a venv (`pip install -e boltzgen/opt`)")
+    raise RuntimeError(
+        "no writable site-packages for the stub .pth: run the tests in a venv (`pip install -e boltzgen/opt`)"
+    )
 
 
 def user_site_pth(site: str, root: str) -> dict:
-    """The stubs importable in a child whose PYTHONPATH the package replaces (the kits' process form, stack.mode_env) without a
-    writable site-packages: the same .pth in a private user site under ``root``. Returns the names to put in the child's environment
-    (``PYTHONUSERBASE``; ``PYTHONNOUSERSITE`` emptied). A child run with ``-s`` (the stock arm) ignores it: that one uses ``site_pth``."""
+    """Make the stubs importable through a private user site under `root`.
+
+    Returns the environment variables for the child.
+    """
     base = os.path.join(root, "userbase")
     d = os.path.join(base, "lib", f"python{sys.version_info[0]}.{sys.version_info[1]}", "site-packages")
     os.makedirs(d, exist_ok=True)
@@ -500,13 +516,20 @@ def remove_site_pth(path):
 
 
 def package_installed() -> bool:
-    """Whether ``python -s -m boltzgen_opt`` resolves without PYTHONPATH (the stock arm's child needs the package installed)."""
+    """Return whether boltzgen_opt imports without PYTHONPATH."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     r = subprocess.run([sys.executable, "-s", "-c", "import boltzgen_opt"], env=env, capture_output=True, text=True)
     return r.returncode == 0
 
 
 def run_py(code: str, env: dict, timeout: float = 300, cwd=None, args=None):
-    """Run ``code`` in a fresh interpreter (``python -c``); returns (rc, stdout, stderr)."""
-    r = subprocess.run([sys.executable, "-c", code] + list(args or []), env=env, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    """Run `code` in a fresh interpreter and return (rc, stdout, stderr)."""
+    r = subprocess.run(
+        [sys.executable, "-c", code] + list(args or []),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=cwd,
+    )
     return r.returncode, r.stdout, r.stderr

@@ -3,29 +3,29 @@
 This kit vendors AtlasFold v1.0.0 unmodified under `stock/src` (its own `LICENSE` travels with it there) and adds an
 optimization layer under `opt/`. The components below are third-party code that the kit's own files re-state or adapt, or
 third-party code inside the vendored tree whose licence text upstream does not ship; the verbatim licence texts are under
-`third_party_licenses/`. No file header inside `stock/` or `opt/` is added or changed by this notice. The kit's own code is licensed under
+`third_party_licenses/`. No file header inside `stock/` is added or changed by this notice. The kit's own code is licensed under
 the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file concerns the third-party portions only.
-Third-party code outside `stock/`: none is carried as a file of its own — every file outside `stock/` and `third_party_licenses/` was
-written for this kit, and those that re-state upstream statements are named below. Data files: none outside `stock/`; the vendored tree
+Data files: the vendored tree
 under `stock/src` holds AtlasFold's sources, configuration and documentation text (upstream's `docs/atlasfold.pdf` and `docs/images/` are
 omitted, STOCK.md §Pin) and one data directory, `stock/src/assets/benchmarks/` — five FASTA files of evaluation target sequences as upstream
 assembled them (`cameo22.fasta`: CAMEO targets named by wwPDB entry and chain, and `foldbench_abag.fasta`, `foldbench_pp.fasta`: FoldBench
 complexes named by wwPDB entry and assembly — sequences of wwPDB entries, wwPDB archive data, CC0 1.0; `casp14.fasta`, `casp15.fasta`: target
 sequences as published by the CASP Prediction Center) plus the identifier list `stock/src/assets/cameo_val_ids.txt`, carried unmodified as
-part of the MIT-licensed release and never read by this kit. No weights, structures, sequence databases or alignments are in the tree. The example
-inputs of the README are typed on the command line.
+part of the MIT-licensed release and never read by this kit. No weights, structures, sequence databases or alignments are in this kit. The two files
+in `examples/` hold the protein sequences of wwPDB entry 1BRS (barnase and barstar; wwPDB archive data, CC0 1.0).
 
 ## AtlasFold — re-stated in the kit's lever modules
 
 - Component: AtlasFold, https://github.com/SeonghwanSeo/atlasfold, tag v1.0.0 (commit `992067e67df29b665c501e0d2e9ead9dd4ba9b69`).
 - Licence: MIT License. Copyright line as printed in the upstream `LICENSE`: "Copyright (c) 2026 Seonghwan Seo".
-- Files concerned: the lever modules under `opt/atlasfold_opt/hooks/` each replace one AtlasFold function or method in the
-  running process and re-state the parts of its body they leave unchanged (their docstrings cite the upstream file and
+- Files concerned: the lever modules under `opt/atlasfold_opt/hooks/` that replace an AtlasFold function or method in the
+  running process and re-state the parts of its body they leave unchanged (many of them cite the upstream file and
   lines), notably `sampler_hoist.py`, `sampler_hostsync.py`, `atom_kdedup.py`, `output_overlap.py`, `pair_block_residual.py`,
   `pair_transition_fused.py`, `pae_multimer.py`, `graph_reuse.py`, `exactln.py`; `opt/atlasfold_opt/phase_timing.py`,
   `registry.py` and `cli.py` describe those functions; the CPU tests `opt/atlasfold_opt/tests/test_sampler_hoist_cpu.py`,
-  `test_sampler_hostsync_cpu.py`, `test_output_overlap_cpu.py`, `test_dit_apb_cpu.py` and `test_pair_fused_cpu.py` re-state
-  upstream arithmetic as their reference.
+  `test_sampler_hostsync_cpu.py`, `test_output_overlap_cpu.py`, `test_dit_apb_cpu.py`, `test_atom_kdedup_cpu.py`,
+  `test_multimer_memory_cpu.py` and `test_pair_fused_cpu.py` re-state
+  upstream arithmetic as their reference, or to build their inputs.
 - Licence text: `third_party_licenses/AtlasFold.MIT.txt` (byte-identical to `stock/src/LICENSE`). The MIT permission notice
   applies to these files' re-stated portions wherever `opt/` travels, with or without `stock/`.
 

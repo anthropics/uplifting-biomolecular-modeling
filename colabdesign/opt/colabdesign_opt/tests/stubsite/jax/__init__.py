@@ -1,6 +1,7 @@
-"""stand-in jax (tests only): the calls the levers, the design script and BindCraft's modules at import make."""
+"""Minimal jax stub for tests."""
+
 __version__ = "0.6.0"
-from jax import numpy  # noqa: F401  (BindCraft's colabdesign_utils: `import jax.numpy as jnp` at module level)
+from jax import numpy, tree_util  # noqa: F401
 
 
 class _Device:
@@ -20,7 +21,6 @@ def default_backend():
 
 
 class _Config:
-    """stand-in jax.config: `update(name, value)` records the value (lever compilecache sets the persistent-cache names)."""
     values = {}
 
     def update(self, name, value):
@@ -34,13 +34,14 @@ config = _Config()
 
 
 def _stub_compile(program: str, seconds: float = 0.0):
-    """What the stand-in model does where the real one compiles an executable: jax's persistent-cache events reach the listeners lever
-    compilecache registered (jax.monitoring) — a request that consulted the cache and missed, and the backend compile duration."""
+    """Emit the persistent-cache miss and compile-time events of a real compile."""
     import sys
+
     mon = sys.modules.get("jax.monitoring")
     if mon is None:
         return
     for f in list(mon._events):
-        f("/jax/compilation_cache/compile_requests_use_cache"); f("/jax/compilation_cache/cache_misses")
+        f("/jax/compilation_cache/compile_requests_use_cache")
+        f("/jax/compilation_cache/cache_misses")
     for f in list(mon._durations):
         f("/jax/core/compile/backend_compile_duration", seconds)

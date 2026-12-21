@@ -1,36 +1,11 @@
-"""The kit-driver launcher — the route of a kit mode: ``kit/chai_worker.py`` as shipped, in this process.
+"""Run the Chai-1 worker script in-process with the chosen optimization mode.
 
-    python -m chai1_opt.driver --mode exact|fast|big [fold flags] --uids <spec,...> --seeds 0,1 --out_dir <dir> --tag <tag> --msa_dir <dir> [--det 0|1] [--optin <the mode's implied levers>]
-    (--seed / --msa-directory are the same flags in stock's spelling)
+Usage:
+    python -m chai1_opt.driver --mode exact|fast|big --uids SPEC,... --seeds 0,1 --out_dir DIR --tag TAG --msa_dir DIR
 
-What happens, in order (``run``):
-  1. the kit's ``kit/`` directory goes first on ``sys.path`` and the kit's own ``chai_proto`` is imported (stdlib at import) — the same
-     module object the driver will import a moment later;
-  2. the fold settings (stock's run_inference flags, settings.py) are written INTO the kit's ``RUN_KW`` dict (``settings.to_driver_run_kw``):
-     the driver reads ``cp.RUN_KW`` at its fold call (the per-seed ``run_folding_on_context`` call in ``chai_worker.py``), so they reach upstream's ``run_folding_on_context`` through the driver's
-     own code path. This is the one documented deviation from "the driver as shipped": the driver hard-codes its own fold
-     settings and has no flag for them;
-  3. two hooks on the kit module, both wrappers that call the kit's function first: ``outputs.install_extra_samples_hook`` (keep every
-     diffusion sample's two upstream files, a no-op at one sample) and a wrapper on ``env_report`` that, once the driver has installed its levers and
-     applied the recipe (its ``DET_MODE`` statement, before ``env_report``), applies the mode's implied levers (``--optin``, written by the launcher from
-     ``modes.KitMode.implied_optin``: precision.apply, gated by modes.optin_refusal before anything runs), installs the mode's eager lever through the eager stack's own ``install``
-     (``stack.apply_eager``: on top of the driver's W1 memo, after the recipe and the opt-in flags the stack's graph capture reads) and
-     prints the ACTIVE and ``ready`` lines; an eager stack that fails to install, or an opt-in lever that does not show applied, stops the
-     process there with its NOT ACTIVE line and exit 3 — the driver never folds on the kit's levers alone under a mode that names more;
-  4. the exit tally is registered on the driver's own globals (report.py), the argv the driver expects is set, the working directory
-     becomes ``out_dir`` (the driver's relative ``work_chai/`` lands and is removed there), and the driver's bytes execute as
-     ``__main__`` — its ``sys.exit`` code is the process's (0 = every seed-fold ok, 2 = a failure; the worker's last statement) unless a
-     gate at exit refuses the run (HOIST MISMATCH / PAIRTRACK GATE REFUSED: 1 over a 0; a partial memory item: 3, ``big.exit_gate``).
-
-The deterministic recipe is the driver's own: with ``--det 1`` the launcher sets ``CHAI_DETERMINISTIC=1`` in its environment and the
-kit's ``apply_deterministic_mode`` runs inside the driver (det.py). No other environment variable is set.
-
-Mode ``big`` (big.py; exact / fast apply their size-gated memory levers the same way): the memory line is applied through ``opt_core.mem`` before the driver's bytes import torch (a refused lever
-is named and nothing folds); the eager line is installed un-graphed and the levers land on the adopted trunk / denoiser instances in
-``env_report``; the per-item census and the fail-closed gate run at exit (``big.exit_gate``: a partial item exits 3 unless
-``--allow-partial``, recorded; ``--allow-partial`` is also the opt-out that lets a partial ACTIVATION — a lever of the mode the run's own
-switches turned off — proceed instead of being refused by name). ``--n_gpu`` (ngpu.py): P ∈ {1}; the report carries it.
+Fold settings are written into the kit's `RUN_KW`, since the worker has no flags for them.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -39,7 +14,24 @@ import sys
 import time
 
 from . import __version__
-from . import alloc, big, det, hoist, modes, ngpu, outputs, pairtrack, registry, report, settings, stack
+from . import (
+    _servers,
+    alloc,
+    big,
+    det,
+    hoist,
+    letters,
+    modes,
+    ngpu,
+    outputs,
+    pairtrack,
+    pitfalls,
+    registry,
+    report,
+    room,
+    settings,
+    stack,
+)
 
 T0 = time.time()
 
@@ -47,176 +39,255 @@ T0 = time.time()
 def parse(argv):
     ap = argparse.ArgumentParser(prog="python -m chai1_opt.driver", description=__doc__.split("\n\n")[0])
     ap.add_argument("--mode", required=True, choices=list(modes.KIT_MODE_NAMES))
-    settings.add_fold_arguments(ap)                                           # stock's fold flags, as pred composes them (settings.fold_flags)
-    ap.add_argument("--uids", required=True, help="the driver's input specs, comma-joined (inputs.uids_arg)")
-    ap.add_argument("--seed", "--seeds", dest="seeds", default=None, help="the seed list every input of this call is folded at (outputs per seed); required — refused by name when absent")
+    settings.add_fold_arguments(ap)
+    ap.add_argument("--uids", required=True, help="Comma-separated input specs to run.")
+    ap.add_argument("--seed", "--seeds", dest="seeds", default="none", help="Seed, or comma-separated seeds, to run for each input (none means unseeded). Outputs are written per seed.")
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--tag", required=True)
     ap.add_argument("--msa_dir", "--msa-directory", dest="msa_dir", required=True)
-    ap.add_argument("--no-compile", action="store_true", help="alias of MODEL_OPT_LEVERS_OFF=compiled (the sanctioned opt-out of the compiled denoiser step)")
-    ap.add_argument("--allow-partial", action="store_true", help="the recorded opt-out of the mode's completeness rules: a partial ACTIVATION (a lever of the mode the run's own switches turned off) is refused by name without it and proceeds, named (PARTIAL, one NOTE line), with it; the memory mode's per-item gate at exit likewise (a partial ITEM exits 3 without it)")
+    ap.add_argument("--no-compile", action="store_true", help="Disable the compiled denoiser step. Same as MODEL_OPT_LEVERS_OFF=compiled.")
+    ap.add_argument("--allow-partial", action="store_true", help="Rarely needed, since a run that loses optimizations usually warns and continues.")
+    ap.add_argument("--asked-mode", choices=("fast", "big"), help="The mode that exact runs in place of. Its fixes for bugs in the original code still apply.")
+    ap.add_argument("--or-off", action="store_true", help="If the optimizations don't start, tell pred to run the original code.")
     ap.add_argument("--det", type=int, default=det.DEFAULT_LEVEL, choices=list(det.LEVELS))
-    ap.add_argument("--optin", default=None, help=f"comma list of the mode's implied levers, written by the launcher (cli.py) from modes.KitMode.implied_optin ({','.join(modes.OPTIN_LEVERS)})")
-    ap.add_argument("--n_gpu", default=None, help="GPUs per fold (ngpu.SUPPORTED); refused by name otherwise")
-    return ap.parse_args(argv)
+    ap.add_argument("--optin", default=None, help=f"Comma-separated list of the mode's implied optimizations, from {','.join(modes.OPTIN_LEVERS)}.")
+    ap.add_argument("--n_gpu", default=None, help="Number of GPUs per prediction. Default: 1.")
+    a = ap.parse_args(argv)
+    a.asked_mode = a.asked_mode or a.mode
+    return a
 
 
 def driver_argv(a, driver_path: str) -> list:
-    """The argv ``kit/chai_worker.py`` parses: ``<uids> <seeds> <out_root> --tag T --levels L --msa_dir D``."""
-    return [driver_path, a.uids, a.seeds, a.out_dir, "--tag", a.tag, "--levels", modes.driver_levels(a.mode), "--msa_dir", a.msa_dir]
+    """Build the argv for chai_worker.py."""
+    return [
+        driver_path, a.uids, a.seeds, a.out_dir, "--tag", a.tag, "--levels", modes.driver_levels(a.mode),
+        "--msa_dir", a.msa_dir,
+    ]
 
 
 def apply_settings(cp, st: dict) -> dict:
-    """(2) Write the fold settings INTO the kit's ``RUN_KW`` dict (the same object the driver reads at its fold call) and return the dict
-    written (settings.to_driver_run_kw: every fold keyword, the trunk-sample count and the device)."""
+    """Write the fold settings into `chai_proto.RUN_KW` for the worker, and return them."""
     run_kw = settings.to_driver_run_kw(st)
-    cp.RUN_KW.clear(); cp.RUN_KW.update(run_kw)
-    sys.stderr.write(report.settings_line(report.PREFIX, cp.RUN_KW) + "\n"); sys.stderr.flush()  # the dict the driver folds with, as written (once per pass)
+    cp.RUN_KW.clear()
+    cp.RUN_KW.update(run_kw)
+    if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        sys.stderr.write(report.settings_line(report.PREFIX, cp.RUN_KW) + "\n")
+    sys.stderr.flush()
     return run_kw
+
+
+def _not_started(a, rep: dict) -> int:
+    """Report that the optimizations failed to start and return an exit code."""
+    if not a.or_off:
+        report.print_activation(rep)
+        return 3
+    from opt_core import lost
+
+    lost.as_off(report.PREFIX, a.asked_mode, rep["reason"], loses_fixes=False)
+    return report.EXIT_USE_OFF
 
 
 def run(a) -> int:
     if getattr(a, "no_compile", False):
-        modes.no_compile_to_env()                                             # --no-compile == MODEL_OPT_LEVERS_OFF=compiled
-    modes.apply_levers_off()                                                  # MODEL_OPT_LEVERS_OFF: the rows reduced by its names before anything reads them; a bad name is modes.refusal's
+        modes.no_compile_to_env()
+    modes.apply_levers_off()
     km = modes.kit_mode(a.mode)
-    optin = modes.with_implied(a.mode, modes.parse_optin(a.optin))   # the row's implied levers first (alloc on every kit row, tf32 on fast / big)
+    optin = modes.with_implied(a.mode, modes.parse_optin(a.optin))
     why = modes.refusal(a.mode) or modes.optin_refusal(a.mode, optin) or ngpu.refusal(a.n_gpu, a.mode)
     if why:
-        report.print_activation({"mode": a.mode, "reason": why}); return 3
+        report.print_activation({"mode": a.mode, "reason": why})
+        return 3
     n_gpu = ngpu.resolve(a.n_gpu, a.mode)
-    st = settings.from_args(a)                                                # the fold settings: stock's defaults unless a flag says otherwise
-    r = settings.seed_refusal(a.mode, {"the --uids of this call": settings.parse_seeds(a.seeds)})   # no seed: by name
-    if r:
-        report.print_activation({"mode": a.mode, "reason": r}); return 3
-    dpath = stack.driver_path()                                               # the worker the tree runs (opt/forward/errata_02/chai_worker.py)
-    kit_pkg = stack.kit_pkg_dir()                                             # the kit's own modules (kit/), first on sys.path
+    st = settings.from_args(a)
+    dpath = stack.driver_path()
+    kit_pkg = stack.kit_pkg_dir()
     if kit_pkg not in sys.path:
         sys.path.insert(0, kit_pkg)
-    os.environ["KIT"] = kit_pkg                                               # the amended worker's own switch for the same directory
-    from opt_core.oom import is_oom                                           # an out-of-memory error is re-raised first at every handler below, never a refusal
-    if km.memory or km.memory_gated:                                          # the memory levers (opt_core.mem) BEFORE the driver's bytes import torch: big's line, or
-        try:                                                                  # exact / fast's gated levers (at crop 2048) and fast's msa_rows; a refused lever is named and nothing folds
-            big.apply_line(None, out_dir=os.path.join(os.path.abspath(a.out_dir), a.tag), mode=a.mode, allow_partial=bool(a.allow_partial))   # --allow-partial: the apply-time value the exit gate confirms
+    os.environ["KIT"] = kit_pkg  # The worker reads the kit directory from `KIT`.
+    from opt_core.oom import is_oom
+
+    if km.memory or km.memory_gated:  # Apply memory optimizations before the worker imports torch.
+        try:
+            big.apply_line(
+                None,
+                out_dir=os.path.join(os.path.abspath(a.out_dir), a.tag),
+                mode=a.mode,
+                allow_partial=bool(a.allow_partial),
+            )
         except Exception as e:  # noqa: BLE001
-            if is_oom(e): raise                                               # noqa: E701
-            report.print_activation({"mode": a.mode, "reason": f"big refused — {e}"}); return 3
-    import chai_proto as cp                                                   # the kit's own module (kit/chai_proto.py)
+            if is_oom(e):
+                raise  # noqa: E701
+            return _not_started(a, {"mode": a.mode, "reason": f"failed to enable memory optimizations: {e}"})
+    import chai_proto as cp
+
     assert os.path.samefile(cp.__file__, os.path.join(kit_pkg, "chai_proto.py")), cp.__file__
     for k, v in det.env_for_driver(a.det).items():
         os.environ[k] = v
-    run_kw = apply_settings(cp, st)                                           # (2) the fold settings, through the driver's own path
-    outputs.install_extra_samples_hook(cp)                                    # (3)
+    run_kw = apply_settings(cp, st)
+    outputs.install_extra_samples_hook(cp)
     rep = stack.base_report(a.mode, trigger="driver", dry_run=False, det=a.det, optin=optin, n_gpu=n_gpu)
-    if "alloc" in optin:                                                      # the allocator policy: before this process imports torch (the kit does, below)
+    if "alloc" in optin:  # Set the allocator policy before torch is imported.
         try:
             rep["optin_applied"] = alloc.export()
         except alloc.LeverUnavailable as e:
-            rep.update(active=False, reason=str(e)); report.print_activation(rep); return 3
+            rep.update(active=False, reason=str(e))
+            return _not_started(a, rep)
     rep.update(route="driver", run_kw=dict(run_kw), out_dir=os.path.abspath(a.out_dir), tag=a.tag)
     if km.memory or km.memory_gated:
-        big.fill(rep)                                                       # the applied record's fields (the ACTIVE line's big= field: big's line or the gated levers)
+        big.fill(rep)
     g = {"__name__": "__main__", "__file__": dpath, "__builtins__": __builtins__}
-    worker_ns = g                                                             # the worker's own namespace (levels, ESM_CACHE, LOAD_LOG …) — env_report below binds its own `g`
-    report.register_exit_tally(g, route="driver")                             # (4)
+    g["SEED_FIRST"] = a.asked_mode != "exact"
+    worker_ns = g  # `env_report` below shadows `g`, so keep the worker's globals under another name.
+    report.register_exit_tally(g, route="driver")
     loop_levers = [n for n in km.levels if n not in registry.ATTR_PROBES]
 
     orig_env_report = cp.env_report
 
-    def env_report(*args, **kw):                                              # the worker's env_report call — levers and recipe are in place
+    def env_report(*args, **kw):  # Called by the worker once its optimizations and deterministic setup are in place.
         r = orig_env_report(*args, **kw)
         try:
             import chai_lab.chai1 as chai1_mod
             import importlib
+
             esm_mod = importlib.import_module(stack.ESM_MODULE)
             g = stack.gpu_info(use_torch=True)
             import torch
             from . import jit as _jit
-            rep["jit"] = _jit.apply(torch=torch)                                       # JIT caches keyed under MODEL_OPT_JIT_ROOT (if set): after torch's import (its version words), before CUDA init and any compile; one NOTE line
-            sys.stderr.write(f"{report.PREFIX} NOTE {_jit.note(rep['jit'])}\n")
-            rep["optin_applied"] = dict(rep.get("optin_applied") or {}, **stack.apply_optin_pre(optin, torch, export_alloc=False))   # tf32: after the driver's recipe, before the eager stack's graph capture (alloc was exported at start)
-            stack.install_msa_form(chai1_mod)                                          # every fold's MSA form = chai-lab's own for the item (the off route's rule), every kit mode
+
+            rep["jit"] = _jit.apply(torch=torch)  # Must run before anything is compiled.
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                sys.stderr.write(f"{report.PREFIX} NOTE {_jit.note(rep['jit'])}\n")
+            # Apply the mode's TF32 setting before CUDA graph capture.
+            rep["optin_applied"] = dict(
+                rep.get("optin_applied") or {}, **stack.apply_optin_pre(optin, torch, export_alloc=False)
+            )
+            stack.install_msa_form(chai1_mod, a.asked_mode)
             from . import forward_timer
-            forward_timer.install(chai1_mod, report.PREFIX)                            # the FORWARD line around run_folding_on_context (timing only; the off route prints the same grammar)
-            rep["esm_memo_scope"] = stack.esm_memo_scope()                            # CHAI1_OPT_ESM_MEMO_SCOPE (validated by name; the CLI's dry run read the same word)
-            stack.install_esm_memo_scope(chai1_mod, worker_ns, rep["esm_memo_scope"]) # the W5 memo's scope: global (default) | input (emptied per input's feature context)
-            rep["msa_form_rule"] = "chai-lab's own per item: --msa_dir when a chain's .aligned.pqt is there, else none (stock_fold.msa_directory_for)"
+
+            forward_timer.install(chai1_mod, report.PREFIX)
+            rep["esm_memo_scope"] = stack.esm_memo_scope()
+            stack.install_esm_memo_scope(chai1_mod, worker_ns, rep["esm_memo_scope"])
+            rep["msa_form_rule"] = "--msa_dir is used in fast and big modes only if the input contains a protein"
             if km.eager:
-                stack.apply_eager(km.eager, dstep=km.dstep, pairtrack=km.pairtrack, mode=km.name)   # the kits' own installs, after the driver's levers + recipe (the row as reduced by MODEL_OPT_LEVERS_OFF)
-                rep["hoist"] = dict(hoist.STATE)                                      # the adopted denoiser's key and release point
+                stack.apply_eager(km.eager, dstep=km.dstep, pairtrack=km.pairtrack, mode=km.name)
+                rep["hoist"] = dict(hoist.STATE)
             from . import precision
-            rep["numerics"] = precision.numerics(torch)                                # the process numerics signature the recipe and the levers left in force
+
+            rep["numerics"] = precision.numerics(torch)
             c = stack.classify(chai1_mod, esm_mod)
             names = km.lever_names + optin
-            rep.update(levers_applied=[n for n in names if n in c["applied"] or n in loop_levers], levers_off=[n for n in c["off"] if n in names],
-                       partial=bool(set(names) - set(c["applied"]) - set(loop_levers)), gpu=g,
-                       torch_version=stack.torch_version(), active=True, kit_env=r)
+            rep.update(
+                levers_applied=[n for n in names if n in c["applied"] or n in loop_levers],
+                levers_off=[n for n in c["off"] if n in names],
+                partial=bool(set(names) - set(c["applied"]) - set(loop_levers)),
+                gpu=g,
+                torch_version=stack.torch_version(),
+                active=True,
+                kit_env=r,
+            )
             rep["stack_key"] = stack.stack_key(cc=(rep["gpu"] or {}).get("cc"))
             missing = [n for n in ((km.eager,) if km.eager else ()) + km.dstep + km.pairtrack if n not in c["applied"]]
             if missing:
-                rep.update(active=False, reason=f"the eager stack lever(s) {','.join(missing)} do not show installed after the install ran")
+                rep.update(
+                    active=False, reason=f"optimizations {','.join(missing)} were not enabled after installation"
+                )
             missing = [n for n in optin if n not in c["applied"]]
             if missing and rep.get("active"):
-                rep.update(active=False, reason=f"the opt-in lever(s) {','.join(missing)} do not show applied after precision.apply ran")
-            why_partial = stack.partial_reason(rep, a.allow_partial)          # a partial activation is refused by name unless --allow-partial (then named: PARTIAL field, NOTE line) — both routes' one rule
+                rep.update(
+                    active=False, reason=f"opt-in optimizations {','.join(missing)} were not applied by precision.apply"
+                )
+            why_partial = stack.partial_reason(rep, a.allow_partial)
             if why_partial and rep.get("active"):
                 rep.update(active=False, reason=why_partial)
         except (alloc.LeverUnavailable, stack.ActivationError) as e:
             rep.update(active=False, reason=str(e))
         except Exception as e:  # noqa: BLE001
-            if is_oom(e): raise                                               # noqa: E701
+            if is_oom(e):
+                raise  # noqa: E701
             rep.update(active=False, reason=f"activation in the driver failed: {e!r}")
         stack._STATE["report"] = rep
-        stack.warm_imports(rep)                                                   # the core's early library imports, once, before the first fold
-        report.print_activation(rep)
+        stack.warm_imports(rep)
         if not rep.get("active"):
-            sys.exit(3)                                                       # EXIT_NOT_ACTIVE: never a fold on a refused activation
+            sys.exit(_not_started(a, rep))  # Do not fold if activation failed.
+        report.print_activation(rep)
+        _servers.gate()
+        pitfalls.watch(chai1_mod)
+        letters.mend(a.asked_mode)
+        fold = chai1_mod.run_folding_on_context
+        chai1_mod.run_folding_on_context = room.with_room(
+            fold, room.as_stock(fold, chai1_mod, worker_ns["_orig_load_exported"]), esm_mod
+        )
         report.print_ready("driver", T0)
         return r
+
     cp.env_report = env_report
 
     sys.argv = driver_argv(a, dpath)
     os.makedirs(a.out_dir, exist_ok=True)
-    os.chdir(a.out_dir)
     src = open(dpath, "r", encoding="utf-8").read()
     code = compile(src, dpath, "exec")
-    rc = 0
+    rc = 1  # Stays 1 if the worker raises.
     try:
-        exec(code, g)  # noqa: S102  the kit driver, byte-for-byte, as __main__
+        exec(code, g)  # noqa: S102
+        rc = 0
     except SystemExit as e:
         rc = int(e.code or 0) if isinstance(e.code, int) or e.code is None else 1
     finally:
-        hs = (stack.eager_stats() or {}).get("hoist") if km.eager else None
+        # The checks below assume that the trunk and denoiser both ran, and that the worker finished.
+        whole = g["WHOLE"] = run_kw["num_diffn_timesteps"] > 1 and run_kw["num_trunk_recycles"] > 0 and rc in (0, 2)
+        hs = (stack.eager_stats() or {}).get("hoist") if whole and km.eager else None
         n_items, n_ok = report.items_folded(g), report.items_ok(g)
-        why = hoist.verdict(hs, n_items, n_ok)                                  # a completed seed-fold without its own hoist, or one hoisted twice: a refusal by name
+        why = hoist.verdict(hs, n_items, n_ok)
+        in_doubt = why or pairtrack.miscomputed() or big.ran_while_disabled()  # A retry would hide these failures.
+        # Only a new process frees the kit's weights. Don't start one if it would repeat a request to a server.
+        only_memory = rc == 2 and room.STILL_SHORT and room.STILL_SHORT * run_kw["num_trunk_samples"] == n_items - n_ok
+        if only_memory:  # pred retries the seeds with no files, so check that no other run has written any.
+            folders = [g["out_root"] / a.tag / one["key"] / f"seed_{s}" for one in g["summary"] for s in g["seeds"]]
+            only_memory = sum(not any(folder.glob("*")) for folder in folders) == room.STILL_SHORT
+        if only_memory and not (run_kw["use_msa_server"] or run_kw["template_hits_path"] or in_doubt):
+            report.warn("some predictions still ran out of GPU memory, retrying the original code in a new process")
+            rc = report.EXIT_SHORT
+        elif failed := [one["key"] for one in g.get("summary", ()) if one["n_ok"] < one["n"]]:
+            names = ", ".join(failed[:5]) + (f" and {len(failed) - 5} more" if failed[5:] else "")
+            sys.stderr.write(
+                f"{report.PREFIX} ERROR: predictions failed for {names}. To see why, search the "
+                "standard output for SEED FAIL.\n"
+            )
         if why:
             sys.stderr.write(f"{report.PREFIX} HOIST MISMATCH {why}\n")
             rc = rc or 1
-        unreached = hoist.unreached(hs, n_items, n_ok)                          # folds that failed before their denoiser ran: accounting, named (their SEED FAIL lines carry the cause)
-        if unreached:
-            sys.stderr.write(f"{report.PREFIX} HOIST NOTE hoist_precomputes={hs.get('n_precompute')}/{n_items}: {unreached} fold call(s) ended before "
-                             f"their denoiser hoist (failed folds; {n_ok} completed, each with its own hoist)\n")
-        why_pt = pairtrack.verdict()                                            # the trunk levers' fail-closed gate: an unexpected fallback, a kernel error or zero served calls
-        if why_pt:
-            sys.stderr.write(f"{report.PREFIX} PAIRTRACK GATE REFUSED {why_pt}\n")
+        unreached = hoist.unreached(hs, n_items, n_ok)
+        if unreached and not room.RETRIED:
+            sys.stderr.write(
+                f"{report.PREFIX} HOIST NOTE hoist_precomputes={hs.get('n_precompute')}/{n_items}: {unreached} "
+                f"prediction call(s) failed before the denoiser hoist ran ({n_ok} completed)\n"
+            )
+        why_pt = pairtrack.verdict()
+        if pairtrack.miscomputed():
+            sys.stderr.write(f"{report.PREFIX} ERROR: pairtrack optimization check failed: {why_pt}\n")
             rc = rc or 1
-        if km.memory or km.memory_gated:
-            v = big.exit_gate(rc, allow_partial=bool(a.allow_partial))          # the per-item census + the fail-closed gate on a partial ITEM (exit 3 unless --allow-partial, recorded)
+        elif n_ok:
+            stack.warn_of_losses(a.mode)
+        # A failed attempt leaves optimizations unused, so don't warn about that after a retry.
+        if (km.memory or km.memory_gated) and whole and (not room.RETRIED or big.ran_while_disabled()):
+            v = big.exit_gate(rc, allow_partial=a.allow_partial or not big.ran_while_disabled())
             rc = int(v.get("exit_code", rc))
-            big.fill_exit(stack._STATE.get("report") or rep)                   # the gate census into the activation report too
+            big.fill_exit(stack._STATE.get("report") or rep)
     return rc
 
 
 def main(argv=None) -> int:
     a = parse(sys.argv[1:] if argv is None else argv)
-    try:                                                                       # a fatal signal inside native code (SIGILL / SIGSEGV / SIGBUS / SIGABRT / SIGFPE: e.g. an AOTI launcher built
-        import faulthandler                                                    # for CPU instructions this host lacks) prints the Python stack of every thread to stderr instead of ending
-        faulthandler.is_enabled() or faulthandler.enable(file=sys.stderr, all_threads=True)   # the process without a word (inert unless such a signal arrives)
+    try:  # Print Python stacks on fatal signals in native code.
+        import faulthandler
+
+        faulthandler.is_enabled() or faulthandler.enable(file=sys.stderr, all_threads=True)
     except Exception:  # noqa: BLE001
         pass
     from . import _core
+
     try:
-        _core.entry_gate()                                                     # statement one: an absent, stale or older core exits 3 by name, nothing folds
+        _core.entry_gate()
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 3
     return run(a)

@@ -1,21 +1,16 @@
-"""`run.sh install --weights DIR` — fetch the AlphaFold2-Multimer v3 parameters into DIR with upstream's own downloader and check the five
-files against ``stock/PINS.json`` ``weights.files`` (sha256). DIR is then the ``COLABFOLD_OPT_DATA_DIR`` every route reads (README.md Setup);
-nothing is fetched at run time.
+"""Download the AlphaFold2-Multimer v3 parameters and check their pinned SHA-256 hashes.
 
-Upstream owns the transfer: ``colabfold.download.download_alphafold_params(<model type>, DIR)`` (the model type is PINS ``weights.model_type``,
-``alphafold2_multimer_v3``) streams its one archive into ``DIR/params/`` and then writes the empty marker file PINS ``weights.marker`` names;
-with the marker present it returns at once and fetches nothing — its own rule — so a populated DIR is only checked. The unit is the archive:
-there is no per-file fetch, files of the same names under ``DIR/params/`` are rewritten by upstream's extraction, and the archive also carries
-upstream's other AlphaFold2 parameter files, which land beside the five and are left alone. No URL is restated here. A file whose digest is not
-the pin's is named and the step fails (exit 1) — the file is left in place for inspection, never deleted; a pinned file missing while the marker
-is present is named too (remove the marker and re-run: upstream then fetches afresh). The comparison is ``stack.weights_check`` — the one the
-routes' weights lines report — run afresh (``refresh=True``), so the digest memo is warm for the first ``check`` / ``warm``.
-``python -m colabfold_opt.weights DIR``.
+Usage:
+    python -m colabfold_opt.weights DIR
 """
+
 from __future__ import annotations
 
+import contextlib
 import os
+import shlex
 import sys
+from pathlib import Path
 from typing import Callable, Optional
 
 PREFIX = "[colabfold-opt install]"
@@ -23,44 +18,76 @@ EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 
 
 def upstream_route(data_dir: str) -> Callable[[str], object]:
-    """``route(model_type)`` → upstream's download of that model type's parameters into ``data_dir`` (``colabfold.download``: the archive into
-    ``<data_dir>/params``, then the marker). Importing it loads requests / tqdm / appdirs only — no jax, no model code."""
-    from pathlib import Path
-    from colabfold.download import download_alphafold_params            # noqa: PLC0415 — upstream's own downloader, imported when a fetch is due
+    """Return a function that downloads a model type's parameters into `data_dir/params`."""
+    from colabfold.download import download_alphafold_params  # noqa: PLC0415
+
     return lambda model_type: download_alphafold_params(model_type, Path(data_dir))
 
 
-def fetch(data_dir: str, pins: Optional[dict] = None, route: Optional[Callable[[str], object]] = None,
-          checker: Optional[Callable[[str], tuple]] = None, out=None) -> int:
-    """Fetch through upstream when its marker is absent, then check every pinned file's sha256. ``pins`` (stock/PINS.json), ``route`` (upstream's
-    downloader) and ``checker`` (``stack.weights_check``, afresh: ``(reasons, report)``) are injectable for the package tests."""
+def fetch(
+    data_dir: str,
+    pins: Optional[dict] = None,
+    route: Optional[Callable[[str], object]] = None,
+    checker: Optional[Callable[[str], tuple]] = None,
+    out=None,
+) -> int:
+    """Download the parameters unless they are already there, then verify the pinned hashes."""
     out = out or sys.stdout
-    data_dir = os.path.abspath(data_dir)
+    data_dir = str(Path(data_dir).absolute())
     os.makedirs(data_dir, exist_ok=True)
     if pins is None or checker is None:
-        from . import _package                                              # noqa: PLC0415 — the package's guarded import: the pinned shared core, or NOT ACTIVE by name and exit 3
+        from . import _package  # noqa: PLC0415
+
         _modes, stack = _package()
         pins = stack.pins() if pins is None else pins
-        checker = (lambda d: stack.weights_check(d, refresh=True)) if checker is None else checker   # noqa: E731 — the routes' own comparator, hashed afresh (memo rewritten)
-    w = pins["weights"]; files = list(w["files"]); marker_rel = w["marker"]["file"]; model_type = w["model_type"]
+        checker = (lambda d: stack.weights_check(d, refresh=True)) if checker is None else checker  # noqa: E731
+    w = pins["weights"]
+    files = list(w["files"])
+    marker_rel = w["marker"]["file"]
+    model_type = w["model_type"]
     marker = os.path.join(data_dir, marker_rel)
     for rel in files:
-        print(f"{PREFIX} {rel}: {'present' if os.path.isfile(os.path.join(data_dir, rel)) else 'absent'}", file=out, flush=True)
+        print(
+            f"{PREFIX} {rel}: {'present' if os.path.isfile(os.path.join(data_dir, rel)) else 'absent'}",
+            file=out,
+            flush=True,
+        )
+    with contextlib.suppress(OSError):  # Reuse a full set of parameters, such as an AlphaFold install's.
+        if all(os.path.getsize(os.path.join(data_dir, rel)) == w["files"][rel]["bytes"] for rel in files):
+            Path(marker).touch(exist_ok=False)
     if os.path.isfile(marker):
-        print(f"{PREFIX} {marker_rel}: present — upstream's marker of a finished download: nothing is fetched, the files are checked", file=out, flush=True)
+        print(
+            f"{PREFIX} The parameters are already downloaded. Verifying the files.",
+            file=out,
+            flush=True,
+        )
     else:
         total = sum(int(spec.get("bytes", 0)) for spec in w["files"].values())
-        print(f"{PREFIX} {marker_rel}: absent — fetching the {model_type} parameters into {os.path.join(data_dir, 'params')} with upstream's downloader "
-              f"(colabfold.download: upstream's one archive — the five pinned files, {total / 1e9:.1f} GB, inside it beside upstream's other AlphaFold2 parameter files; files of the same names are rewritten)", file=out, flush=True)
+        print(
+            f"{PREFIX} Downloading the {model_type} parameters ({total / 1e9:.1f} GB) to "
+            f"{os.path.join(data_dir, 'params')}. The archive also holds other AlphaFold2 parameters. "
+            "Files with the same names are replaced.",
+            file=out,
+            flush=True,
+        )
         try:
             if route is None:
                 route = upstream_route(data_dir)
             route(model_type)
-        except Exception as e:  # noqa: BLE001 — upstream not importable here, or its own error (network, disk, an interrupted transfer), relayed by name; nothing is deleted
-            print(f"{PREFIX} FAILED fetching the {model_type} parameters: {type(e).__name__}: {e} — whatever upstream wrote under {os.path.join(data_dir, 'params')} is left in place", file=out, flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"{PREFIX} FAILED to download the {model_type} parameters: {type(e).__name__}: "
+                f"{e}. Run this step again.",
+                file=out,
+                flush=True,
+            )
             return EXIT_FAIL
         if not os.path.isfile(marker):
-            print(f"{PREFIX} FAILED: upstream's download returned but its marker {marker} is absent (the transfer did not finish)", file=out, flush=True)
+            print(
+                f"{PREFIX} FAILED: the download did not finish ({marker} was not created). Run this step again.",
+                file=out,
+                flush=True,
+            )
             return EXIT_FAIL
     reasons, rep = checker(data_dir)
     bad = []
@@ -70,16 +97,42 @@ def fetch(data_dir: str, pins: Optional[dict] = None, route: Optional[Callable[[
         if state == "pinned":
             print(f"{PREFIX} {rel}: sha256 {d['sha256'][:16]}… (pinned)", file=out, flush=True)
         elif state == "missing":
-            print(f"{PREFIX} {rel}: MISSING (the marker says the download finished; remove {marker} and re-run this step to fetch afresh)", file=out, flush=True); bad.append(rel)
+            print(
+                f"{PREFIX} {rel}: MISSING (to download it, delete {marker} and run this step again)",
+                file=out,
+                flush=True,
+            )
+            bad.append(rel)
         else:
-            print(f"{PREFIX} {rel}: sha256 {str(d.get('sha256', '?'))[:16]}… is not the pin's ({d.get('bytes', '?')} bytes)", file=out, flush=True); bad.append(rel)
+            print(
+                f"{PREFIX} {rel}: sha256 {str(d.get('sha256', '?'))[:16]}… does not match the expected checksum "
+                f"({d.get('bytes', '?')} bytes)",
+                file=out,
+                flush=True,
+            )
+            bad.append(rel)
     if reasons or bad or rep.get("pinned") is not True:
         for r in reasons:
             print(f"{PREFIX} {r}", file=out, flush=True)
-        print(f"{PREFIX} REFUSED: {len(bad)} of {len(files)} parameter files under {data_dir} are missing or do not have the pinned digest (stock/PINS.json weights.files): "
-              f"{', '.join(bad) or '-'} — left in place; remove them (and the marker, so upstream fetches afresh) and re-run this step", file=out, flush=True)
+        print(
+            f"{PREFIX} REFUSED: {len(bad)} of {len(files)} parameter files under {data_dir} are missing or have the "
+            f"wrong checksum: {', '.join(bad) or '-'}. Nothing was deleted. To download them again, delete them and "
+            f"{marker}, then run this step again.",
+            file=out,
+            flush=True,
+        )
         return EXIT_FAIL
-    print(f"{PREFIX} WEIGHTS OK: {len(files)}/{len(files)} parameter files under {data_dir} have the pinned digest and the marker is present — export {w['env']}={data_dir}", file=out, flush=True)
+    print(
+        f"{PREFIX} Only these Multimer v3 files were checked. Other parameters, such as the "
+        "single-chain models', weren't.",
+        file=out,
+    )
+    print(
+        f"{PREFIX} WEIGHTS OK: {len(files)}/{len(files)} parameter files under {data_dir} have the expected checksum. "
+        f"To use them, run: export {w['env']}={shlex.quote(data_dir)}",
+        file=out,
+        flush=True,
+    )
     return EXIT_OK
 
 

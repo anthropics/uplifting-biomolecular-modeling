@@ -1,7 +1,7 @@
 entities:
   - protein:
       id: B
-      sequence: 60..80
+      sequence: 50..60
   - file:
       path: PDL1_IgV_Q9NZQ7_18-132.pdb
       include:

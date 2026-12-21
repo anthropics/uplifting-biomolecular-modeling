@@ -1,4 +1,8 @@
-"""stand-in jax.tree_util (tests only): tree_map over dicts / lists / tuples of leaves."""
+"""Test stub of jax.tree_util with `tree_map` over dicts, lists and tuples."""
+
+
+def tree_flatten(leaves):
+    return list(leaves), None
 
 
 def tree_map(f, *trees):

@@ -1,4 +1,5 @@
-"""Mode off: the stock arm — `python -s -m colabdesign_opt.stock_launch --pins ... -- <stock_design.py args>` (launch.py)."""
+"""Entry point for mode `off`, which runs the upstream ColabDesign code."""
+
 import sys
 
 from .launch import main

@@ -8,6 +8,6 @@
   "bpnet_lite-1.0.0.dist-info/licenses/LICENSE": "MIT License",
   "tangermeme-1.4.1.dist-info/licenses/LICENSE": "MIT License"
  },
- "why": "the K1 weight loader (bpnetlite.chrombpnet.ChromBPNet.from_chrombpnet) and its module-level import tangermeme.predict; pure Python; HERE-first on sys.path (fastdefault._torch_stack)",
+ "why": "bpnet-lite loads the model weights for the custom kernels, and imports tangermeme",
  "utc": "2026-08-27T13:58:27Z"
 }

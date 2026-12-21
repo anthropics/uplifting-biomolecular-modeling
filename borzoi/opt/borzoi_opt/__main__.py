@@ -1,4 +1,5 @@
-"""`python -m borzoi_opt ...` == `borzoi-opt ...` (cli.main)."""
+"""Run the `borzoi-opt` command line via `python -m borzoi_opt`."""
+
 import sys
 
 from .cli import main

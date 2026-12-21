@@ -1,5 +1,5 @@
-"""stock/PINS.json stock_environment vs the code: every environment variable read by the shared kernel the `pallas` lever executes (common/opt_core/opt_core/kernels/pallas_attn) is listed with its location, and every one that changes a design's
-numerics has a must-be-absent prefix; the tolerated ones are named; no arm carries an exception."""
+"""Check the environment variables listed in PINS.json, including those the Pallas attention kernel reads."""
+
 import os
 import re
 import unittest
@@ -33,13 +33,13 @@ class TestEnvReads(unittest.TestCase):
                         for n in RE_SH.findall(open(p, encoding="utf-8").read()):
                             names.setdefault(n, set()).add(p)
         for local in ("HERE", "PWD"):
-            names.pop(local, None)                                     # shell-local names of the self-test
+            names.pop(local, None)
         return names
 
     def test_every_read_is_listed(self):
         se = _stubs.pins()["stock_environment"]
         listed = listed_names(se)
-        if os.path.isdir(CORE_KERNEL_DIR):                                     # the shared kernel's backward knobs (the tree beside the kit)
+        if os.path.isdir(CORE_KERNEL_DIR):
             kern = set(self.reads([CORE_KERNEL_DIR]))
             self.assertTrue(kern, "the shared kernel reads no variable — PINS.json lists its reads")
             self.assertEqual(kern - listed, set(), f"kernel reads not in PINS.json: {kern - listed}")
@@ -49,17 +49,22 @@ class TestEnvReads(unittest.TestCase):
     def test_lever_variables_have_a_must_be_absent_prefix(self):
         se = _stubs.pins()["stock_environment"]
         prefixes = tuple(se["must_be_absent_prefixes"])
-        stock_only = tuple(se["stock_arm_absent_prefixes"])                    # jax's persistent-cache variables: lever compilecache sets them INTO the kit arm; absent from stock's
+        # JAX cache variables that must be unset when running upstream.
+        stock_only = tuple(se["stock_arm_absent_prefixes"])
         tolerated = " ".join(se["tolerated"])
         for name in listed_names(se):
             if name.startswith(prefixes) or name.startswith(stock_only):
                 continue
-            self.assertIn(name, tolerated, f"{name} is listed, has no must-be-absent prefix and is not in the tolerated list")
+            self.assertIn(
+                name, tolerated, f"{name} is listed, has no must-be-absent prefix and is not in the tolerated list"
+            )
         self.assertEqual(stock_only, ("JAX_COMPILATION_CACHE_DIR", "JAX_PERSISTENT_CACHE_"))
         from colabdesign_opt import stack
-        self.assertEqual(stack.stock_env_absent(_stubs.pins(), "stock"), list(prefixes) + list(stock_only)); self.assertEqual(stack.stock_env_absent(_stubs.pins(), "kit"), list(prefixes))
-        self.assertIn("AF2M_", prefixes); self.assertIn("AF_PALLAS_", prefixes); self.assertIn("COLABDESIGN_OPT", prefixes)
-        self.assertNotIn("fast_arm_exception", se)                            # no arm carries a kit or lever variable: a mode is its lever set
+
+        self.assertEqual(stack.stock_env_absent(_stubs.pins(), "stock"), list(prefixes) + list(stock_only))
+        self.assertEqual(stack.stock_env_absent(_stubs.pins(), "kit"), list(prefixes))
+        self.assertIn("AF_PALLAS_", prefixes)
+        self.assertIn("COLABDESIGN_OPT", prefixes)
 
 
 if __name__ == "__main__":

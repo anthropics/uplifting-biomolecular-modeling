@@ -1,4 +1,5 @@
-"""stand-in jax.monitoring (tests only): listeners are registered and never called (nothing compiles here)."""
+"""Stub of `jax.monitoring` that records listeners."""
+
 _events, _durations = [], []
 
 

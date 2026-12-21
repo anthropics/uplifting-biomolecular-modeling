@@ -6,7 +6,7 @@ def copy_dict(d):
 
 
 def to_float(x):
-    """floats out of numpy scalars / arrays, recursively (colabdesign.shared.utils)."""
+    """Convert numpy values to floats or lists, recursively, as in colabdesign.shared.utils."""
     if isinstance(x, dict):
         return {k: to_float(v) for k, v in x.items()}
     if hasattr(x, "tolist"):

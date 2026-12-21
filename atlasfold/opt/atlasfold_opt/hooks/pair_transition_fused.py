@@ -1,27 +1,15 @@
-"""Lever pair_transition — the fused SwiGLU transition of atlasfold's pair track (stock primitives/transition.py: ``Transition(channel, n)`` =
-nn.Sequential(LayerNorm(C), SwiGLU(LinearNoBias C -> 2*n*C; chunk order a | b, out = silu(a) * b: activation.py L15), LinearNoBias n*C -> C);
-``forward(self, x)`` returns the UPDATE the caller adds: block.py L281 ``z = z + transition_z(z)``) bound BY TIER WORD to the core's transition
-provider ``opt_core.kernels.transition``.
+"""Fused SwiGLU pair transition for AtlasFold, following primitives/transition.py.
 
-Word: the mode's tier word — ``fast`` in the fast row, ``big`` in the big row (``AFO_PAIR_TRANSITION_WORD`` names another word: a tier word or
-a provider row word ``v2`` / ``v2:fast`` / ``v1:lnfused`` / ... — the operator's explicit choice, printed ``pinned=1``).  The provider
-resolves the word per call class (cc, dtype, c, hidden, n_tokens): the measured cell's winner for the tier (a kernel row or the statement — the
-provider's tables choose, nothing is chosen here); ``opt_core.kernels.transition.transition(x, W, word=…, residual=…)`` serves it (the weights packed
-once per module by the provider's ``pack``, cached on the module).  Served: the bf16 pair transitions at c_z = 128, factor 4 (LM stack, Pairformer;
-the confidence pair stack under the runners' bf16 autocast) at every size the provider's cells serve a kernel row.  A non-contiguous x is served
-through a counted copy (copies=<n>), never a silent one.
-ORDER: this lever installs AFTER conf_transition_chunk / pair_transition_chunk / transition_exact (modes.MODES row order), which route the SAME
-attribute — so the stock callable captured here IS the exact-class binding over the row-block wrapper: this binding is outermost and every call it
-declines runs the statement beneath (the exact lever's construction, the chunked statement or plain stock), counted on each census.
-Fallbacks, counted by name: `training`, `dtype:<t>` (bf16 only: fp32 inputs — the diffusion PairConditioning transitions, or the confidence pair
-stack without autocast), `rank`, `c:<n>` (C != 128: the single track's 384, the LM stack's 768), `factor:<n>` (n != 4: the diffusion module's
-factor-2 transitions), `cpu`, `stock_row:<cell>` (the provider's cell names the statement for this size), `refused:<kind>` (ANY provider Refusal —
-no cell, a row outside its envelope: the statement beneath runs, by name).  A kernel that raises is counted `error:<Type>` for that call (the gate
-refuses at exit).  Fields: word= rows=<row:n> plan=<C/N:row/class | stock | refused:kind> pinned= copies=.  Class: fast (tolerance-class rows)."""
+The SwiGLU chunk order follows activation.py L15, and forward returns the update that the caller
+adds, as in block.py L281.
+
+Install after other patches of Transition.forward so that declined calls fall back through them.
+"""
+
 import os
 from typing import Optional
 
-from . import Installed, rebind
+from . import Installed, kernel_error, rebind, trying
 from . import transition_chunk as TC
 from . import pair_cells as PC
 
@@ -29,30 +17,36 @@ LEVER = "pair_transition"
 NAME = "LOCAL.atlasfold.pair_transition"
 TARGET = "atlasfold.model.network.primitives.transition"
 WORD_ENV = "AFO_PAIR_TRANSITION_WORD"
-TIER_OF_MODE = {"fast": "fast", "big": "big"}                     # the mode's tier word (any other mode installing this lever: `fast`)
+TIER_OF_MODE = {"fast": "fast", "big": "big"}
 
 
 def word(mode: str = "fast") -> str:
-    """AFO_PAIR_TRANSITION_WORD, else the mode's tier word (`fast` | `big`)."""
     return (os.environ.get(WORD_ENV) or "").strip() or TIER_OF_MODE.get(mode, "fast")
 
 
 def kt_weights(module):
-    """The module's parameters packed once for the provider (opt_core.kernels.transition.pack), cached on the module (the exact-class lever beneath
-    shares the same cache attribute: one pack per module)."""
+    """Pack the weights once and cache them on the module."""
     W = getattr(module, "_afo_kt_transition_w", None)
     if W is None:
         from opt_core.kernels import transition as KT
+
         for name, lin in (("swiglu", module[1].linear), ("out", module[2])):
             if getattr(lin, "bias", None) is not None:
                 raise KT.Refusal("bias:" + name, None, "torch_swiglu")
         ln = module[0]
-        W = KT.pack(w_o=module[2].weight, w_ab=module[1].linear.weight, ln_w=ln.weight, ln_b=ln.bias, eps=float(ln.eps), device=module[2].weight.device)
+        W = KT.pack(
+            w_o=module[2].weight,
+            w_ab=module[1].linear.weight,
+            ln_w=ln.weight,
+            ln_b=ln.bias,
+            eps=float(ln.eps),
+            device=module[2].weight.device,
+        )
         module._afo_kt_transition_w = W
     return W
 
 
-STATE = {"ledger": None, "word": None, "rows": {}, "plan": {}}                # this lever's ledger once installed (pair_block_residual counts the transitions it runs with residual=True on it)
+STATE = {"ledger": None, "word": None, "rows": {}, "plan": {}}
 
 
 def _note_plan(C, N, text):
@@ -66,23 +60,30 @@ def _note_plan(C, N, text):
 
 
 def fused(module, x, residual: bool):
-    """ONE fused transition of x by the lever's word through opt_core.kernels.transition.transition(x, W, word=..., residual=...) (the kernel rows
-    fold the residual in their epilogue).  Raises opt_core.attn.pair_fused.Unsupported (the vocabulary both callers catch:
-    this lever and hooks/pair_block_residual) carrying `stock_row:<cell>` (the statement is the provider's answer) or `refused:<kind>` (a named Refusal)."""
+    """Run the fused transition, or raise Unsupported to fall back."""
     from opt_core.attn import pair_fused as PF
     from opt_core.kernels import transition as KT
+
     w = STATE.get("word") or "fast"
     N, C = int(x.shape[-2]), int(x.shape[-1])
+    trying(LEVER, x.shape)
     try:
-        y, sel = KT.transition(x, kt_weights(module), word=w, residual=residual, n_tokens=N, family="pair", timing="eager")
+        y, sel = KT.transition(
+            x, kt_weights(module), word=w, residual=residual, n_tokens=N, family="pair", timing="eager"
+        )
     except KT.Refusal as e:
+        if "build_failed" in str(e.kind) or "import:" in str(e.kind):
+            kernel_error(LEVER, e)
         reason = "refused:" + str(e.kind).split(":")[0]
         _note_plan(C, N, reason)
         raise PF.Unsupported(reason)
     arm = sel.row + (f":{sel.variant}" if sel.variant else "")
-    if sel.row in KT.STOCK_ROWS:                                             # the provider names the statement for this cell: the statement BENEATH runs (never the provider's re-statement)
+    # If the dispatcher picks a PyTorch implementation, fall back to the previously installed forward.
+    if sel.row in KT.STOCK_ROWS:
         cellw = (sel.cell_key or "").split("|")
-        reason = "stock_row:" + (("n" + cellw[3].split("=")[-1]) if len(cellw) > 3 and cellw[3].startswith("N") else f"n{N}")
+        reason = "stock_row:" + (
+            ("n" + cellw[3].split("=")[-1]) if len(cellw) > 3 and cellw[3].startswith("N") else f"n{N}"
+        )
         _note_plan(C, N, "stock")
         raise PF.Unsupported(reason)
     _note_plan(C, N, f"{arm}/{sel.cls}")
@@ -95,15 +96,18 @@ def fused(module, x, residual: bool):
 
 
 def geometry(module):
-    """(C, factor) of a stock Transition: C = the out projection's rows, factor = the SwiGLU linear's rows / 2C."""
+    """Return (C, factor), a Transition's channel count and expansion factor."""
     C = int(module[2].weight.shape[0])
     return C, int(module[1].linear.weight.shape[0]) // (2 * C)
 
 
 def refusal(module, x) -> Optional[str]:
-    """The named reason this call runs the statement beneath before the provider is asked, or None (ask the provider).  The words are the lever's
-    census vocabulary (registry.LEVERS["pair_transition"]["expected"] lists the expected ones by prefix)."""
+    """Return why this call can't use the fused kernel, or None.
+
+    `registry.LEVERS` lists the expected reasons by prefix.
+    """
     import torch
+
     if module.training:
         return "training"
     if not torch.is_tensor(x):
@@ -123,7 +127,6 @@ def refusal(module, x) -> Optional[str]:
 
 
 def note_served(x) -> None:
-    """Count ONE served fused transition on this lever's ledger (pair_block_residual runs the same kernel with the residual in its epilogue)."""
     L = STATE["ledger"]
     if L is not None:
         L.serve(f"{'x'.join(str(int(d)) for d in x.shape[:-2])}x{int(x.shape[-2])}")
@@ -132,6 +135,7 @@ def note_served(x) -> None:
 
 def install(mode: str, tag: str, ctx: dict) -> Installed:
     import importlib
+
     try:
         TR = importlib.import_module(TARGET)
         import torch  # noqa: F401
@@ -142,6 +146,7 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
     except Exception as e:  # noqa: BLE001
         return Installed(LEVER, False, reason=f"import:{type(e).__name__}:{str(e)[:80]}")
     from ..registry import LEVERS
+
     words = tuple(LEVERS[LEVER]["expected"])
     w = word(mode)
     row = KT.split_word(w)[0]
@@ -151,9 +156,16 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
         return Installed(LEVER, False, reason=f"word_names_no_kernel:{w}")
     pinned = w not in KT.TIER_WORDS
     ledger = Ledger(NAME, impl=f"opt_core.kernels.transition@{opt_core.__version__}:{w}", origin="core", expected=words)
-    STATE["ledger"] = ledger; STATE["word"] = w; STATE["rows"] = {}; STATE["plan"] = {}
-    ledger.set("copies", 0); ledger.set("word", w); ledger.set("pinned", int(pinned)); ledger.set("rows", "none"); ledger.set("plan", "none")
-    stock = TR.Transition.forward                    # the exact-class binding / transition_chunk wrapper when those levers are in the row (installed before this one), else nn.Sequential.forward
+    STATE["ledger"] = ledger
+    STATE["word"] = w
+    STATE["rows"] = {}
+    STATE["plan"] = {}
+    ledger.set("copies", 0)
+    ledger.set("word", w)
+    ledger.set("pinned", int(pinned))
+    ledger.set("rows", "none")
+    ledger.set("plan", "none")
+    stock = TR.Transition.forward  # Upstream's forward, possibly wrapped by an earlier optimization.
 
     def forward(self, x):
         why = refusal(self, x)
@@ -161,15 +173,16 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
             ledger.fallback(why)
             return stock(self, x)
         xin = x
-        if not xin.is_contiguous():                   # the core reshapes x to rows: a strided x would copy silently there — copy here, counted
-            xin = xin.contiguous(); ledger.count("copies")
+        if not xin.is_contiguous():  # Copy strided inputs here so the copy is counted.
+            xin = xin.contiguous()
+            ledger.count("copies")
         word_ = err = None
         try:
-            u = fused(self, xin, residual=False)                                  # by word through the provider
-        except PF.Unsupported as e:                   # the provider's named answer (statement / refusal), raised before any launch: keep the WORD only
+            u = fused(self, xin, residual=False)
+        except PF.Unsupported as e:
             word_ = e.reason
-        except Exception as e:  # noqa: BLE001 — a kernel that raised: this call runs the statement beneath, the gate refuses at exit
-            err = type(e).__name__
+        except Exception as e:  # noqa: BLE001
+            err = kernel_error(LEVER, e)
         if word_ is not None or err is not None:
             if word_ is not None:
                 ledger.fallback(word_)
@@ -177,9 +190,15 @@ def install(mode: str, tag: str, ctx: dict) -> Installed:
                 ledger.error(err)
             return stock(self, x)
         ledger.serve(f"{'x'.join(str(int(d)) for d in x.shape[:-2])}x{int(x.shape[-2])}")
-        TC.note_upstream(x, "upstream_pair_transition")                     # the row-block wrapper below never sees this call: its ledger names who served it
+        TC.note_upstream(x, "upstream_pair_transition")
         return u
+
     forward.__qualname__ = f"Transition.forward[atlasfold_opt:{LEVER}]"
     rebind(TR.Transition, "forward", forward, stock)
-    return Installed(LEVER, True, lines=[lambda: ledger.line(tag)], gates=[PC.gate_for(ledger, words)],
-                     facts={"impl": ledger.impl, "ledger": ledger, "word": w, "pinned": pinned})
+    return Installed(
+        LEVER,
+        True,
+        lines=[lambda: ledger.line(tag)],
+        gates=[PC.gate_for(ledger, words)],
+        facts={"impl": ledger.impl, "ledger": ledger, "word": w, "pinned": pinned},
+    )

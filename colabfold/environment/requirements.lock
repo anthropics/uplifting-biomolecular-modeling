@@ -1,18 +1,12 @@
-# ColabFold optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, Python 3.11.5 (/usr/local/bin/python,
-# python-build-standalone 20230826) on Ubuntu 22.04 with the CUDA 12.4.1 runtime base (no C compiler), less the interpreter's bundled pip 23.2.1 and
-# setuptools 68.1.2 (they come with the interpreter), this kit (colabfold/opt) and its shared core (common/opt_core) — those two install editable
-# on top (README.md 'Setup'). jax / jaxlib 0.5.3 with jax-cuda12-plugin / jax-cuda12-pjrt 0.5.3 load the CUDA 12.9 runtime, cuBLAS 12.9,
-# cuDNN 9.23, NCCL 2.30 and ptxas (nvidia-cuda-nvcc-cu12) from the nvidia-*-cu12 wheels below — nothing of the base image's CUDA libraries is
-# used by the model and nothing is compiled at install or run time. The GPU driver is the host's and must run CUDA 12 (driver 550 or newer:
-# `nvidia-smi` reports CUDA Version 12.4 or later). colabfold 1.6.1 and alphafold-colabfold 2.3.13 are the wheels in colabfold/stock/ (the
-# PyPI files; `pip check` is clean on this stack); environment/Dockerfile installs this file with --no-deps.
+# Pinned packages for the ColabFold kit on Python 3.11, installed with pip --no-deps. The kit and
+# opt_core are installed separately. Requires NVIDIA driver 550 or newer.
 absl-py==1.4.0
 alphafold-colabfold==2.3.13
 appdirs==1.4.4
 astunparse==1.6.3
 attrs==26.1.0
 biopython==1.85
-certifi==2026.6.17
+certifi==2026.10.18
 charset-normalizer==3.4.7
 chex==0.1.90
 colabfold==1.6.1
@@ -44,7 +38,7 @@ ml_collections==1.1.0
 ml_dtypes==0.5.4
 namex==0.1.0
 numpy==2.4.6
-nvidia-cublas-cu12==12.9.2.10
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cupti-cu12==12.9.79
 nvidia-cuda-nvcc-cu12==12.9.86
 nvidia-cuda-nvrtc-cu12==12.9.86

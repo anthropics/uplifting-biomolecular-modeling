@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Refuse unless the pinned upstream is installed.
+"""Check that borzoi and baskerville are installed at their pinned commits.
 
-    python -I stock/check_pins.py        # exit 0 = borzoi and baskerville installed at their pins, 3 = not (one line per refusal on stderr)
+    python -E stock/check_pins.py
 
-The pins are stock/PINS.json (beside this file). Bytes are the identity, not version strings, so a git install at the pinned
-commit, an install of the archive in stock/ and an editable checkout of the commit all pass:
-
-* ``baskerville`` — the distribution is installed and every ``.py`` of its importable package equals the same file in
-  ``stock/baskerville-<commit>.tar.gz`` (``upstream.baskerville.archive``): the library the stock script and the kit call.
-* ``borzoi`` — the distribution is installed and its package files equal ``stock/borzoi-<commit>.tar.gz``'s; the stock entry
-  ``borzoi_sad.py``, located by the rule the kit applies when it runs (``$BORZOI_DIR/src/scripts/borzoi_sad.py``, else the
-  ``borzoi_sad.py`` on PATH), has the sha256 of ``stock_scripts``.
-
-The stack — python and the ``pins`` table (tensorflow, keras, numpy, h5py, …) — is a record, not a gate: on another version this
-prints ``STACK not pinned: <name> <found> (pinned <version>), …`` on stderr and the check passes. Standard library only; the
-interpreter that runs this file is the one inspected (``-I`` keeps PYTHONPATH and the current directory out of the answer, so an
-importable package is an installed one).
+Compares their .py files with the archives in stock/ and exits with status 3 if any check fails.
+`-E` keeps PYTHONPATH and the current directory out of the check.
 """
+
 import hashlib
 import importlib.metadata as md
 import importlib.util
@@ -50,7 +40,7 @@ def dist_version(name):
 
 
 def package_dir(package):
-    """Directory of the importable top-level package, or None (not importable by this interpreter)."""
+    """Return the directory of an importable top-level package, or None."""
     try:
         spec = importlib.util.find_spec(package)
     except (ImportError, ValueError):
@@ -61,7 +51,7 @@ def package_dir(package):
 
 
 def archive_py_files(archive, subdir):
-    """{path relative to <top>/<subdir>: sha256} for every .py under <top>/<subdir>/ of a `git archive` tarball in stock/."""
+    """Return {relative path: sha256} for .py files under `subdir` in a git archive."""
     out = {}
     with tarfile.open(archive, "r:gz") as tf:
         for m in tf.getmembers():
@@ -70,12 +60,12 @@ def archive_py_files(archive, subdir):
             parts = m.name.split("/", 1)
             if len(parts) < 2 or not parts[1].startswith(subdir.rstrip("/") + "/"):
                 continue
-            out[parts[1][len(subdir.rstrip("/")) + 1:]] = sha256_bytes(tf.extractfile(m).read())
+            out[parts[1][len(subdir.rstrip("/")) + 1 :]] = sha256_bytes(tf.extractfile(m).read())
     return out
 
 
 def compare_package(package, archive, subdir):
-    """(installed dir or None, files compared, [relative paths whose installed bytes differ or are missing])."""
+    """Return (package dir or None, number of files compared, mismatched paths)."""
     pdir = package_dir(package)
     if pdir is None:
         return None, 0, []
@@ -89,7 +79,7 @@ def compare_package(package, archive, subdir):
 
 
 def stock_entry(environ, script):
-    """The stock entry the kit runs: $BORZOI_DIR/src/scripts/<script> when BORZOI_DIR is set, else <script> on PATH; None when neither exists."""
+    """Return the path of the upstream script, or None."""
     root = environ.get("BORZOI_DIR")
     if root:
         p = os.path.join(root, "src", "scripts", script)
@@ -98,7 +88,7 @@ def stock_entry(environ, script):
 
 
 def check(pins, root=HERE, environ=None):
-    """(ok, report lines, refusal lines, stack note or None) for this interpreter against the pin table."""
+    """Return (ok, report lines, failure lines, dependency version note or None)."""
     environ = os.environ if environ is None else environ
     lines, refusals = [], []
     for name in ("baskerville", "borzoi"):
@@ -106,45 +96,65 @@ def check(pins, root=HERE, environ=None):
         archive = os.path.join(root, os.path.basename(up["archive"]))
         version = dist_version(name)
         if version is None:
-            refusals.append(f"{name} is not installed (pinned: {up['repo']} @ {up['commit'][:7]}; STOCK.md 'Install' — e.g. pip install --no-deps {up['archive']})")
+            refusals.append(
+                f"{name} is not installed. Install {up['repo']} at commit {up['commit'][:7]} (a "
+                f"copy is in {up['archive']})."
+            )
             continue
         if not os.path.isfile(archive):
-            refusals.append(f"{archive} is missing from the tree (the pinned source of {name})")
+            refusals.append(f"{archive} is missing. It is needed to verify {name}.")
             continue
         pdir, n, bad = compare_package(name, archive, f"src/{name}")
         if pdir is None:
-            refusals.append(f"{name} {version} is installed but the package `{name}` is not importable by {sys.executable}")
+            refusals.append(f"{name} {version} is installed, but `{name}` cannot be imported by {sys.executable}")
         elif bad:
-            refusals.append(f"{name} {version} at {pdir} is NOT the pinned source {up['repo']} @ {up['commit'][:7]}: {len(bad)} of {n} files differ from {os.path.basename(archive)} ({', '.join(bad[:6])}{' …' if len(bad) > 6 else ''})")
+            refusals.append(
+                f"{name} {version} at {pdir} does not match {up['repo']} @ {up['commit'][:7]}: {len(bad)} of {n} "
+                f"files differ from {os.path.basename(archive)} ({', '.join(bad[:6])}{' …' if len(bad) > 6 else ''})"
+            )
         else:
-            lines.append(f"{name} {version}: pinned ({n} package files match {os.path.basename(archive)}) at {pdir}")
+            lines.append(f"{name} {version}: OK ({n} files match {os.path.basename(archive)}) at {pdir}")
     for script, pin in sorted(pins["stock_scripts"].items()):
         entry = stock_entry(environ, script)
         if entry is None:
-            where = f"$BORZOI_DIR/src/scripts/{script} (BORZOI_DIR={environ.get('BORZOI_DIR')})" if environ.get("BORZOI_DIR") else f"{script} on PATH (BORZOI_DIR unset)"
-            refusals.append(f"stock entry not found: {where} — BORZOI_DIR names the calico/borzoi checkout (STOCK.md 'Install')")
+            where = (
+                f"$BORZOI_DIR/src/scripts/{script} (BORZOI_DIR={environ.get('BORZOI_DIR')})"
+                if environ.get("BORZOI_DIR")
+                else f"{script} on PATH (BORZOI_DIR unset)"
+            )
+            refusals.append(f"could not find {where}. Set BORZOI_DIR to your borzoi repository.")
             continue
         digest = sha256_file(entry)
         if digest != pin["sha256"]:
-            refusals.append(f"stock entry {entry} sha256 {digest[:12]}… is NOT the pinned {script} ({pin['sha256'][:12]}…, {pin['bytes']} B)")
+            refusals.append(
+                f"{entry} (sha256 {digest[:12]}…) differs from the pinned version of {script} (sha256 "
+                f"{pin['sha256'][:12]}…, {pin['bytes']} bytes)"
+            )
         else:
-            lines.append(f"stock entry {entry}: pinned (sha256 {digest[:12]}…)")
+            lines.append(f"{entry}: OK (sha256 {digest[:12]}…)")
     found_py = ".".join(map(str, sys.version_info[:3]))
-    off = [] if found_py == pins["python"] else [f"python {found_py} (pinned {pins['python']})"]
+    off = [] if found_py == pins["python"] else [f"python {found_py} (tested {pins['python']})"]
     for name, want in pins["pins"].items():
         have = dist_version(name)
         if have != want:
-            off.append(f"{name} {have or 'absent'} (pinned {want})")
-    note = ("STACK not pinned: " + ", ".join(off) + " — stock/PINS.json `pins` is the tested stack; the run proceeds on this one") if off else None
+            off.append(f"{name} {have or 'not installed'} (tested {want})")
+    note = (
+        ("NOTE: versions differ from those tested: " + ", ".join(off) + ". Continuing with the installed versions.")
+        if off
+        else None
+    )
     if not off:
-        lines.append(f"stack: python {found_py} and the {len(pins['pins'])} pinned distributions (tensorflow {pins['pins'].get('tensorflow')}, …) at their pins")
+        lines.append(
+            f"Python {found_py} and {len(pins['pins'])} packages (tensorflow {pins['pins'].get('tensorflow')}, …) "
+            "match the tested versions"
+        )
     return not refusals, lines, refusals, note
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv:
-        print("usage: python -I stock/check_pins.py", file=sys.stderr)
+        print("usage: python -E stock/check_pins.py", file=sys.stderr)
         return 2
     with open(os.path.join(HERE, "PINS.json")) as fh:
         pins = json.load(fh)
@@ -154,7 +164,7 @@ def main(argv=None):
     if note:
         print(note, file=sys.stderr)
     for r in refusals:
-        print("REFUSED: " + r, file=sys.stderr)
+        print("ERROR: " + r, file=sys.stderr)
     return 0 if ok else EXIT_NOT_PINNED
 
 

@@ -1,39 +1,19 @@
-"""Lazy autoload, installed at interpreter start by `colabdesign_opt_autoload.pth` (its one guarded line imports this module: the interpreter
-holds exactly `colabdesign_opt` and `colabdesign_opt._autoload` after start-up, with or without COLABDESIGN_OPT — no other module of the
-package, nothing of the core, of jax or of colabdesign; `names` is read at install / trigger time only).
+"""Import hook that enables COLABDESIGN_OPT optimizations on first import of colabdesign.
 
-With COLABDESIGN_OPT=fast in the environment, a meta-path finder waits for the first import of `colabdesign` and, right
-after that package's own body has executed, installs the mode's levers in this process via `stack.activate(mode, route="env", strict=True)`
-(levers.install: the mode's lever set in registry order, each rebinding its ColabDesign class or method). `import colabdesign`
-builds no model (colabdesign/__init__.py imports the classes), so the hook is in time: the levers are in place before any
-`mk_afdesign_model(...)`. When the mode cannot be activated — configuration: colabdesign off its pinned commit, the core pin, an unknown mode, a
-late activation — the process prints `NOT ACTIVE reason=...` and exits 3: stock never runs silently under COLABDESIGN_OPT. A LEVER that cannot
-engage here is not that (the kit rule): it steps aside BY NAME — its `LEVER … state=skipped reason=cannot_run|no_attention_kernel` line, and
-`skipped=<levers>` on the ACTIVE line — and the mode runs the rest of its set, every engaged lever named on `levers=`.
-A card other than the tested one (or below the kernel's compute-capability floor) and a stack distribution off its pin are NAMED on
-the ACTIVE line (`gpu=`, `stack_drift=`), never refused: the levers engage. Until the trigger nothing else is imported;
-with COLABDESIGN_OPT unset or `off` no finder is installed; an unknown name installs a finder that prints the refusal and exits 3 at the
-trigger. The finder fires once and removes itself. This route cannot set the host process's exit code at the END of the run: a lever installed
-and then not applied (a PARTIAL activation — e.g. a kernel that served no call) is recorded only by the levers'
-own LEVER lines in that process; the gated form is `colabdesign-opt design` (exit 3 on a partial arm: an installed lever that did not engage), which reads
-those same lines from the arm's log.
-
-The package's arms are never levered by the hook (`driver_process_refusal`): `kit_launch.py` installs its mode's levers itself and
-`stock_launch.py` must stay stock; `stock_design.py` is the stock arm's own script. In those processes the hook prints NOT ACTIVE and exits 3 rather than levering silently — unset COLABDESIGN_OPT to run them by hand.
+Exits with code 3 if the mode cannot be activated.
 """
+
 import os
 import sys
 
-ENV = "COLABDESIGN_OPT"                              # == names.ENV / modes.ENV, restated: this module imports nothing of the package at interpreter start
+ENV = "COLABDESIGN_OPT"  # Must match modes.ENV. Duplicated so nothing else is imported when the hook is disabled.
 TRIGGERS = ("colabdesign",)
 
 
 class Finder:
-    """Duck-typed meta-path finder (no importlib.abc import at interpreter start)."""
-
     def __init__(self, mode, refusal=None):
         self.mode = mode
-        self.refusal = refusal                         # set: the finder refuses at the trigger (exit 3) instead of activating
+        self.refusal = refusal
         self.armed = True
         self.fired = None
 
@@ -52,12 +32,14 @@ class Finder:
                 break
         if spec is None or spec.loader is None:
             return None
-        self.armed = False
         orig = spec.loader.exec_module
 
         def exec_module(module, _orig=orig):
-            _orig(module)                              # the trigger package's own body first, then the activation
-            self._fire(module.__name__)
+            _orig(module)
+            # Disarm only after import, since importlib.util.find_spec() can request a spec without importing.
+            self.armed = False
+            now_or_before_jax_starts(lambda: self._fire(module.__name__))
+
         spec.loader.exec_module = exec_module
         return spec
 
@@ -69,14 +51,20 @@ class Finder:
             pass
         why = self.refusal or driver_process_refusal()
         if why:
-            sys.stderr.write(f"[colabdesign-opt] NOT ACTIVE reason={why}\n"); sys.stderr.flush()
+            sys.stderr.write(f"[colabdesign-opt] NOT ACTIVE reason={why}\n")
+            sys.stderr.flush()
             sys.exit(3)
         from ._core_gate import gate
-        gate(__file__, tag="colabdesign-opt")          # the core pin, before any opt_core import: [colabdesign-opt] NOT ACTIVE: reason=core_missing:opt_core | core_mismatch: … -> exit 3
+
+        gate(__file__, tag="colabdesign-opt")  # Check the opt_core version pin before anything imports opt_core.
         try:
-            from . import report, stack                # the activation path imports the shared core (opt_core); the finder chain above imports nothing of it
-        except ImportError as e:                       # a pinned core lacking a sub-module this package imports: named, exit 3 — never a silent run of stock under the variable
-            sys.stderr.write(f"[colabdesign-opt] NOT ACTIVE: core_missing:{getattr(e, 'name', None) or e} ({e}); install the tree's core at the kit's pin: pip install -e <tree>/common/opt_core -e <tree>/colabdesign/opt\n"); sys.stderr.flush()
+            from . import report, stack
+        except ImportError as e:
+            sys.stderr.write(
+                f"[colabdesign-opt] NOT ACTIVE: core_missing:{getattr(e, 'name', None) or e} ({e}); reinstall with: "
+                "pip install -e <repo>/common/opt_core -e <repo>/colabdesign/opt\n"
+            )
+            sys.stderr.flush()
             sys.exit(3)
         try:
             rep = stack.activate(self.mode, route="env", strict=True, trigger=trigger)
@@ -84,29 +72,91 @@ class Finder:
             report.log(f"NOT ACTIVE reason={e}")
             sys.exit(3)
         report.log(report.active_line(rep))
+        warn_of_late_variables(report.log)
+
+
+def now_or_before_jax_starts(activate):
+    """Run `activate`, or defer it if the importing script later mentions GPU environment variables.
+
+    The GPU optimizations start jax, so deferred activation waits for the script's first model or
+    use of jax.
+    """
+    import functools, linecache, re, traceback  # noqa: E401
+
+    rest = "".join(
+        line
+        for frame, at in traceback.walk_stack(sys._getframe())
+        if frame.f_code.co_name == "<module>"
+        for line in linecache.getlines(frame.f_code.co_filename)[at:]
+    )
+    if "jax._src.xla_bridge" not in sys.modules or not re.search(r"CUDA_VISIBLE_DEVICES|XLA_(PYTHON_)?CLIENT_", rest):
+        return activate()
+    from colabdesign.af.model import mk_af_model
+
+    waiting, bridge = [activate], sys.modules["jax._src.xla_bridge"]
+
+    def after_activation(stock, *arguments):
+        enabling = lambda: any(
+            frame.f_globals.get("__name__") == f"{__package__}.stack"
+            for frame, _ in traceback.walk_stack(sys._getframe())
+        )
+        if waiting and waiting.pop() and not enabling():  # Skip if the user's code calls enable() itself.
+            activate()
+        return stock(*arguments)
+
+    bridge.backends = functools.partial(after_activation, bridge.backends)
+    # Also activate before the first model is created.
+    mk_af_model.__new__ = staticmethod(lambda cls, *_, **__: after_activation(object.__new__, cls))
+
+
+def warn_of_late_variables(log):
+    """Warn if the environment variables that jax reads at startup change after it has started."""
+    import functools
+    from colabdesign.af.model import mk_af_model
+    from .launchpad_parcompile import _backends_initialized
+
+    read = lambda: {item for item in os.environ.items() if item[0].startswith(("CUDA_VISIBLE_DEVICES", "XLA_"))}
+    seen, stock = read(), mk_af_model.__init__
+
+    @functools.wraps(stock)
+    def init(*arguments, **keywords):
+        for name, _ in sorted(read() - seen):
+            log(
+                f"WARNING: {name} was set after `import colabdesign` had started jax, so it has no effect. "
+                f"Instead of using {ENV}, call colabdesign_opt.enable('<mode>') after setting {name}."
+            )
+        seen.update(read())
+        stock(*arguments, **keywords)
+
+    if _backends_initialized():
+        mk_af_model.__init__ = init
 
 
 def driver_process_refusal(argv=None):
-    """The reason the hook refuses in this process, or None: the process is one of the package's arms."""
-    from .names import NEVER_LEVERED                       # trigger time
+    """Return the reason the hook should not run in this process, or None."""
+    from .names import NEVER_LEVERED
+
     argv = sys.argv if argv is None else argv
     a0 = str(argv[0]) if argv else ""
     base = os.path.basename(a0)
     if base in NEVER_LEVERED:
-        return (f"{ENV} is set but this process is {base}: the package's arms install their levers themselves (kit_launch.py --mode) and are "
-                f"composed by `colabdesign-opt design` — unset {ENV} to run it by hand")
+        return (
+            f"{ENV} is set, but {base} chooses its own mode. Unset {ENV} to run it directly, or use "
+            "`colabdesign-opt design`."
+        )
     return None
 
 
 def install(environ=None):
-    """Install the finder for COLABDESIGN_OPT (idempotent). Returns the finder, or None when nothing is to be done."""
+    """Install the import hook once and return it, unless COLABDESIGN_OPT is unset or `off`."""
     environ = os.environ if environ is None else environ
     mode = (environ.get(ENV) or "").strip().lower()
     if not mode or mode == "off":
         return None
-    from .names import MODE_NAMES as MODES, split_mode_word   # only when a mode is set: `os` + literals, nothing else (names.py is import-free)
-    refusal = None                                     # an unknown name: the process exits 3 at the trigger — stock never runs silently under the variable
-    if split_mode_word(mode)[0] not in MODES:          # the word's base (the word itself unless it is the subtractive form <mode>-no-<lever>, which the trigger's resolve validates in full)
+    from .names import MODE_NAMES as MODES, split_mode_word
+
+    refusal = None
+    if split_mode_word(mode)[0] not in MODES:
         refusal = f"unknown {ENV}={mode!r} (expected {'|'.join(MODES)}, or <mode>-no-<lever>[-no-<lever>...])"
     for f in sys.meta_path:
         if isinstance(f, Finder):

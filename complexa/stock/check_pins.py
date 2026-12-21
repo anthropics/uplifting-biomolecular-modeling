@@ -1,31 +1,25 @@
 #!/usr/bin/env python3
-"""Refuse unless the pinned upstream is what this interpreter would run: ``proteinfoundation`` 1.1.0 installed from a checkout of
-NVIDIA-BioNeMo/Proteina-Complexa at the pinned commit, clean under src/ and configs/ when the checkout is a git repository, the
-pinned generation-stage config files present in that checkout, and, when asked, the two pinned checkpoint files
-(stock/PINS.json "upstream", "configs", "weights").
+"""Check the installed Proteina-Complexa code and configs against stock/PINS.json.
 
-usage: python -I stock/check_pins.py [--quiet] [--json] [--no-torch] [--weights DIR] [--no-sha]
-       exit 0 = pinned; 3 = not (one line per finding on stderr)
+Weights are checked only with --weights, and configs only for presence. Exits with status 3 if a
+check fails. The library-version report is informational only. Avoids importing proteinfoundation,
+which imports torch, jax and atomworks.
 
-check_upstream(): package metadata, version, and ``git rev-parse`` / ``git status`` of the checkout (a checkout not at the pinned commit,
-or dirty — or whose cleanliness could not be determined, e.g. ``git status`` itself failed — under src/ or configs/, is refused;
-generate.py — the module `complexa generate` execs — must be present) — no torch import and no proteinfoundation import (importing it
-imports torch, jax and atomworks).
-check_configs(): the config files the stock route composes (the pipeline file, binder_generate, model_sampling, base_gen_data) are present in
-the checkout ``$LOCAL_CODE_PATH`` (else the editable install's directory) — their bytes are check_upstream's job (the checkout's commit
-and cleanliness), not a hash here.
-stack_report(): the running python / torch / CUDA / cuDNN / lightning / hydra / numpy against "pinned_stack" — a LABEL, never a gate.
-check_weights(): the pinned checkpoints in a directory (byte counts, then sha256 unless with_sha=False) — a gate only when asked for.
-Standard library only, so run.sh, the configs and the package all call this one file.
+Usage:
+    python -I stock/check_pins.py [--quiet] [--json] [--no-torch] [--weights DIR] [--no-sha]
 """
+
 import hashlib
 import importlib.metadata as md
 import importlib.util
 import json
 import os
 import platform
+import re
+import stat
 import subprocess
 import sys
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(HERE)
@@ -51,7 +45,10 @@ def sha256_file(path, chunk=1 << 20):
 
 
 def installed_upstream():
-    """(distribution version, package directory, PEP 610 direct_url dict) of the installed proteinfoundation, or (None, None, {})."""
+    """Return (version, package_dir, PEP 610 direct_url) for proteinfoundation.
+
+    Returns (None, None, {}) if it is not installed.
+    """
     try:
         dist = md.distribution(DIST)
     except md.PackageNotFoundError:
@@ -69,25 +66,27 @@ def installed_upstream():
 
 
 def checkout_dir(direct_url, pkg_dir):
-    """The pinned checkout's location: $LOCAL_CODE_PATH when set, else the editable install's directory (direct_url file://…), else two levels above the package (src layout)."""
+    """Return the checkout from $LOCAL_CODE_PATH, a file:// install URL, or two levels above the package."""
     env = os.environ.get(ENV_UPSTREAM)
     if env:
-        return os.path.abspath(env)
+        plain = os.path.abspath(env)
+        real, plain_real = (str(Path(path).resolve(strict=os.path.exists(path))) for path in (env, plain))
+        return plain if plain_real == real else real  # abspath misreads '..' after a symbolic link.
     url = (direct_url or {}).get("url") or ""
     if url.startswith("file://"):
-        return os.path.abspath(url[len("file://"):])
+        return os.path.abspath(url[len("file://") :])
     if pkg_dir:
         return os.path.dirname(os.path.dirname(pkg_dir))
     return None
 
 
 def git_head(path):
-    """(commit or None, note, dirty file count or None): ``git rev-parse HEAD`` and the porcelain status of ``path`` under src/ and
-    configs/; (None, note, 0) when it is not a git checkout or git is absent — version + presence are the gate then. ``dirty`` is
-    None when the commit IS known but the status check itself failed (a ``git status`` error is not evidence of a clean tree — the
-    caller must refuse, not assume clean)."""
+    """Return (commit, note, dirty count) for the checkout, counting changes under src/.
+
+    `dirty` is None if `git status` fails, and callers must not treat that as clean.
+    """
     if not path or not os.path.isdir(os.path.join(path, ".git")):
-        return None, "no .git in the checkout (version + presence are the gate)", 0
+        return None, "no .git folder", 0
     try:
         head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
@@ -96,56 +95,91 @@ def git_head(path):
         return None, f"git rev-parse failed: {head.stderr.strip()[-200:]}", 0
     commit = head.stdout.strip()
     try:
-        stat = subprocess.run(["git", "-C", path, "status", "--porcelain", "--", "src", "configs"], capture_output=True, text=True, timeout=120)
+        stat = subprocess.run(
+            ["git", "-C", path, "status", "--porcelain", "--", "src", "configs"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
     except (OSError, subprocess.SubprocessError) as e:
-        return commit, f"git status unavailable ({type(e).__name__}): cleanliness unknown", None
+        return commit, f"git status couldn't run ({type(e).__name__})", None
     if stat.returncode != 0:
-        return commit, f"git status failed: {stat.stderr.strip()[-200:]} (cleanliness unknown)", None
-    dirty = [ln for ln in stat.stdout.splitlines() if ln.strip()]
-    return commit, (f"{len(dirty)} modified/untracked under src/ or configs/" if dirty else "clean under src/ and configs/"), len(dirty)
+        return commit, f"git status failed ({stat.stderr.strip()[-200:]})", None
+    changed = [ln[3:].strip('"') for ln in stat.stdout.splitlines() if ln.strip()]
+    dirty = [name for name in changed if not name.startswith("configs/") or "src/" in name.partition(" -> ")[2]]
+    if configs := [name for name in changed if name not in dirty]:
+        print(
+            f"[{TAG}] NOTE these configs were added or changed: {', '.join(configs)}. The kit doesn't check them, and "
+            "they can change a run's settings or load other code or checkpoints.",
+            file=sys.stderr,
+        )
+    return (
+        commit,
+        (f"src/ has {len(dirty)} modified or untracked file(s)" if dirty else "no changes in src/"),
+        len(dirty),
+    )
 
 
 def check_upstream(pins):
-    """The proteinfoundation pin: version, checkout commit, and (when the checkout is a git repository) cleanliness under src/ and
-    configs/ — a checkout at the pinned commit with local edits there is not the pin either — plus generate.py's presence (the module
-    `complexa generate` execs, ``python -m proteinfoundation.generate``). Returns (bad lines, detail); empty bad = pinned."""
+    """Check the proteinfoundation version, checkout commit, src/ changes and generate.py.
+
+    Return (problems, detail). Without git, the commit and src/ changes are not checked.
+    """
     want = pins["upstream"][DIST]
     version, pkg_dir, direct_url = installed_upstream()
-    detail = {"version": version, "pinned_version": want["version"], "package_dir": pkg_dir,
-              "editable": bool((direct_url.get("dir_info") or {}).get("editable")),
-              "checkout": None, "commit": None, "git_note": None, "dirty": None, "generate_py_present": None}
+    detail = {
+        "version": version,
+        "pinned_version": want["version"],
+        "package_dir": pkg_dir,
+        "editable": bool((direct_url.get("dir_info") or {}).get("editable")),
+        "checkout": None,
+        "commit": None,
+        "git_note": None,
+        "dirty": None,
+        "generate_py_present": None,
+    }
     bad = []
     if version is None:
-        bad.append(f"{DIST}: not installed (want {want['install']} of the checkout at {want['commit'][:12]})")
+        bad.append(
+            f"Proteina-Complexa ({DIST}) is not installed. Get its source at commit {want['commit'][:12]}, "
+            "and run 'pip install -e <source folder>'"
+        )
         detail["pinned"] = False
         return bad, detail
     if version != want["version"]:
-        bad.append(f"{DIST} {version}: not the pin {want['version']}")
+        bad.append(f"{DIST} {version} is installed, but the kit needs version {want['version']}")
     if pkg_dir is None or not os.path.isdir(pkg_dir):
-        bad.append(f"{DIST}: no importable {PACKAGE}/ package directory in this interpreter")
+        bad.append(
+            f"{DIST} is installed, but Python can't find its code. Reinstall it with 'pip install -e <source folder>'"
+        )
         detail["pinned"] = False
         return bad, detail
     detail["generate_py_present"] = os.path.isfile(os.path.join(pkg_dir, "generate.py"))
     if not detail["generate_py_present"]:
-        bad.append(f"{pkg_dir}/generate.py: absent (the module `complexa generate` execs)")
+        bad.append(f"generate.py not found in {pkg_dir}. Reinstall Proteina-Complexa")
     co = checkout_dir(direct_url, pkg_dir)
     detail["checkout"] = co
     commit, note, dirty = git_head(co)
     detail["commit"], detail["git_note"], detail["dirty"] = commit, note, dirty
     if commit is not None:
         if commit != want["commit"]:
-            bad.append(f"checkout {co} is at {commit[:12]}, not the pin {want['commit'][:12]}")
+            bad.append(
+                f"{co} is at commit {commit[:12]}, but the kit needs {want['commit'][:12]}. To switch, run 'git "
+                f"checkout {want['commit']}' there"
+            )
         elif dirty is None:
-            bad.append(f"checkout {co} is at the pin {commit[:12]} but {note}: refusing rather than assuming clean")
+            bad.append(f"couldn't check {co} for local changes: {note}")
         elif dirty:
-            bad.append(f"checkout {co} is at the pin {commit[:12]} but {note}: not the pin's bytes")
+            bad.append(
+                f"{co} is at the right commit, but {note}. Revert those changes (save a copy "
+                "first), or use a fresh checkout"
+            )
     detail["pinned"] = not bad
     return bad, detail
 
 
 def check_configs(pins, checkout=None):
-    """The pinned generation-stage config files are present in the checkout (their bytes are check_upstream's job: the checkout's
-    commit and cleanliness already fix them). Returns (bad, detail)."""
+    """Check that the pinned config files exist in the checkout."""
     rec = pins["configs"]
     if checkout is None:
         _, pkg_dir, direct_url = installed_upstream()
@@ -153,13 +187,13 @@ def check_configs(pins, checkout=None):
     detail = {"checkout": checkout, "files": {}}
     bad = []
     if not checkout or not os.path.isdir(checkout):
-        return [f"configs: no checkout to read ({ENV_UPSTREAM} unset and no editable install)"], detail
+        return [f"can't find the config files. Set {ENV_UPSTREAM} to the Proteina-Complexa source folder"], detail
     for rel in rec["files"]:
         p = os.path.join(checkout, rel)
         present = os.path.isfile(p)
         detail["files"][rel] = "present" if present else "absent"
         if not present:
-            bad.append(f"{rel}: absent from {checkout}")
+            bad.append(f"{rel} not found in {checkout}")
     detail["pinned"] = not bad
     return bad, detail
 
@@ -172,68 +206,140 @@ def _dist_version(name):
 
 
 def stack_report(pins, import_torch=True):
-    """The running stack against stock/PINS.json "pinned_stack". A report, never a gate."""
+    """Compare running library versions with "pinned_stack", for reporting only."""
     sor = pins.get("pinned_stack") or {}
     record = dict(sor.get("pins") or {})
-    running = {"python": platform.python_version(), "torch": _dist_version("torch"), "cuda": None, "nvidia-cudnn-cu12": _dist_version("nvidia-cudnn-cu12"),
-               "cudnn_runtime": None, "numpy": _dist_version("numpy"), "lightning": _dist_version("lightning"), "hydra-core": _dist_version("hydra-core"),
-               "triton": _dist_version("triton"), "jax": _dist_version("jax"), "atomworks": _dist_version("atomworks"), DIST: _dist_version(DIST), "torch_imported": False}
+    running = {
+        "python": platform.python_version(),
+        "torch": _dist_version("torch"),
+        "cuda": None,
+        "nvidia-cudnn-cu12": _dist_version("nvidia-cudnn-cu12"),
+        "cudnn_runtime": None,
+        "numpy": _dist_version("numpy"),
+        "lightning": _dist_version("lightning"),
+        "hydra-core": _dist_version("hydra-core"),
+        "triton": _dist_version("triton"),
+        "jax": _dist_version("jax"),
+        "atomworks": _dist_version("atomworks"),
+        DIST: _dist_version(DIST),
+        "torch_imported": False,
+    }
     if import_torch:
         try:
-            import torch  # the one place torch is imported; never at module import
+            import torch
+
             running["torch"] = torch.__version__
             running["cuda"] = torch.version.cuda
             running["cudnn_runtime"] = torch.backends.cudnn.version()
             running["torch_imported"] = True
         except Exception as e:
             running["torch_import_error"] = f"{type(e).__name__}: {e}"
-    keys = [k for k in ("python", "torch", "cuda", "nvidia-cudnn-cu12", "cudnn_runtime", "numpy", "lightning", "hydra-core", "triton", "jax", "atomworks", DIST) if k in record]
+    keys = [
+        k
+        for k in (
+            "python", "torch", "cuda", "nvidia-cudnn-cu12", "cudnn_runtime", "numpy", "lightning", "hydra-core",
+            "triton", "jax", "atomworks", DIST,
+        )
+        if k in record
+    ]
     matches = {k: running.get(k) == record.get(k) for k in keys}
     unread = [k for k in keys if running.get(k) is None]
-    return {"running": running, "record": {k: record[k] for k in keys}, "matches": matches, "unread": unread,
-            "matches_record": all(matches.values())}
+    return {
+        "running": running,
+        "record": {k: record[k] for k in keys},
+        "matches": matches,
+        "unread": unread,
+        "matches_record": all(matches.values()),
+    }
+
+
+def ambiguous(path):
+    """Return why `path` is unsupported, or None."""
+    done, names, links = os.sep if os.path.isabs(path) else os.getcwd(), path.split(os.sep), 0
+    while names:  # Resolve the path like os.path.realpath, but inspect each symbolic link.
+        done = os.path.normpath(os.path.join(done, names.pop(0)))
+        if odd := re.search(r"\$\{|\\\W" + (r"|\s$" if len(names) == 1 else ""), done):
+            return f"The '{odd[0]}' in '{done}' isn't supported. Rename that folder, or use another"
+        try:
+            if stat.S_ISLNK(os.lstat(done).st_mode):
+                if done.startswith("/proc/") or (links := links + 1) > 40:  # 40 is the Linux symlink limit.
+                    return (
+                        "its path has symbolic links that loop or go through /proc. Copy the "
+                        "weights to a regular folder"
+                    )
+                done, names = os.sep, os.path.join(os.path.dirname(done), os.readlink(done)).split(os.sep) + names
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return f"its path can't be accessed ({e.strerror})"
+    # Also check the absolute path, since upstream may be given that form instead.
+    return ambiguous(plain) if (plain := os.path.abspath(path)) != path else None
 
 
 def check_weights(pins, path, with_sha=True):
-    """The pinned checkpoints in directory ``path``: byte count first, sha256 only when the counts match and ``with_sha``. Returns (bad, detail)."""
+    """Check the pinned checkpoints in `path` by size, then by sha256 if `with_sha`."""
     detail, bad = {"dir": path, "files": {}}, []
     if not path or not os.path.isdir(path):
-        bad.append(f"weights: {path!r} is not a directory holding {', '.join(w['file'] for w in pins['weights']['files'])} (stock/PINS.json \"weights\")")
+        bad.append(
+            f"weights folder {path!r} not found (it should contain "
+            f"{' and '.join(w['file'] for w in pins['weights']['files'])})"
+        )
         return bad, detail
     for rec in pins["weights"]["files"]:
         p = os.path.join(path, rec["file"])
         d = {"path": p}
         detail["files"][rec["file"]] = d
         if not os.path.isfile(p):
-            bad.append(f"{rec['file']}: absent from {path}")
+            bad.append(f"{rec['file']} not found in {path}")
+            continue
+        if with_sha and (why := ambiguous(p)):
+            bad.append(f"{rec['file']} can't be checked: {why}")
             continue
         size = os.path.getsize(p)
         d["bytes_ok"] = size == rec["bytes"]
         if not d["bytes_ok"]:
-            bad.append(f"{rec['file']}: {size} bytes, the pin is {rec['bytes']}")
+            bad.append(f"{rec['file']} has the wrong size ({size} bytes, expected {rec['bytes']})")
             continue
         if with_sha:
             d["sha256_ok"] = sha256_file(p) == rec["sha256"]
             if not d["sha256_ok"]:
-                bad.append(f"{rec['file']}: bytes do not hash to the pin {rec['sha256'][:12]}")
+                bad.append(f"{rec['file']} has the wrong SHA-256 checksum (expected {rec['sha256'][:12]}...)")
         else:
             d["sha256_ok"] = None
     return bad, detail
 
 
 def weights_line(pins, path, pinned=True, with_sha=True):
-    """``[complexa-opt] WEIGHTS dir=<path> complexa.ckpt=<12 hex> complexa_ae.ckpt=<12 hex> (pinned[, bytes only])`` — or ``UNPINNED`` — the parent's weights line."""
+    """Format the WEIGHTS log line with each checkpoint's pinned hash prefix.
+
+    The prefixes are omitted when the sizes matched but hashing was skipped.
+    """
+    if pinned and not with_sha:
+        return (
+            f"[{TAG}] WEIGHTS dir={path} not hashed in this run (the sizes match; 'run.sh install --weights "
+            "DIR' checks the contents)"
+        )
     parts = " ".join(f"{w['file']}={w['sha256'][:12]}" for w in pins["weights"]["files"])
-    tail = ("(pinned)" if with_sha else "(pinned, bytes only: sha256 not recomputed)") if pinned else "UNPINNED (not the bytes of stock/PINS.json)"
+    tail = "(pinned)" if pinned else "UNPINNED (the files are missing or don't match stock/PINS.json)"
     return f"[{TAG}] WEIGHTS dir={path} {parts} {tail}"
 
 
 def _fmt_stack(rep):
     r, rec = rep["running"], rep["record"]
-    return (f"stack: python {r['python']} torch {r['torch']} cuda {r['cuda']} cudnn {r.get('nvidia-cudnn-cu12') or r.get('cudnn_runtime')} numpy {r['numpy']}"
-            f" lightning {r['lightning']} hydra {r['hydra-core']} jax {r['jax']} atomworks {r['atomworks']} {DIST} {r[DIST]}; pinned stack python {rec.get('python')} torch {rec.get('torch')}"
-            f" cuda {rec.get('cuda')}: {'match' if rep['matches_record'] else 'differs (a label, not a gate)'}"
-            + (f"; not read: {', '.join(rep['unread'])}" if rep["unread"] else ""))
+    return (
+        f"Installed: python {r['python']}, torch {r['torch']}, cuda {r['cuda']}, cudnn "
+        f"{r.get('nvidia-cudnn-cu12') or r.get('cudnn_runtime')}, numpy {r['numpy']}, lightning {r['lightning']}, "
+        f"hydra {r['hydra-core']}, jax {r['jax']}, atomworks {r['atomworks']}, {DIST} {r[DIST]}. "
+        + (
+            "These are the recommended versions."
+            if rep["matches_record"]
+            else (
+                "Not all of these match the recommended versions in stock/PINS.json (such as python "
+                f"{rec.get('python')}, torch {rec.get('torch')} and cuda {rec.get('cuda')}), but that is not an error."
+            )
+        )
+        + (f" Not detected: {', '.join(rep['unread'])}." if rep["unread"] else "")
+    )
 
 
 def main(argv=None):
@@ -255,16 +361,21 @@ def main(argv=None):
     if weights is not None:
         wbad, wdetail = check_weights(pins, weights, with_sha=not no_sha)
         bad += wbad
-        out["weights"] = {"dir": weights, "detail": wdetail, "pinned": not wbad}
+        out["weights"] = {"dir": weights, "detail": wdetail, "pinned": not wbad and (None if no_sha else True)}
     if want_json:
-        print(json.dumps(dict(out, bad=bad, pinned=not bad), indent=1))
+        print(json.dumps(dict(out, bad=bad, pinned=not bad and (None if no_sha and weights else True)), indent=1))
     elif not quiet:
         if detail.get("pinned"):
-            print(f"{DIST} {detail['version']}: pinned (checkout {detail['checkout']} at {(detail['commit'] or 'no-git')[:12]}, {detail['git_note']}; "
-                  f"generate.py present; {len(cdetail['files'])} pinned config files present)")
+            print(
+                f"Proteina-Complexa {detail['version']} is installed. Source folder: {detail['checkout']} (commit "
+                f"{(detail['commit'] or 'not checked')[:12]}, {detail['git_note']})"
+            )
         print(_fmt_stack(rep))
-        if weights is not None and out["weights"]["pinned"]:
-            print(f"weights: {', '.join(w['file'] for w in pins['weights']['files'])} at {weights}: pinned")
+        if weights is not None and not wbad:
+            print(
+                f"{' and '.join(w['file'] for w in pins['weights']['files'])} in {weights}: "
+                f"{'sizes match (checksums not verified)' if no_sha else 'checksums match'}"
+            )
     if bad:
         for b in bad:
             print(f"check_pins: {b}", file=sys.stderr)
