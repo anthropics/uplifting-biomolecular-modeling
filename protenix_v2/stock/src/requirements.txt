@@ -24,7 +24,7 @@ deepspeed==0.17.5
 pydantic>=2.0.0
 triton==3.3.1
 optree==0.17.0
-protobuf==6.31.1
+protobuf==6.33.5
 icecream==2.1.7
 ipdb==0.13.13
 wandb==0.21.1
