@@ -1,18 +1,16 @@
-"""k11 -- triangle-attention forward for H100 written in Gluon (Triton's explicit-layout dialect): TMA + mbarrier ring,
-async wgmma with cross-row software pipelining, warp specialization (2 consumer warpgroups x 64 query rows sharing the
-K/V/bias tiles of one CTA + 1 TMA producer warp), bias tile shared by ROWS pair rows per CTA.
+"""Triangle-attention forward kernel for H100 in Gluon, using TMA, async wgmma and warp specialization.
 
-    out[b,i,h,q,:] = softmax_k( scale * q[b,i,h,q,:] . k[b,i,h,k,:] + bias[b,0,h,q,k] (+ -1e9 where mask[b,i,0,0,k]==0) ) @ v[b,i,h,k,:]
+Each CTA computes 128 query rows for ROWS pair rows, which share one bias tile:
 
-q, k, v [B, N, H, S, D] bf16/fp16 (made contiguous if they are not), bias [B, 1, H, S_q, S_k] fp32 / bf16 / fp16 (staged once per
-call as 16-bit [.., S_q, S_k pad 16] tiles; an fp32 bias that is not exactly representable in q.dtype is rounded -- `info["bias_rounded"]`),
-mask [B, N, 1, 1, S_k] bool or None: the batch element's OR pattern of kept keys is folded into the staged bias tile (masking.py),
-rows equal to that pattern (all rows, for padding masks) run mask-free and skip the key tiles past the last kept key, any other
-row (shorter prefix, interior zeros, fully masked) applies the per-key select from its first differing key tile on.  Numerics: bf16 tensor-core products with fp32 accumulation, base-2 online softmax in fp32
-(scale*log2e folded into the QK^T scale, log2e into the bias tile), P rounded to v.dtype for the PV product, -1e9 select for masked
-keys (a fully-masked row yields the uniform average of v, as cuEquivariance does).  No atomics, fixed reduction order.
-The kernel source is generated per ROWS (Gluon, like Triton, has no arrays of register tensors): see _render().
+    out[b,i,h,q,:] = softmax_k(scale * q[b,i,h,q,:] . k[b,i,h,k,:] + bias[b,0,h,q,k]) @ v[b,i,h,k,:]
+
+Gluon has no arrays of register tensors, so `_render` generates the source per ROWS.
+
+Numerics: bf16 or fp16 tensor-core products with fp32 accumulation, base-2 online softmax in fp32, P
+rounded to v.dtype for the PV product, -1e9 (fp16: -32768) select for masked keys (a fully-masked
+row yields the uniform average of v, as cuEquivariance does).
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -260,16 +258,15 @@ FWD_QLOADS
 '''
 
 
-# --------------------------------------------------------------------------------------------------------------------------
-# codegen shared by k11 (one work item per CTA) and k12 (persistent work loop)
+# Code generation shared with the persistent k12 kernel.
 def gen_body(rows: int, indent: str, use_mask: str = "False", persistent: bool = False) -> str:
-    """One key tile of the consumer: ROWS software-pipelined row steps (see _consumer.__doc__).  persistent (k12): the QK^T of
-    the next item's first tile is issued in the epilogue instead of a dummy one in the last row step of the last tile."""
+    """Generate the consumer loop body for one key tile, pipelined across ROWS rows."""
     if rows < 2:
-        raise ValueError("ROWS >= 2 required (the row software pipeline overlaps phase A of row j with phase B of row j-1)")
+        raise ValueError(
+            "ROWS >= 2 required (the row software pipeline overlaps phase A of row j with phase B of row j-1)"
+        )
     R = range(rows)
-    # The K/V/bias stage of tile n-1 is free once PV_{ROWS-1}(n-1) -- issued in step j=0 of tile n -- has retired, i.e. after
-    # the QK^T wait of flat step n*ROWS+2: j == 2 of tile n (ROWS >= 3), or j == 0 of tile n+1 (ROWS == 2: release tile n-2).
+    # Release a ring stage only after its last PV wgmma has retired.
     if rows >= 3:
         rel_j, rel_pred, rel_stage = 2, "n > 0", "stp"
     else:
@@ -277,39 +274,59 @@ def gen_body(rows: int, indent: str, use_mask: str = "False", persistent: bool =
     o = []
     w = o.append
     for j in R:
-        # --- wait QK^T_j(n): everything older retires too (incl. PV of row j-2); only the newest PV may stay in flight
+        # Wait for QK^T of row j, leaving only the newest PV in flight.
         w(f"{indent}s_cu = s_nx")
         w(f"{indent}s_cu, acc{j} = warpgroup_mma_wait(num_outstanding=1, deps=[s_cu, acc{j}])")
         w(f"{indent}p16a = _keep(p16a)")
         if j == rel_j:
-            w(f"{indent}# every wgmma reading the oldest live K/V/bias stage has retired -> release it (one elected arrive)")
+            w(
+                f"{indent}# every wgmma reading the oldest live K/V/bias stage has retired -> "
+                "release it (one elected arrive)"
+            )
             w(f"{indent}mbarrier.arrive(empty.index({rel_stage}), count=1, pred={rel_pred})")
-        # --- issue the next QK^T (row j+1, or row 0 of tile n+1) into the registers of a dead fp32 P tile
         if j + 1 < rows:
-            w(f"{indent}s_nx = warpgroup_mma(qs{j+1}, k_smem.index(st * ROWS + {j+1}).permute((1, 0)), pd, use_acc=False, is_async=True)")
+            w(
+                f"{indent}s_nx = warpgroup_mma(qs{j + 1}, k_smem.index(st * ROWS + {j + 1}).permute((1, 0)), pd, "
+                "use_acc=False, is_async=True)"
+            )
         elif not persistent:
             w(f"{indent}# (for the last tile this reads a stale stage; drained after the loop, never used)")
             w(f"{indent}mbarrier.wait(ready.index(st1), ph1, pred=(n + 1) < n_tiles)")
-            w(f"{indent}s_nx = warpgroup_mma(qs0, k_smem.index(st1 * ROWS).permute((1, 0)), pd, use_acc=False, is_async=True)")
+            w(
+                f"{indent}s_nx = warpgroup_mma(qs0, k_smem.index(st1 * ROWS).permute((1, 0)), pd, "
+                "use_acc=False, is_async=True)"
+            )
         else:
             w(f"{indent}if (n + 1) < n_tiles:")
             w(f"{indent}    mbarrier.wait(ready.index(st1), ph1)")
-            w(f"{indent}    s_nx = warpgroup_mma(qs0, k_smem.index(st1 * ROWS).permute((1, 0)), pd, use_acc=False, is_async=True)")
+            w(
+                f"{indent}    s_nx = warpgroup_mma(qs0, k_smem.index(st1 * ROWS).permute((1, 0)), pd, "
+                "use_acc=False, is_async=True)"
+            )
             w(f"{indent}else:")
-            w(f"{indent}    s_nx = warpgroup_mma_init(pd)          # placeholder token; the next item's first QK^T is issued in the epilogue")
-        # --- phase A of row j (tile n) and phase B of row j-1 (or of row ROWS-1 of tile n-1 when j == 0), in either order
+            w(
+                f"{indent}    s_nx = warpgroup_mma_init(pd)          # placeholder token; the next item's first QK^T "
+                "is issued in the epilogue"
+            )
         jb = j - 1 if j >= 1 else rows - 1
         vst = "st" if j >= 1 else "stp"
         mrow = f"mrow{j}" if use_mask == "True" else "mask_b"
         kvok = "kv_ok" if use_mask == "True" else "offs_n"
-        line_a = (f"acc{j}, m{j}, l{j}, t_new, nml_new = _phase_a(acc{j}, m{j}, l{j}, s_cu, b32, {mrow}, m_lo, offs_n, {kvok}, qk_scale, "
-                  f"USE_MASK={use_mask}, O_L=O_L)")
-        lines_b = [f"acc{jb}, l{jb}, p16n, pd = _phase_b(acc{jb}, l{jb}, t_pv, nml_pv, v_smem.index({vst} * ROWS + {jb}), P_L=P_L)",
-                   f"p16a = p16b", f"p16b = p16n"]
+        line_a = (
+            f"acc{j}, m{j}, l{j}, t_new, nml_new = _phase_a(acc{j}, m{j}, l{j}, s_cu, b32, {mrow}, m_lo, offs_n, "
+            f"{kvok}, qk_scale, USE_MASK={use_mask}, O_L=O_L)"
+        )
+        lines_b = [
+            (
+                f"acc{jb}, l{jb}, p16n, pd = _phase_b(acc{jb}, l{jb}, t_pv, nml_pv, "
+                f"v_smem.index({vst} * ROWS + {jb}), P_L=P_L)"
+            ),
+            f"p16a = p16b",
+            f"p16b = p16n",
+        ]
 
         def emit_b(ind):
-            # PINGPONG: the two consumer warpgroups take turns on the MUFU-heavy phase B (token passing through two
-            # mbarriers), so one warpgroup's exponentials overlap the other's FMA-pipe phase A (FA3-style ping-pong)
+            # With PINGPONG, the consumer warpgroups take turns on phase B in an FA3-style ping-pong.
             w(f"{ind}if PINGPONG:")
             w(f"{ind}    mbarrier.wait(tok_mine, tph)")
             if j == 0:
@@ -322,6 +339,7 @@ def gen_body(rows: int, indent: str, use_mask: str = "False", persistent: bool =
             w(f"{ind}if PINGPONG:")
             w(f"{ind}    mbarrier.arrive(tok_other, count=1)")
             w(f"{ind}    tph = tph ^ 1")
+
         w(f"{indent}if SWAP:")
         emit_b(indent + "    ")
         w(f"{indent}    {line_a}")
@@ -330,17 +348,13 @@ def gen_body(rows: int, indent: str, use_mask: str = "False", persistent: bool =
         emit_b(indent + "    ")
         w(f"{indent}t_pv = t_new")
         w(f"{indent}nml_pv = nml_new")
-    # the last row's PV is issued in the next iteration (or the epilogue): carry its rescaled accumulator as a token so the
-    # loop-carried type is stable
-    w(f"{indent}acc{rows-1} = warpgroup_mma_init(acc{rows-1})")
+    # Wrap the last row's accumulator so its type stays the same across loop iterations.
+    w(f"{indent}acc{rows - 1} = warpgroup_mma_init(acc{rows - 1})")
     return "\n".join(o)
 
 
 def gen_body_masked(rows: int, indent: str) -> str:
-    """One key tile with the per-key select, rows processed one after another with synchronous waits (few live registers, so
-    the kernel variant that contains it does not spill in its mask-free loop); it keeps the pipelined body's invariants: on
-    entry s_nx holds the QK^T of row 0 of this tile and phase B of row ROWS-1 of the previous tile is pending in t_pv/nml_pv;
-    on exit the same holds for the next tile."""
+    """Generate the loop body for one masked key tile, one row at a time."""
     R = range(rows)
     o = []
     w = o.append
@@ -350,7 +364,10 @@ def gen_body_masked(rows: int, indent: str) -> str:
     w(f"{indent}p16a = _keep(p16a)")
     w(f"{indent}p16b = _keep(p16b)")
     w(f"{indent}if n > 0:")
-    w(f"{indent}    acc{rows-1}, l{rows-1}, p16n, pd = _phase_b(acc{rows-1}, l{rows-1}, t_pv, nml_pv, v_smem.index(stp * ROWS + {rows-1}), P_L=P_L)")
+    w(
+        f"{indent}    acc{rows - 1}, l{rows - 1}, p16n, pd = _phase_b(acc{rows - 1}, l{rows - 1}, t_pv, nml_pv, "
+        f"v_smem.index(stp * ROWS + {rows - 1}), P_L=P_L)"
+    )
     w(f"{indent}    p16a = p16b")
     w(f"{indent}    p16b = p16n")
     w(f"{indent}    p16b = _keep(p16b)")
@@ -360,11 +377,20 @@ def gen_body_masked(rows: int, indent: str) -> str:
     for j in R:
         w(f"{indent}mrow{j} = mask_b + i{j} * smi")
         if j > 0:
-            w(f"{indent}s_cu = warpgroup_mma(qs{j}, k_smem.index(st * ROWS + {j}).permute((1, 0)), pd, use_acc=False, is_async=True)")
+            w(
+                f"{indent}s_cu = warpgroup_mma(qs{j}, k_smem.index(st * ROWS + {j}).permute((1, 0)), pd, "
+                "use_acc=False, is_async=True)"
+            )
             w(f"{indent}s_cu, acc{j} = warpgroup_mma_wait(num_outstanding=0, deps=[s_cu, acc{j}])")
-        w(f"{indent}acc{j}, m{j}, l{j}, t_new, nml_new = _phase_a(acc{j}, m{j}, l{j}, s_cu, b32, mrow{j}, m_lo, offs_n, kv_ok, qk_scale, USE_MASK=True, O_L=O_L)")
+        w(
+            f"{indent}acc{j}, m{j}, l{j}, t_new, nml_new = _phase_a(acc{j}, m{j}, l{j}, s_cu, b32, mrow{j}, m_lo, "
+            "offs_n, kv_ok, qk_scale, USE_MASK=True, O_L=O_L)"
+        )
         if j + 1 < rows:
-            w(f"{indent}acc{j}, l{j}, p16n, pd = _phase_b(acc{j}, l{j}, t_new, nml_new, v_smem.index(st * ROWS + {j}), P_L=P_L)")
+            w(
+                f"{indent}acc{j}, l{j}, p16n, pd = _phase_b(acc{j}, l{j}, t_new, nml_new, "
+                f"v_smem.index(st * ROWS + {j}), P_L=P_L)"
+            )
             w(f"{indent}p16a = p16b")
             w(f"{indent}p16b = p16n")
         else:
@@ -378,28 +404,38 @@ def gen_body_masked(rows: int, indent: str) -> str:
 
 
 def gen_epilogue(rows: int, indent: str = "    ", persistent: bool = False) -> list:
-    """After the tile loop: phase B of the last row, drain, normalise, store (rows past N_ROWS are not stored).  persistent (k12):
-    after the last PV, the first QK^T of the NEXT item is issued (its Q buffer and first ring stage awaited) and left in flight
-    through the drain and the stores, so the tensor core latency and the epilogue overlap across items."""
+    """Generate the epilogue that drains the pipeline and stores the normalized output."""
     R = range(rows)
     ep = []
-    ep.append(f"{indent}# phase B of the last row of the last tile (stage of tile n_tiles-1 = the one before `st` after the final rotation)")
+    ep.append(
+        f"{indent}# phase B of the last row of the last tile (stage of tile n_tiles-1 = the one before `st` "
+        "after the final rotation)"
+    )
     ep.append(f"{indent}if STAGES == 2:")
     ep.append(f"{indent}    stl = st ^ 1")
     ep.append(f"{indent}else:")
     ep.append(f"{indent}    stl = (st + STAGES - 1) % STAGES")
     ep.append(f"{indent}if PINGPONG:")
     ep.append(f"{indent}    mbarrier.wait(tok_mine, tph)")
-    ep.append(f"{indent}acc{rows-1}, l{rows-1}, p16n, pd = _phase_b(acc{rows-1}, l{rows-1}, t_pv, nml_pv, v_smem.index(stl * ROWS + {rows-1}), P_L=P_L)")
+    ep.append(
+        f"{indent}acc{rows - 1}, l{rows - 1}, p16n, pd = _phase_b(acc{rows - 1}, l{rows - 1}, t_pv, nml_pv, "
+        f"v_smem.index(stl * ROWS + {rows - 1}), P_L=P_L)"
+    )
     ep.append(f"{indent}if PINGPONG:")
     ep.append(f"{indent}    mbarrier.arrive(tok_other, count=1)")
     deps = ", ".join(f"acc{r}" for r in R)
     if persistent:
-        ep.append(f"{indent}# first QK^T of the next item (Q buffer qb^1, ring stage st); a harmless dummy for the last item (drained after the loop)")
+        ep.append(
+            f"{indent}# first QK^T of the next item (Q buffer qb^1, ring stage st); a harmless dummy for the last "
+            "item (drained after the loop)"
+        )
         ep.append(f"{indent}qbn = qb ^ 1")
         ep.append(f"{indent}mbarrier.wait(q_ready.index(qbn), ((it + 1) // 2) & 1, pred=has_next)")
         ep.append(f"{indent}mbarrier.wait(ready.index(st), ph, pred=has_next)")
-        ep.append(f"{indent}s_nx = warpgroup_mma(q_smem.index(qbn * ROWS), k_smem.index(st * ROWS).permute((1, 0)), pd, use_acc=False, is_async=True)")
+        ep.append(
+            f"{indent}s_nx = warpgroup_mma(q_smem.index(qbn * ROWS), k_smem.index(st * ROWS).permute((1, 0)), pd, "
+            "use_acc=False, is_async=True)"
+        )
         ep.append(f"{indent}{deps}{',' if rows == 1 else ''} = warpgroup_mma_wait(num_outstanding=1, deps=[{deps}])")
     else:
         ep.append(f"{indent}{deps}, s_nx = warpgroup_mma_wait(num_outstanding=0, deps=[{deps}, s_nx])")
@@ -418,7 +454,7 @@ def gen_epilogue(rows: int, indent: str = "    ", persistent: bool = False) -> l
     return ep
 
 
-# the part of the generated source shared with k12: imports, constants, _keep, _phase_a, _phase_b
+# Kernel source up to `_producer`, reused by k12.
 SRC_COMMON = _SRC[: _SRC.index("@gluon.jit\ndef _producer(")]
 
 
@@ -426,13 +462,11 @@ def _render(rows: int, fp16: bool = False) -> str:
     R = range(rows)
     src = _SRC.replace("ROWS_LIT", str(rows))
     src = src.replace("XARGS", ", ".join(f"x{r}" for r in R)).replace("IARGS", ", ".join(f"i{r}" for r in R))
-    # producer loads
     pl = []
     for r in R:
         pl.append(f"        tma.async_copy_global_to_shared(k_desc, [x{r} + n0, 0], rb, k_smem.index(st * ROWS + {r}))")
         pl.append(f"        tma.async_copy_global_to_shared(v_desc, [x{r} + n0, 0], rb, v_smem.index(st * ROWS + {r}))")
     src = src.replace("PRODUCER_LOADS", "\n".join(pl))
-    # consumer init
     ci = []
     for r in R:
         ci.append(f"    if SPLIT:")
@@ -453,8 +487,11 @@ def _render(rows: int, fp16: bool = False) -> str:
     for r in R:
         fr.append(f"    i{r} = i{r}.to(gl.int64)")
     src = src.replace("FWD_ROWS", "\n".join(fr))
-    # per-row key-tile info (host-computed): [n_tiles needed, first tile needing the select]; the CTA takes max / min over its rows
-    fl = ["        rib = RowInfo + b.to(gl.int64) * srb", "        nt = gl.load(rib + i0 * sri)", "        ns = gl.load(rib + i0 * sri + 1)"]
+    fl = [
+        "        rib = RowInfo + b.to(gl.int64) * srb",
+        "        nt = gl.load(rib + i0 * sri)",
+        "        ns = gl.load(rib + i0 * sri + 1)",
+    ]
     for r in R:
         if r == 0:
             continue
@@ -465,7 +502,9 @@ def _render(rows: int, fp16: bool = False) -> str:
     src = src.replace("FWD_ROWINFO", "\n".join(fl))
     ql = []
     for r in R:
-        ql.append(f"    tma.async_copy_global_to_shared(q_desc, [(x{r} // SEQ_K) * SEQ_Q + q0, 0], q_bar, q_smem.index({r}))")
+        ql.append(
+            f"    tma.async_copy_global_to_shared(q_desc, [(x{r} // SEQ_K) * SEQ_Q + q0, 0], q_bar, q_smem.index({r}))"
+        )
     src = src.replace("FWD_QLOADS", "\n".join(ql))
     src = src.replace("MSEL_LIT", "-32768.0" if fp16 else "-1.0e9")
     return src
@@ -479,9 +518,6 @@ def kernel_for(rows: int, fp16: bool = False):
     if mod is None:
         src = _render(rows, fp16)
         tag = hashlib.sha1(src.encode()).hexdigest()[:10]
-        # the generated module: <this dir>/_gen/<name> on a writable install (unchanged); under a
-        # read-only tree _gen_file writes it under the kit's JIT root, else the temp dir; a file of
-        # that name already there is compared with src, never imported: _gen_exec runs src itself
         path = _gen_file(
             f"k11_rows{rows}_{tag}.py",
             src,
@@ -499,18 +535,24 @@ DEFAULT_CONFIG = dict(ROWS=3, BLOCK_N=64, STAGES=3, REGS_CONS=232, maxnreg=168, 
 INFO: Dict = {}
 
 
-def _ensure_dims(t, n):
-    while t.dim() < n:
-        t = t.unsqueeze(0)
-    return t
+def _five_axes(t):
+    if t.dim() >= 5:
+        return t
+    return _five_axes(t[None])  # Put back a leading axis of size 1 that the caller left out.
 
 
 @triton.jit
-def _stage_bias(Bias, Out, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, SKt, msent,
-                FOLD_MASK: tl.constexpr, PQ: tl.constexpr, PK: tl.constexpr):
-    """Out[b,0,h,q,k] (16-bit, contiguous, SKt = keys padded to the key tile) = bias[b,0,h,q,k] for k < SK -- with the mask
-    sentinel -1e9 where no pair row of batch element b keeps key k (OrPat[b, k] == 0) when FOLD_MASK -- and -inf for the padded
-    keys k >= SK (below the sentinel: p == 0 there even for a fully-masked row)."""
+def _stage_bias(
+    Bias, Out, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, SKt, msent,
+    FOLD_MASK: tl.constexpr,
+    PQ: tl.constexpr,
+    PK: tl.constexpr,
+):
+    """Copy bias into 16-bit tiles, padding keys to SKt with -inf.
+
+    With FOLD_MASK, keys masked in every pair row get the finite value `msent`. Padding stays -inf
+    so it gets zero weight even in fully masked rows.
+    """
     pid_q = tl.program_id(0)
     pid_bh = tl.program_id(1)
     b = pid_bh // H
@@ -531,22 +573,18 @@ def _stage_bias(Bias, Out, OrPat, sbb, sbh, sbq, sbk, H, SQ, SK, SKt, msent,
 
 
 def _mask_level(dtype) -> float:
-    """The logit level written for masked keys (bias-tile fold and per-key select): -1e9 for bf16 tiles (its fp32 spacing absorbs
-    scale*q.k, so a batch element that keeps nothing is the uniform average); fp16 tiles cannot hold it (nor may the base-2
-    softmax's FFMA rounding at |m| ~ 1e9 overflow fp16 P), so fp16 uses -32768: masked keys still weigh exactly 0 next to any kept
-    key, rows that keep nothing stay finite and deterministic (uniform where the select applies, softmax(scale*q.k) where only
-    the fold does -- documented)."""
+    """Return the logit for masked keys, using -32768 for fp16, which cannot hold -1e9."""
     return -32768.0 if dtype == torch.float16 else -1.0e9
 
 
 def _tma_view(x):
-    """A 5-D [B,N,H,S,D] tensor or strided view -> (x, base2d, (RB, RI, RH, CB, CI, CH)): element (b,i,h,s,d) ==
-    base2d[b*RB + i*RI + h*RH + s, b*CB + i*CI + h*CH + d] with base2d a plain 2-D [rows, W] tensor over the same storage (what a
-    rank-2 TMA descriptor addresses; W = the stride of the S dim), or None when the strides cannot be expressed that way (then the
-    caller copies, a named fallback).  Each outer dim is either a whole number of rows (stride % W == 0) or a 16-byte aligned column
-    offset inside a row (stride < W).  Covers contiguous [B,N,H,S,D], the engines' permuted views of a [.., S, H*D] (or wider,
-    fused) projection output (heads = column blocks), and column-attention views x.transpose(1, 3) of either (pair rows = column
-    blocks) -- all without a copy."""
+    """View a strided [B, N, H, S, D] tensor as a 2-D tensor for TMA, without copying.
+
+    Returns (x, base2d, (RB, RI, RH, CB, CI, CH)), or None if the strides don't allow it. Element
+    (b, i, h, s, d) is at:
+
+        base2d[b*RB + i*RI + h*RH + s, b*CB + i*CI + h*CH + d]
+    """
     B, N, H, S, D = x.shape
     sB, sN, sH, sS, sD = x.stride()
     if sD != 1 or sS < D or sS % 8 != 0 or x.data_ptr() % 16 != 0:
@@ -555,49 +593,80 @@ def _tma_view(x):
     rows, cols, col_extent = [], [], D
     for st, n in ((sB, B), (sN, N), (sH, H)):
         if n == 1 or st == 0:
-            rows.append(0); cols.append(0)
+            rows.append(0)
+            cols.append(0)
         elif st % W == 0:
-            rows.append(st // W); cols.append(0)
+            rows.append(st // W)
+            cols.append(0)
         elif 0 < st < W and st % 8 == 0:
-            rows.append(0); cols.append(st); col_extent += (n - 1) * st
+            rows.append(0)
+            cols.append(st)
+            col_extent += (n - 1) * st
         else:
             return None
     if col_extent > W:
         return None
     n_rows = (B - 1) * rows[0] + (N - 1) * rows[1] + (H - 1) * rows[2] + S
-    if n_rows >= 2 ** 31 or W >= 2 ** 31:
+    if n_rows >= 2**31 or W >= 2**31:
         return None
     avail = x.untyped_storage().nbytes() // x.element_size() - x.storage_offset()
-    if n_rows * W > avail:                              # the 2-D view must lie inside x's storage
+    if n_rows * W > avail:  # The 2-D view must lie inside x's storage.
         return None
     base = torch.as_strided(x, (n_rows, W), (W, 1))
     return x, base, (rows[0], rows[1], rows[2], cols[0], cols[1], cols[2])
 
 
+def _misfit_text(q, k, v, bias, mask):
+    """Say which tensor to change, going by the size that most of the tensors have on each axis."""
+    table = (
+        ("q", q, "batch, row, head, query, channel"),
+        ("k", k, "batch, row, head, key, channel"),
+        ("v", v, "batch, row, head, key, channel"),
+        ("bias", bias, "batch, 1, head, query, key"),
+        ("mask", mask, "batch, row, 1, 1, key"),
+    )
+    given = [(name, t.shape, axes) for name, t, axes in table if t is not None]
+    seen = {}
+    for _, shape, axes in given:
+        batch = shape[:-4].numel()  # Extra leading axes belong in the batch.
+        for axis, size in zip(axes.split(", "), (batch, *shape[-4:])):
+            seen.setdefault(axis, []).append(1 if axis == "1" else size)
+    for name, shape, axes in given:
+        wanted = tuple(max(seen[axis], key=seen[axis].count) for axis in axes.split(", "))
+        if shape != wanted:
+            return f"change the shape of {name} from {tuple(shape)} to {wanted}: its axes are ({axes})"
+
+
+def _axis_sizes(q, k, v, bias, mask):
+    """Return the batch, row, head, query, key and channel sizes, or raise if the tensors disagree on them."""
+    q_shape, k_shape = q.shape, k.shape
+    if len(q_shape) > 5:
+        raise ValueError(f"too many axes; {_misfit_text(q, k, v, bias, mask)}")
+    B, N, H, SQ, D = q_shape
+    SK = k_shape[3]
+    if (
+        k_shape == v.shape == (B, N, H, SK, D)
+        and bias.shape == (B, 1, H, SQ, SK)
+        and (mask is None or mask.shape == (B, N, 1, 1, SK))
+    ):
+        return B, N, H, SQ, SK, D
+    raise Unsupported(_misfit_text(q, k, v, bias, mask))
+
+
 def prepare(q, k, v, bias, mask, scale, bn: int, need_square: bool, dims=(16, 32, 64, 128), need_dense: bool = False):
-    """Argument checks + device-side staging shared by k11 / k12: contiguous q/k/v, the 16-bit bias tile buffer [B,1,H,S_q,SKt]
-    (key columns padded to the key tile with -inf; the batch OR pattern of kept keys folded in as -1e9 when a mask is given), the
-    per-row key-tile table (masking.mask_tables) and the strides the kernels take.  No host synchronisation."""
-    q = _ensure_dims(q, 5); k = _ensure_dims(k, 5); v = _ensure_dims(v, 5); bias = _ensure_dims(bias, 5)
-    if mask is not None:
-        mask = _ensure_dims(mask, 5)
-        if mask.dtype != torch.bool:
-            mask = mask.to(torch.bool)
-    B, N, H, SQ, D = q.shape
-    SK = k.shape[3]
-    if k.shape != (B, N, H, SK, D) or v.shape != (B, N, H, SK, D):
-        raise Unsupported(f"unsupported shape: k/v must be (B,N,H,S_kv,D); got {tuple(k.shape)} / {tuple(v.shape)}")
-    if bias.shape != (B, 1, H, SQ, SK):
-        raise Unsupported(f"unsupported shape: bias must be (B,1,H,S_q,S_kv); got {tuple(bias.shape)}")
-    if mask is not None and mask.shape != (B, N, 1, 1, SK):
-        raise Unsupported(f"unsupported shape: mask must be (B,N,1,1,S_kv); got {tuple(mask.shape)}")
+    """Check arguments and stage q, k, v, bias tiles and mask tables."""
+    q, k, v, bias = _five_axes(q), _five_axes(k), _five_axes(v), _five_axes(bias)
+    mask = None if mask is None else _five_axes(mask)
+    B, N, H, SQ, SK, D = _axis_sizes(q, k, v, bias, mask)
+    if mask is not None and mask.dtype != torch.bool:
+        mask = mask.to(torch.bool)
     if q.dtype not in (torch.bfloat16, torch.float16) or k.dtype != q.dtype or v.dtype != q.dtype:
         raise Unsupported(f"unsupported dtype {q.dtype}/{k.dtype}/{v.dtype}: q/k/v must all be bf16 or fp16")
     if D not in dims:
         raise Unsupported(f"unsupported head_dim {D} (supported: {dims})")
     if need_square and SQ != SK:
         raise Unsupported(f"unsupported S_q != S_kv ({SQ} vs {SK}): pair representations are square")
-    if B * N * H * max(SQ, SK) + 256 >= 2 ** 31:
+    if B * N * H * max(SQ, SK) + 256 >= 2**31:
         raise Unsupported("unsupported size: B*N*H*S exceeds the int32 TMA coordinate range")
     if scale is None:
         scale = 1.0 / math.sqrt(D)
@@ -607,7 +676,8 @@ def prepare(q, k, v, bias, mask, scale, bn: int, need_square: bool, dims=(16, 32
         tv = None if need_dense else _tma_view(t)
         if tv is None:
             if not t.is_contiguous():
-                t = t.contiguous(); info[f"{nm}_copied"] = True      # named fallback: strides TMA cannot express (or a k11 call)
+                t = t.contiguous()
+                info[f"{nm}_copied"] = True
             tv = _tma_view(t)
         views[nm] = tv
     q, k, v = views["q"][0], views["k"][0], views["v"][0]
@@ -617,9 +687,13 @@ def prepare(q, k, v, bias, mask, scale, bn: int, need_square: bool, dims=(16, 32
         mask_u8 = mask.view(torch.uint8)
         if mask_u8.stride(-1) != 1:
             mask_u8 = mask_u8.contiguous()
-        orpat, rowinfo, n_all = mask_tables(mask_u8.view(B, N, SK) if mask_u8.is_contiguous() else mask_u8[:, :, 0, 0, :], bn)
-        info["mask_census"] = lambda: census(rowinfo, n_all)   # on demand: (rows equal to the OR pattern = mask-free, rows with per-key select)
-        m = dict(mask=mask_u8, smb=mask_u8.stride(0), smi=mask_u8.stride(1), rowinfo=rowinfo, srb=N * 2, sri=2, has_mask=True)
+        orpat, rowinfo, n_all = mask_tables(
+            mask_u8.view(B, N, SK) if mask_u8.is_contiguous() else mask_u8[:, :, 0, 0, :], bn
+        )
+        info["mask_census"] = lambda: census(rowinfo, n_all)
+        m = dict(
+            mask=mask_u8, smb=mask_u8.stride(0), smi=mask_u8.stride(1), rowinfo=rowinfo, srb=N * 2, sri=2, has_mask=True
+        )
     else:
         orpat = None
         m = dict(mask=None, smb=0, smi=0, rowinfo=None, srb=0, sri=0, has_mask=False)
@@ -628,13 +702,38 @@ def prepare(q, k, v, bias, mask, scale, bn: int, need_square: bool, dims=(16, 32
     else:
         bias16_t = torch.empty((B, 1, H, SQ, SKt), dtype=q.dtype, device=dev)
         PQ, PK = 32, 128
-        launch(_LAUNCHES, _stage_bias, (triton.cdiv(SQ, PQ), B * H), (
-            bias, bias16_t, orpat if mask is not None else bias,
-            bias.stride(0), bias.stride(2), bias.stride(3), bias.stride(4), H, SQ, SK, SKt, _mask_level(q.dtype)),
-            dict(FOLD_MASK=mask is not None, PQ=PQ, PK=PK), num_warps=4)
-        info["bias_staged"] = ("16-bit tiles" if bias.dtype == q.dtype else f"{bias.dtype} -> {q.dtype} tiles (lossy unless representable)") + \
-                              ("; batch OR-mask folded" if mask is not None else "")
-    return dict(q=q, k=k, v=v, views=views, bias16=bias16_t, B=B, N=N, H=H, SQ=SQ, SK=SK, SKt=SKt, D=D, scale=float(scale), dev=dev, info=info, **m)
+        launch(
+            _LAUNCHES,
+            _stage_bias,
+            (triton.cdiv(SQ, PQ), B * H),
+            (
+                bias, bias16_t, orpat if mask is not None else bias,
+                bias.stride(0), bias.stride(2), bias.stride(3), bias.stride(4), H, SQ, SK, SKt, _mask_level(q.dtype),
+            ),
+            dict(FOLD_MASK=mask is not None, PQ=PQ, PK=PK),
+            num_warps=4,
+        )
+        info["bias_staged"] = (
+            "16-bit tiles" if bias.dtype == q.dtype else f"{bias.dtype} -> {q.dtype} tiles (lossy unless representable)"
+        ) + ("; batch OR-mask folded" if mask is not None else "")
+    return dict(
+        q=q,
+        k=k,
+        v=v,
+        views=views,
+        bias16=bias16_t,
+        B=B,
+        N=N,
+        H=H,
+        SQ=SQ,
+        SK=SK,
+        SKt=SKt,
+        D=D,
+        scale=float(scale),
+        dev=dev,
+        info=info,
+        **m,
+    )
 
 
 _LAYOUTS: Dict = {}
@@ -642,11 +741,12 @@ _LAUNCHES: Dict = {}
 
 
 def _nvmma_layout(r, c, dtype):
-    """gl.NVMMASharedLayout.get_default_for([r, c], dtype), cached (its construction costs ~15 us)."""
+    """Return a cached default NVMMA shared layout for an [r, c] tile."""
     key = (r, c, dtype)
     lay = _LAYOUTS.get(key)
     if lay is None:
         from triton.experimental.gluon import language as gl
+
         gdt = gl.bfloat16 if dtype == torch.bfloat16 else gl.float16
         lay = gl.NVMMASharedLayout.get_default_for([r, c], gdt)
         _LAYOUTS[key] = lay
@@ -654,10 +754,10 @@ def _nvmma_layout(r, c, dtype):
 
 
 def _descriptors(P, bn):
-    """TMA descriptors on the tensors AS GIVEN (rank-2 views, see _tma_view) + the integer coordinate terms the kernels use:
-    row(b, i, h, s) = b*RB + i*RI + h*RH + s, col(b, i, h) = b*CB + i*CI + h*CH per tensor (keys 'q', 'k', 'v')."""
+    """Build TMA descriptors for q, k, v and the bias tiles, plus the 2-D view strides of q, k and v."""
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+
     B, N, H, SQ, SK, SKt, D = P["B"], P["N"], P["H"], P["SQ"], P["SK"], P["SKt"], P["D"]
     dt = P["q"].dtype
     BM = 128
@@ -667,11 +767,13 @@ def _descriptors(P, bn):
     coords = {}
     for nm, tv in (("q", qv), ("k", kv_), ("v", vv)):
         coords[nm] = tuple(int(c) for c in tv[2])
-    return (TensorDescriptor.from_tensor(qv[1], [BM, D], _nvmma_layout(BM, D, dt)),
-            TensorDescriptor.from_tensor(kv_[1], [bn, D], kv_layout),
-            TensorDescriptor.from_tensor(vv[1], [bn, D], kv_layout),
-            TensorDescriptor.from_tensor(b2, [BM, bn], _nvmma_layout(BM, bn, dt)),
-            coords)
+    return (
+        TensorDescriptor.from_tensor(qv[1], [BM, D], _nvmma_layout(BM, D, dt)),
+        TensorDescriptor.from_tensor(kv_[1], [bn, D], kv_layout),
+        TensorDescriptor.from_tensor(vv[1], [bn, D], kv_layout),
+        TensorDescriptor.from_tensor(b2, [BM, bn], _nvmma_layout(BM, bn, dt)),
+        coords,
+    )
 
 
 def triattn_k11(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] = None, out_dtype=None):
@@ -680,7 +782,9 @@ def triattn_k11(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
         cfg.update(config)
     rows, bn, stages = int(cfg["ROWS"]), int(cfg["BLOCK_N"]), int(cfg["STAGES"])
     if rows < 2 or (rows <= 3 and stages < 3) or stages < 2:
-        raise ValueError("k11 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)")
+        raise ValueError(
+            "k11 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)"
+        )
     P = prepare(q, k, v, bias, mask, scale, bn, need_square=True, dims=(16, 32), need_dense=True)
     B, N, H, SQ, SK, D = P["B"], P["N"], P["H"], P["SQ"], P["SK"], P["D"]
     out = torch.empty((B, N, H, SQ, D), dtype=out_dtype or P["q"].dtype, device=P["dev"])
@@ -690,24 +794,39 @@ def triattn_k11(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
     dummy = out
     grid = (triton.cdiv(SQ, 128), triton.cdiv(N, rows), B * H)
     kern = kernel_for(rows, P["q"].dtype == torch.float16)
-    ck = kern[grid](q_desc, k_desc, v_desc, b_desc, out, P["mask"] if P["has_mask"] else dummy, P["rowinfo"] if P["has_mask"] else dummy,
-               out.stride(0), out.stride(1), out.stride(2), out.stride(3), P["smb"], P["smi"], P["srb"], P["sri"],
-               N, SQ, SK, H, P["scale"],
-               BLOCK_N=bn, HEAD_DIM=D, STAGES=stages, HAS_MASK=P["has_mask"],
-               REGS_CONS=int(cfg["REGS_CONS"]), PREFETCH=int(cfg["PREFETCH"]), SPLIT=int(cfg["SPLIT"]), SWAP=int(cfg["SWAP"]),
-               PINGPONG=int(cfg["PINGPONG"]) if int(cfg["SPLIT"]) else 0,
-               VAR_TILES=P["has_mask"], num_warps=4, maxnreg=int(cfg["maxnreg"]))
-    INFO.clear(); INFO.update(P["info"])
+    ck = kern[grid](
+        q_desc, k_desc, v_desc, b_desc, out, P["mask"] if P["has_mask"] else dummy,
+        P["rowinfo"] if P["has_mask"] else dummy, out.stride(0), out.stride(1), out.stride(2), out.stride(3), P["smb"],
+        P["smi"], P["srb"], P["sri"], N, SQ, SK, H, P["scale"],
+        BLOCK_N=bn,
+        HEAD_DIM=D,
+        STAGES=stages,
+        HAS_MASK=P["has_mask"],
+        REGS_CONS=int(cfg["REGS_CONS"]),
+        PREFETCH=int(cfg["PREFETCH"]),
+        SPLIT=int(cfg["SPLIT"]),
+        SWAP=int(cfg["SWAP"]),
+        PINGPONG=int(cfg["PINGPONG"]) if int(cfg["SPLIT"]) else 0,
+        VAR_TILES=P["has_mask"],
+        num_warps=4,
+        maxnreg=int(cfg["maxnreg"]),
+    )
+    INFO.clear()
+    INFO.update(P["info"])
     if ck is not None:
-        INFO["kernel"] = dict(n_regs=getattr(ck, "n_regs", None), n_spills=getattr(ck, "n_spills", None), shared=getattr(getattr(ck, "metadata", None), "shared", None))
+        INFO["kernel"] = dict(
+            n_regs=getattr(ck, "n_regs", None),
+            n_spills=getattr(ck, "n_spills", None),
+            shared=getattr(getattr(ck, "metadata", None), "shared", None),
+        )
     return out
 
 
 def _gen_dirs():
-    """Where a generated kernel module is written, in order: ``_GEN_DIR`` (<this directory>/_gen — a writable install: unchanged); under a
-    read-only tree (a container image's file system, a shared read-only checkout) the kit's JIT root
-    ``<MODEL_OPT_JIT_ROOT>[/<MODEL_OPT_STACK_KEY>]/opt_core_gen/triattn_pkg/triton/triattn/_gen``, then ``<tempdir>/opt_core_gen-uid<uid>/triattn_pkg/triton/triattn/_gen``.  The generated
-    source is byte-identical wherever it lands (the Triton cache keys on the source text, not the path)."""
+    """Return candidate directories for generated kernel modules, in order of preference.
+
+    The fallbacks under MODEL_OPT_JIT_ROOT and the temp directory are for read-only installs.
+    """
     rel = os.path.join("triattn_pkg", "triton", "triattn", "_gen")
     dirs = [_GEN_DIR]
     root = os.environ.get("MODEL_OPT_JIT_ROOT")
@@ -715,15 +834,16 @@ def _gen_dirs():
         key = os.environ.get("MODEL_OPT_STACK_KEY")
         dirs.append(os.path.join(root, key, "opt_core_gen", rel) if key else os.path.join(root, "opt_core_gen", rel))
     import tempfile
+
     dirs.append(os.path.join(tempfile.gettempdir(), "opt_core_gen-uid%d" % os.getuid(), rel))
     return dirs
 
 
 def _gen_file(fname: str, src: str) -> str:
-    """The generated module's path: the first directory of ``_gen_dirs()`` that may hold generated source (``_gen_why_not``) and that holds
-    ``src`` under ``fname`` byte for byte when this returns.  A file already there is compared with ``src``: equal bytes are kept, anything
-    else is refused by name and replaced (atomically); a directory where it cannot be replaced is skipped as if absent.  The bytes on disk
-    are never imported -- ``kernel_for`` runs ``src`` itself (``_gen_exec``)."""
+    """Write src to fname in the first usable directory and return its path.
+
+    An existing file with different contents is replaced atomically. The file is never imported.
+    """
     data = src.encode()
     err = None
     for d in _gen_dirs():
@@ -740,11 +860,15 @@ def _gen_file(fname: str, src: str) -> str:
                 tmp = path + f".tmp{os.getpid()}"
                 if os.path.lexists(tmp):
                     os.unlink(tmp)
-                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:   # O_EXCL: never through a link left at that name
+                # O_EXCL avoids writing through a link left at this name.
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
                     f.write(data)
                 os.replace(tmp, path)
                 if found is False:
-                    _gen_say(f"file {path}", "its bytes were not the generated source; replaced by the generated source (nothing to fix)")
+                    _gen_say(
+                        f"file {path}",
+                        "its bytes were not the generated source; replaced by the generated source (nothing to fix)",
+                    )
             return path
         except OSError as e:
             err = e
@@ -752,26 +876,35 @@ def _gen_file(fname: str, src: str) -> str:
             if found is True:
                 return path
             if found is False:
-                _gen_say(f"file {path}", f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
-                                         "skipped as if absent, the next location serves; to use this location delete that file")
+                _gen_say(
+                    f"file {path}",
+                    f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
+                    "skipped as if absent, the next location serves; to use this location delete that file",
+                )
     raise err
 
 
 def _gen_why_not(d: str):
-    """Why directory ``d`` may not hold generated source, else None -- the cache directories' rule: group or others can write it, or its
-    owner is neither this user nor root (uid 0 accepts any owner: in a container the bound directories belong to the host user)."""
+    """Return why directory d can't hold generated source, or None.
+
+    As root, any owner is accepted, since container mounts belong to the host user.
+    """
     st = os.stat(d)
     if st.st_mode & 0o022:
         return f"group or others can write it (mode {st.st_mode & 0o7777:04o}; to use it: chmod go-w)"
     uid = os.getuid()
     if uid != 0 and st.st_uid not in (0, uid):
-        return f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it a directory of this user)"
+        return (
+            f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it "
+            "a directory of this user)"
+        )
     return None
 
 
 def _gen_found(path: str, data: bytes):
-    """What is at ``path``: None -- nothing; True -- a regular file (not a link) whose bytes are exactly ``data``; False -- anything else."""
+    """Return whether `path` is a regular file containing exactly `data`, or None if missing."""
     import stat
+
     try:
         mode = os.lstat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
@@ -791,7 +924,7 @@ _GEN_SAID = set()
 
 
 def _gen_say(what: str, why: str) -> None:
-    """One stderr line per refused directory or file, once per process."""
+    """Print one stderr line per rejected file or directory, once per process."""
     if what not in _GEN_SAID:
         _GEN_SAID.add(what)
         sys.stderr.write(f"[opt_core] GENERATED-SOURCE refused {what}: {why}\n")
@@ -799,9 +932,11 @@ def _gen_say(what: str, why: str) -> None:
 
 
 def _gen_exec(mod, src: str, path: str) -> None:
-    """Run the generated source in ``mod``.  The code object is compiled from ``src`` -- the text this process generated -- with ``path`` as
-    its file name: neither the bytes at ``path`` nor a cached .pyc beside it are read.  The line cache is primed with ``src`` first, so
-    inspect.getsourcelines (how the Triton JIT reads a kernel's text) returns it without reading ``path`` either."""
+    """Execute `src` in `mod` without reading the file at `path`.
+
+    The line cache is primed so that Triton can still get the kernel source.
+    """
     import linecache
+
     linecache.cache[path] = (len(src), None, src.splitlines(True), path)
     exec(compile(src, path, "exec", dont_inherit=True), mod.__dict__)

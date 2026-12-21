@@ -1,4 +1,4 @@
-// Per-head-dim instantiation table: inst_d<D>.cu each define `inst_d<D>` (compiled as separate translation units, in parallel).
+// Per-head-dim sm80 kernel instances, each defined in its own inst_d<D>.cu.
 #pragma once
 #include "launch_sm80.cuh"
 
@@ -6,9 +6,9 @@ namespace triattn_sm80 {
 struct GeoInfo { int R, RW, QG, STAGES, smem_hot, smem_safe; };
 struct Inst {
   int D;
-  GeoInfo big, small;      // large-S geometry; small-S geometry (64-query tiles), see small_max
-  int small_max, small_max_rows;   // small-S geometry when S_q <= small_max (any layout) or S_q <= small_max_rows (densely strided rows)
-  // variant: 0 = mask-free hot instantiation, 1 = general (row kinds / mask words), 2 = general + lse output; each followed by its SAFE pass
+  GeoInfo big, small;
+  int small_max, small_max_rows;  // S_q limits for the `small` geometry.
+  // Variant 0 is mask-free, 1 supports masks, 2 also writes LSE.
   cudaError_t (*run)(const Args&, int variant, bool small, cudaStream_t, const char** stage);
 };
 #define TS_GEOINFO(HOT) GeoInfo{HOT<DIM_, true, false>::R, HOT<DIM_, true, false>::RW, HOT<DIM_, true, false>::QG, HOT<DIM_, true, false>::STAGES, \

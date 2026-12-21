@@ -1,29 +1,7 @@
-// triattn_xla launcher: an XLA-FFI handler library that (a) launches PRE-COMPILED GPU kernels (cubins produced ahead of time by the
-// Triton compiler, shipped under ../bin/k2b/) through the CUDA driver API, and (b) forwards one typed call to the companion CUDA
-// library (../bin/cuda/, the sm_90a triangle-attention kernel, plain C ABI) -- both on XLA's own stream, with XLA-owned buffers.
+// XLA FFI handlers that launch precompiled cubins and external CUDA kernels on XLA's stream.
 //
-// Host-only C++: g++ + cuda.h (driver API) + the XLA FFI API headers that ship with jaxlib (xla/ffi/api/*.h, header-only).  The library
-// links libcuda only; it does not link jaxlib, libcudart or Python.  One build per XLA-FFI API version (the version is a property of the
-// jaxlib headers; see ../manifest.json "launcher" for the jaxlib lines each build serves).
-//
-// FFI targets (registered from Python with jax.ffi.register_ffi_target, api_version=1):
-//   triattn_xla_run       RemainingArgs / RemainingRets / string+int attributes naming the cubin (key + sha256 prefix), kernel, smem, warps, grid and the
-//                         parameter recipe: SELF-DESCRIBING -- the cubin is read from the package on first use in any process, nothing is registered per shape,
-//                         so executables restored from a persistent compilation cache run in a fresh process.
-//   triattn_xla_m1_fwd    RemainingArgs (q, k, v, bias[, mask]) / RemainingRets (out + scratch) / Attr<float>("scale"), Attr<int64>("flags"): the M1 library's forward
-//                         (row triattn_native), entry installed through txla_set_m1_entry().
-//   triattn_xla_sm80_fwd  (launcher 1.6) row cuda_80: the kernel family's sm_80 member (bin/cuda/sm_80/libtriattn_sm80_xla.so, C ABI triattn_sm80_abi.h).
-//   xla_cubin_call        (launcher 1.5) generic: a kernel from a cubin under a NAMED root, by-value struct parameters assembled from a field recipe with
-//                         CUtensorMap descriptors encoded at call time, grid optionally clamped to the multiprocessor count -- used by kernels/trimul_xla.
-//   xla_cublas_bgemm_nt   (launcher 1.5) X[c] = A[c].B[c]^T on bf16 planes at element offsets inside the call's buffers through the jaxlib-shipped cuBLAS
-//                         (strided-batched, fp32 compute, default tensor-op algorithm, caller workspace) on XLA's stream -- kernels/trimul_xla's contraction.
-//   triattn_xla_launch    (previous interface, kept for one version) Attr<int64>("spec"): launch a spec registered in THIS process through txla_register().
-//   triattn_xla_cuda_fwd  RemainingArgs (q, k, v, bias[, mask]) / RemainingRets (out + scratch [+ lse: flags bit 1]) / Attr<float>("scale"), Attr<int64>("flags"):
-//                         the CUDA library's forward, entry point installed through txla_set_cuda_entry().
-//
-// Derived from the cubin-launch prototype written in this repository for the JAX triangle-attention transfer study (same authorship,
-// same licence); changes: per-context module cache (several devices per process), the CUDA-library forward, launch-error text carrying
-// the spec label.
+// The library links only libcuda. `triattn_xla_run` reads its cubin from the package on first use,
+// so executables restored from a persistent compilation cache run in a fresh process.
 #include <cuda.h>
 
 #include <cmath>
@@ -44,17 +22,14 @@
 
 namespace ffi = xla::ffi;
 
-// ---------------------------------------------------------------------------------------------- portability of the built library
-// Built with a recent g++ but loaded by the libstdc++ of older images: the two symbols a GCC >= 11 / >= 13 build would otherwise import
-// from libstdc++ (GLIBCXX_3.4.29 / 3.4.32) are defined here, so the library asks libstdc++ for nothing newer than GLIBCXX_3.4.21 (GCC 5).
+// Define these libstdc++ symbols here so the library needs nothing newer than GLIBCXX_3.4.21.
 #include <ios>
 #include <cstdlib>
 namespace std {
 void ios_base_library_init() { static std::ios_base::Init keep; (void)keep; }
 void __throw_bad_array_new_length() { std::abort(); }
 }  // namespace std
-// The FFI headers' diagnostics default-construct a std::stringstream when decoding string attributes; GCC >= 9 headers call a constructor
-// symbol that only libstdc++ >= GLIBCXX_3.4.26 exports.  Instantiating it here keeps the floor at GLIBCXX_3.4.21.
+// The FFI headers need this constructor, which libstdc++ before GLIBCXX_3.4.26 does not export.
 #include <sstream>
 template std::basic_stringstream<char>::basic_stringstream();
 
@@ -67,26 +42,26 @@ struct Spec {
   int shared = 0, num_warps = 4;
   unsigned grid[3] = {1, 1, 1};
   std::vector<Param> params;
-  int n_trailing_null = 0;         // Triton >= 3.4 appends global_scratch (+ profile_scratch) pointer parameters; NULL when the kernel uses none
-  std::vector<CtxFn> loaded;       // one module per CUDA context (device) that launched this spec
+  int n_trailing_null = 0;  // Number of trailing scratch pointers that Triton >= 3.4 appends, passed as NULL.
+  std::vector<CtxFn> loaded;  // One loaded module per CUDA context.
   unsigned long long launches = 0;
 };
 std::mutex g_mu;
 std::vector<Spec*> g_specs;
 triattn_cuda_fwd_fn g_cuda_fwd = nullptr;
 triattn_m1_fwd_fn g_m1_fwd = nullptr;
-triattn_sm80_fwd_fn g_sm80_fwd = nullptr;            // libtriattn_sm80_xla.so entry (row cuda_80), installed at registration                // libtriattn_m1_xla.so entry (row triattn_native), installed at registration
-std::string g_root;                               // the package directory (…/kernels/triattn_xla): set once per process by txla_set_root() when the FFI targets are registered
-struct RunSpec {                                  // one parsed `triattn_xla_run` attribute set (self-describing launch: everything travels in the custom call)
+triattn_sm80_fwd_fn g_sm80_fwd = nullptr;
+std::string g_root;  // Package directory, set by txla_set_root() when the FFI targets are registered.
+struct RunSpec {  // Cached state for one distinct set of `triattn_xla_run` attributes.
   std::string key, kname, label, sha;
   int shared = 0, warps = 4, nnull = 0;
   std::vector<Param> params;
-  std::string cubin;                              // file bytes, read on first use in this process
+  std::string cubin;
   std::vector<CtxFn> loaded;
   unsigned long long launches = 0;
 };
-std::map<std::string, RunSpec*> g_run;            // parse cache: attribute tuple -> spec
-triattn_cuda_fwd_fn g_cuda_fwd_lse = nullptr;     // the lse library's entry (flags bit 1: rets carry an extra fp32 [B,N,H,S] log-sum-exp buffer)
+std::map<std::string, RunSpec*> g_run;
+triattn_cuda_fwd_fn g_cuda_fwd_lse = nullptr;  // Like `g_cuda_fwd`, but also writes the base-2 log-sum-exp.
 
 std::string cu_err(const char* what, CUresult r) {
   const char* s = nullptr; cuGetErrorString(r, &s);
@@ -95,7 +70,7 @@ std::string cu_err(const char* what, CUresult r) {
 }  // namespace
 
 extern "C" {
-// Register one launch spec; returns its id (>= 0) or -1.
+// Register one launch spec and return its id, or -1 on bad input.
 int txla_register(const char* cubin, size_t cubin_len, const char* name, const char* label, int shared, int num_warps, int gx, int gy, int gz,
                   int nparams, const int* kinds, const long long* ivals, const double* fvals, int n_trailing_null) {
   if (!cubin || !name || nparams < 0) return -1;
@@ -115,18 +90,16 @@ unsigned long long txla_launch_count(int id) {
 int txla_num_specs() { std::lock_guard<std::mutex> lk(g_mu); return static_cast<int>(g_specs.size()); }
 void txla_set_cuda_entry(void* fn) { std::lock_guard<std::mutex> lk(g_mu); g_cuda_fwd = reinterpret_cast<triattn_cuda_fwd_fn>(fn); }
 void txla_set_cuda_lse_entry(void* fn) { std::lock_guard<std::mutex> lk(g_mu); g_cuda_fwd_lse = reinterpret_cast<triattn_cuda_fwd_fn>(fn); }
-// The package directory: cubins are read from <root>/bin/k2b/<key>.cubin and the CUDA libraries from <root>/bin/cuda/sm_90a/ on first use in a
-// process -- the launch needs no per-process registration beyond the FFI targets themselves, so an XLA executable that was serialized by a
-// persistent compilation cache runs when it is loaded in a fresh process.
 void txla_set_sm80_entry(void* fn) { std::lock_guard<std::mutex> lk(g_mu); g_sm80_fwd = reinterpret_cast<triattn_sm80_fwd_fn>(fn); }
 void txla_set_m1_entry(void* fn) { std::lock_guard<std::mutex> lk(g_mu); g_m1_fwd = reinterpret_cast<triattn_m1_fwd_fn>(fn); }
-std::map<std::string, std::string> g_roots;            // named package roots for the generic cubin target (xla_cubin_call): root name -> directory
-void txla_set_cublas(void* create, void* set_stream, void* set_ws, void* bgemm, const char* origin);   // the cuBLAS entry points, resolved by the Python side (ctypes) from the library jaxlib ships
+std::map<std::string, std::string> g_roots;  // Package root directories for `xla_cubin_call`, keyed by name.
+void txla_set_cublas(void* create, void* set_stream, void* set_ws, void* bgemm, const char* origin);
 const char* txla_cublas_state(void);
 void txla_add_root(const char* name, const char* dir) { std::lock_guard<std::mutex> lk(g_mu); if (name && dir) g_roots[name] = dir; }
 void txla_set_root(const char* root) { std::lock_guard<std::mutex> lk(g_mu); g_root = root ? root : ""; }
 const char* txla_root() { return g_root.c_str(); }
-unsigned long long txla_run_launches(const char* key) {          // launches of every run spec whose cubin key matches (status / tests)
+// Total `triattn_xla_run` launches of the cubin named by `key`.
+unsigned long long txla_run_launches(const char* key) {
   std::lock_guard<std::mutex> lk(g_mu); unsigned long long n = 0;
   for (auto& kv : g_run) if (kv.second->key == key) n += kv.second->launches;
   return n;
@@ -143,7 +116,7 @@ const char* txla_ffi_api_version() {
 }
 }  // extern "C"
 
-// ------------------------------------------------------------------------------------------------------- cubin launch handler
+// Launch a spec registered in this process through txla_register().
 static ffi::Error LaunchImpl(CUstream stream, ffi::RemainingArgs args, ffi::RemainingRets rets, int64_t spec_id) {
   Spec* s = nullptr;
   CUfunction fn = nullptr;
@@ -156,7 +129,7 @@ static ffi::Error LaunchImpl(CUstream stream, ffi::RemainingArgs args, ffi::Rema
     CUresult rc = cuCtxGetCurrent(&ctx);
     if (rc != CUDA_SUCCESS || ctx == nullptr) return ffi::Error(ffi::ErrorCode::kInternal, cu_err("cuCtxGetCurrent", rc) + " (no current CUDA context) spec=" + s->label);
     for (const CtxFn& cf : s->loaded) if (cf.ctx == ctx) { fn = cf.fn; break; }
-    if (fn == nullptr) {          // first launch in this context: load the cubin
+    if (fn == nullptr) {  // First launch in this context: load the cubin.
       CtxFn cf; cf.ctx = ctx; cf.mod = nullptr; cf.fn = nullptr;
       rc = cuModuleLoadData(&cf.mod, s->cubin.data());
       if (rc != CUDA_SUCCESS) return ffi::Error(ffi::ErrorCode::kInternal, cu_err("cuModuleLoadData", rc) + " kernel=" + s->name + " spec=" + s->label);
@@ -207,15 +180,13 @@ static ffi::Error LaunchImpl(CUstream stream, ffi::RemainingArgs args, ffi::Rema
 XLA_FFI_DEFINE_HANDLER_SYMBOL(TriattnXlaLaunch, LaunchImpl,
                               ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>().RemainingArgs().RemainingRets().Attr<int64_t>("spec"));
 
-// ------------------------------------------------------------------------------------------- spec-free launch handler (triattn_xla_run)
-// Attributes (all in the custom call, so the serialized HLO describes the launch completely):
-//   key    "sm_90/k2b_fwd_bf16_d32_mask1_b161_s16"  -> <root>/bin/k2b/<key>.cubin        sha    first 16 hex digits of that file's sha256 at trace time
-//   kname  the kernel's entry name                      shared/warps/nnull  dynamic smem bytes / warps per block / trailing null pointer params
-//   gx gy gz  the grid                                  params  the kernel parameter recipe: comma-separated  bN (input N) | oN (output N) | i<int32>
-//   label  text for errors                                      | l<int64> | f<C99 hex float> | n (nullptr)
+// Attribute parsing for `triattn_xla_run`.
+//
+// The cubin is <root>/bin/k2b/<key>.cubin, and `sha` is the first 16 hex digits of its SHA-256 at
+// trace time.
 namespace {
 std::string hex_sha256_prefix16(const std::string& bytes);
-bool parse_int(std::string_view t, long long* v) {           // [-]digits
+bool parse_int(std::string_view t, long long* v) {  // Parse an optionally signed decimal integer.
   if (t.empty()) return false;
   size_t i = 0; bool neg = false; if (t[0] == '-') { neg = true; i = 1; } else if (t[0] == '+') i = 1;
   if (i >= t.size()) return false;
@@ -223,7 +194,8 @@ bool parse_int(std::string_view t, long long* v) {           // [-]digits
   *v = neg ? -x : x; return true;
 }
 int hexval(char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
-bool parse_hexfloat(std::string_view t, double* v) {      // Python float.hex(): [-]0x1.hhhhp[+-]d | [-]0x0.0p+0 | inf | -inf | nan  (exact)
+// Parse Python float.hex() output exactly, and also inf, -inf and nan.
+bool parse_hexfloat(std::string_view t, double* v) {
   if (t == "inf") { *v = HUGE_VAL; return true; } if (t == "-inf") { *v = -HUGE_VAL; return true; } if (t == "nan") { *v = NAN; return true; }
   size_t i = 0; bool neg = false; if (!t.empty() && t[0] == '-') { neg = true; i = 1; }
   if (t.size() < i + 3 || t[i] != '0' || (t[i + 1] != 'x' && t[i + 1] != 'X')) return false;
@@ -257,7 +229,8 @@ bool parse_params(std::string_view rec, std::vector<Param>* out, std::string* er
   }
   return true;
 }
-// Minimal SHA-256 (public-domain algorithm restated here; used once per cubin per process to compare with the trace-time digest).
+// Minimal SHA-256 (public-domain algorithm restated here), used to check a cubin against the hash
+// recorded at trace time.
 struct Sha256 { uint32_t h[8]; uint64_t len = 0; unsigned char buf[64]; size_t nbuf = 0; };
 inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 void sha256_block(Sha256& s, const unsigned char* p) {
@@ -293,7 +266,7 @@ static ffi::Error RunImpl(CUstream stream, ffi::RemainingArgs args, ffi::Remaini
     std::string ck; ck.reserve(key.size() + params.size() + kname.size() + 64);
     ck.append(key).append("|").append(sha).append("|").append(kname).append("|").append(std::to_string(shared)).append("|").append(std::to_string(warps)).append("|").append(std::to_string(nnull)).append("|").append(params);
     auto it = g_run.find(ck);
-    if (it == g_run.end()) {                       // first use of this launch in the process: parse the recipe, read + check the cubin
+    if (it == g_run.end()) {  // First use of this attribute set: parse `params`, then read and verify the cubin.
       if (g_root.empty()) return ffi::Error(ffi::ErrorCode::kFailedPrecondition, "triattn_xla_run: package root not set (the FFI targets are registered by importing opt_core.kernels.triattn_xla, which sets it)");
       auto* rs = new RunSpec(); rs->key.assign(key); rs->kname.assign(kname); rs->label.assign(label); rs->sha.assign(sha);
       rs->shared = static_cast<int>(shared); rs->warps = static_cast<int>(warps); rs->nnull = static_cast<int>(nnull);
@@ -364,14 +337,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(TriattnXlaRun, RunImpl,
                                   .Attr<int64_t>("shared").Attr<int64_t>("warps").Attr<int64_t>("nnull").Attr<int64_t>("gx").Attr<int64_t>("gy").Attr<int64_t>("gz")
                                   .Attr<std::string_view>("params").Attr<std::string_view>("label"));
 
-// ------------------------------------------------------------------------------------------------------- CUDA library forward
-// args: 0 q [B,N,H,S,D] | 1 k | 2 v (bf16; layout code in flags) | 3 bias [Bb,H,S,S] (f32 / bf16 / f16) | 4 mask [B,N,S] u8 (only when flags&1)
-// rets: 0 out (bf16, q's shape) | 1 bias_staged f32 [Bb,H,S128,S64] | 2 keyany u8 [B,S64] | 3 rowkind u8 [B,N] | 4 irr i32 [1+B*YG] | 5 rgflag i32 [B*YG]
-//       6 ktend i32 [B] | 7 mtab i32 [B,N,nkt,2] | 8 ctab u8 [B,N,nkt] | 9 ktendr i32 [B,N] | 10 fix i32 [>= fix_elems]
-// flags: bit0 has_mask; bits 4..7 layout (0: [B,N,H,S,D], 1: [B,N,S,H,D]); bits 8.. dbg (0 in service)
+// Handle `triattn_xla_cuda_fwd` by calling the CUDA library's forward.
+//
+// args: q, k, v bf16 [B,N,H,S,D], bias [B,H,S,S], then mask u8 [B,N,S] if flags bit 0 is set.
+// rets: out, 10 scratch buffers, then lse if flags bit 1 is set.
+// Bits 4 to 7 of flags select the layout: 0 is [B,N,H,S,D], 1 is [B,N,S,H,D].
 static ffi::Error CudaFwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::RemainingRets rets, float scale, int64_t flags) {
   const bool has_mask = (flags & 1) != 0;
-  const bool want_lse = (flags & 2) != 0;                       // the differentiable row's forward: ret 11 = fp32 [B,N,H,S] log-sum-exp, the lse library's entry
+  const bool want_lse = (flags & 2) != 0;  // If set, rets[11] receives the fp32 [B,N,H,S] base-2 log-sum-exp.
   const int layout = static_cast<int>((flags >> 4) & 0xF);
   const int dbg = static_cast<int>(flags >> 8);
   triattn_cuda_fwd_fn fwd = nullptr;
@@ -419,7 +392,7 @@ static ffi::Error CudaFwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::Rem
   }
   c.out = outs[0]; c.bias_staged = outs[1]; c.keyany = outs[2]; c.rowkind = outs[3]; c.irr = outs[4]; c.rgflag = outs[5];
   c.ktend = outs[6]; c.mtab = outs[7]; c.ctab = outs[8]; c.ktendr = outs[9]; c.fix = outs[10];
-  c.lse = outs[11];                                             // nullptr unless want_lse
+  c.lse = outs[11];  // Null unless `want_lse` is set.
   c.scale = scale; c.dbg = dbg;
   const int rc = fwd(&c);
   if (rc != 0) return ffi::Error(ffi::ErrorCode::kInternal, std::string("triattn_xla_cuda_fwd: ") + (c.err[0] ? c.err : "error") + " (rc " + std::to_string(rc) + ")");
@@ -430,10 +403,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(TriattnXlaCudaFwd, CudaFwdImpl,
                               ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>().RemainingArgs().RemainingRets().Attr<float>("scale").Attr<int64_t>("flags"));
 
 
-// ------------------------------------------------------------------------------------------- row triattn_native (triattn_xla_m1_fwd)
-// args: q, k, v [B,N,H,S,32] (layout 0) or [B,N,S,H,32] (layout 1) bf16; bias [B,H,S,S] fp32|bf16; [mask u8 [B,N,S]]
-// rets: out (q's shape/dtype), bias_staged f32, fix i32, fix_total i32[2], then with a mask: words, keyany, rowkind, kcend, kcstart, rowkc0, rowkc1, counts
-// attrs: scale (f32), flags (i64: bit 0 = mask present, bit 1 = layout 1)
+// Handle `triattn_xla_m1_fwd` by calling the M1 library's forward.
+//
+// args: q, k, v bf16 [B,N,H,S,32] or [B,N,S,H,32], bias [B,H,S,S] f32 or bf16, optional mask u8 [B,N,S].
+// rets: out and 3 scratch buffers, or 11 with a mask.
 static ffi::Error M1FwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::RemainingRets rets, float scale, int64_t flags) {
   triattn_m1_fwd_fn fwd = nullptr;
   { std::lock_guard<std::mutex> lk(g_mu); fwd = g_m1_fwd; }
@@ -448,7 +421,7 @@ static ffi::Error M1FwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::Remai
   c.abi_version = TRIATTN_M1_ABI_VERSION;
   const int64_t B = qd[0], N = qd[1], H = layout ? qd[3] : qd[2], S = layout ? qd[2] : qd[3], D = 32;
   c.B = (int32_t)B; c.N = (int32_t)N; c.H = (int32_t)H; c.S = (int32_t)S;
-  int64_t st[4];                                                  // element strides of (B, N, H, S) for a contiguous array in the given layout
+  int64_t st[4];  // Element strides of (B, N, H, S) for a contiguous tensor in this layout.
   if (layout == 0) { st[3] = D; st[2] = S * D; st[1] = H * S * D; st[0] = N * H * S * D; }
   else             { st[2] = D; st[3] = H * D; st[1] = S * H * D; st[0] = N * S * H * D; }
   for (int i = 0; i < 4; ++i) { c.sq[i] = c.sk[i] = c.sv[i] = c.so[i] = st[i]; }
@@ -470,25 +443,18 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(TriattnXlaM1Fwd, M1FwdImpl,
                               ffi::Ffi::Bind().Ctx<ffi::PlatformStream<CUstream>>().RemainingArgs().RemainingRets().Attr<float>("scale").Attr<int64_t>("flags"));
 
 
-// ------------------------------------------------------------------------------------------- generic cubin call (xla_cubin_call), launcher 1.5
-// Self-describing launch of ONE kernel from a cubin under a NAMED package root (txla_add_root): every launch parameter travels as an attribute,
-// nothing is registered per shape.  Beyond the scalar / pointer parameters of triattn_xla_run this target assembles BY-VALUE STRUCT parameters
-// from a field recipe and encodes CUtensorMap descriptors inside them at call time (cuTensorMapEncodeTiled over the call's own buffers), and can
-// clamp the grid to the device's multiprocessor count (persistent kernels).  Attributes:
-//   root, path, sha  : cubin = <dir of root>/<path>; sha = 16-hex-digit sha256 prefix checked on first use ("" = unchecked)
-//   kname, shared, bx: kernel name, dynamic shared bytes, threads per block (x)
-//   gx, gy, gz, grule: grid; grule 1 = gx := min(gx, multiprocessors of the stream's device)
-//   params           : ','-separated top-level kernel parameters: b<i> in-buffer ptr | o<i> out-buffer ptr | i<v> i32 | l<v> i64 | f<hex> f32 | n null ptr |
-//                      S<size>:<fields> a by-value struct of exactly <size> bytes whose fields (';'-separated, appended in order, the tracer inserts
-//                      the padding) are: b<i> / o<i> (8-byte ptr) | n (8 zero bytes) | i<v> (i32) | q<v> (i64) | f<hex> (f32) | z<k> (k zero bytes) |
-//                      t<b|o><i>:<m> (the 128-byte CUtensorMap of tensor-map spec m over in/out buffer i)
-//   tmaps            : '|'-separated tensor-map specs: dt=<u8|u16|u32|i32|u64|i64|f16|f32|f64|bf16>,dims=d0/d1[/d2..] (innermost first),str=s1[/s2..] (bytes,
-//                      dims 1..), box=b0/b1[/..],swz=<0|32|64|128>,l2=<0|64|128|256>,oob=<0|1>   (interleave none, element strides 1)
-//   label            : text for error messages
+// The `xla_cubin_call` target launches one kernel from a cubin under a named package root.
+//
+// `params` may include by-value structs whose fields can embed CUtensorMap descriptors, encoded at
+// launch time from `tmaps` and the call's buffers. If `grule` is 1, `gx` is clamped to the GPU's
+// multiprocessor count.
 struct TmapSpec { CUtensorMapDataType dt; int rank; cuuint64_t dims[5]; cuuint64_t strides[4]; cuuint32_t box[5]; CUtensorMapSwizzle swz; CUtensorMapL2promotion l2; CUtensorMapFloatOOBfill oob; };
-struct SField { int kind; long long ival; double fval; int buf; int tmap; };     // kind: 0 inptr 1 outptr 2 null 3 i32 4 i64 5 f32 6 zeros(ival) 7 tmap-in 8 tmap-out
+// kind: 0=input pointer, 1=output pointer, 2=null, 3=i32, 4=i64, 5=f32, 6=zero padding, 7=input
+// tensor map, 8=output tensor map.
+struct SField { int kind; long long ival; double fval; int buf; int tmap; };
 struct SParam { int size; std::vector<SField> fields; };
-struct GParam { int kind; long long ival; double fval; int sidx; };               // kind as Param (IN_BUF..NULLPTR) or 100 = struct #sidx
+// `kind` is a `Kind` value, or 100 for the struct at index `sidx`.
+struct GParam { int kind; long long ival; double fval; int sidx; };
 struct GenSpec {
   std::string root, path, sha, kname, label, cubin;
   int shared = 0, bx = 128, grule = 0;
@@ -563,7 +529,7 @@ static bool parse_sfields(std::string_view rec, SParam* sp, int ntmaps, std::str
   return true;
 }
 static bool parse_gparams(std::string_view rec, GenSpec* gs, std::string* err) {
-  // top-level tokens separated by ','; a struct token is S<size>:<fields> where <fields> uses ';' (no ',' inside)
+  // Struct fields are separated by ';', so ',' splits only top-level parameters.
   size_t pos = 0; std::string_view tok;
   while (pos <= rec.size() && split_next(rec, ',', &pos, &tok)) {
     if (tok.empty()) continue;
@@ -638,7 +604,6 @@ static ffi::Error GenImpl(CUstream stream, ffi::RemainingArgs args, ffi::Remaini
     }
     s->launches++;
   }
-  // resolve buffers
   auto in_ptr = [&](int i, void** out) -> bool { auto b = args.get<ffi::AnyBuffer>(static_cast<size_t>(i)); if (b.has_error()) return false; *out = b.value().untyped_data(); return true; };
   auto out_ptr = [&](int i, void** out) -> bool { auto b = rets.get<ffi::AnyBuffer>(static_cast<size_t>(i)); if (b.has_error()) return false; *out = b.value()->untyped_data(); return true; };
   const size_t n = s->params.size();
@@ -655,7 +620,8 @@ static ffi::Error GenImpl(CUstream stream, ffi::RemainingArgs args, ffi::Remaini
       case 100: {
         const SParam& sp = s->structs[static_cast<size_t>(p.sidx)];
         blobs.emplace_back(static_cast<size_t>(sp.size) + 64, 0);
-        unsigned char* base = blobs.back().data(); base += (64 - (reinterpret_cast<uintptr_t>(base) & 63)) & 63;   // 64-byte aligned start
+        // 64-byte aligned start of the struct.
+        unsigned char* base = blobs.back().data(); base += (64 - (reinterpret_cast<uintptr_t>(base) & 63)) & 63;
         size_t off = 0;
         for (const SField& f : sp.fields) {
           switch (f.kind) {
@@ -698,12 +664,13 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XlaCubinCall, GenImpl,
                                   .Attr<std::string_view>("params").Attr<std::string_view>("tmaps").Attr<std::string_view>("label"));
 
 
-// ------------------------------------------------------------------------------------------- cuBLAS strided-batched GEMM (xla_cublas_bgemm_nt), launcher 1.5
-// X[c] = A[c] . B[c]^T for row-major bf16 planes A [batch, m, k], B [batch, n, k] living INSIDE the call's input buffers at element offsets (so the two
-// halves of ONE plane buffer are contracted without XLA materialising slices); fp32 compute, bf16 out, the default tensor-op algorithm, a caller-provided
-// workspace (ret 1) -- i.e. the call torch.bmm(a, b.transpose(1, 2)) issues (cublasGemmStridedBatchedEx opT/opN), on XLA's stream.  The cuBLAS entry points are
-// the running jaxlib's own library, resolved by the Python side (ctypes) and installed through txla_set_cublas(); a per-context handle is created on first use.
-// attrs: a_buf a_off b_buf b_off (input buffer indices + element offsets), batch, m, n, k, ws (workspace bytes = size of ret 1; 0 = none), label
+// The cuBLAS entry points are resolved in Python and installed through txla_set_cublas().
+//
+// xla_cublas_bgemm_nt computes X[c] = A[c] . B[c]^T on XLA's stream, for row-major bf16 A
+// [batch, m, k] and B [batch, n, k]. Both are read at element offsets in the input buffers, so XLA
+// need not materialize slices. The GEMM uses fp32 compute, bf16 output, the default tensor-op
+// algorithm and a caller-provided workspace (result 1). It repeats the cublasGemmStridedBatchedEx
+// call (opT/opN) that torch.bmm(a, b.transpose(1, 2)) makes.
 typedef struct cublasContext* cublasHandle_t;
 typedef int (*cublasCreate_t)(cublasHandle_t*);
 typedef int (*cublasSetStream_t)(cublasHandle_t, CUstream);
@@ -749,12 +716,12 @@ static ffi::Error BgemmImpl(CUstream stream, ffi::RemainingArgs args, ffi::Remai
   void* X = xb.value()->untyped_data();
   void* wsp = nullptr;
   if (ws > 0) { auto w = rets.get<ffi::AnyBuffer>(1); if (w.has_error()) return ffi::Error(ffi::ErrorCode::kInvalidArgument, "xla_cublas_bgemm_nt: workspace ret missing"); wsp = w.value()->untyped_data(); }
-  static std::mutex call_mu;                     // the handle's stream / workspace are handle state: serialise the (cheap, asynchronous) enqueue
+  static std::mutex call_mu;  // Serialize calls because the cuBLAS handle stores the stream and workspace.
   std::lock_guard<std::mutex> lk2(call_mu);
   int st = cb.set_stream(h, stream); if (st != 0) return ffi::Error(ffi::ErrorCode::kInternal, "xla_cublas_bgemm_nt: cublasSetStream failed (" + std::to_string(st) + ")");
   if (cb.set_ws != nullptr && wsp != nullptr) { st = cb.set_ws(h, wsp, static_cast<size_t>(ws)); if (st != 0) return ffi::Error(ffi::ErrorCode::kInternal, "xla_cublas_bgemm_nt: cublasSetWorkspace failed (" + std::to_string(st) + ")"); }
   const float alpha = 1.f, beta = 0.f;
-  // row-major X[m x n] = A[m x k] B[n x k]^T  ==  column-major X^T = B_rm . A_rm^T : op(T) on B's memory (k x n col-major), op(N) on A's memory (k x m col-major)
+  // cuBLAS is column-major, so compute X^T = B * A^T to get row-major X.
   st = cb.bgemm(h, kCUBLAS_OP_T, kCUBLAS_OP_N, static_cast<int>(n), static_cast<int>(m), static_cast<int>(k), &alpha, B, kCUDA_R_16BF, static_cast<int>(k), static_cast<long long>(n) * k,
                 A, kCUDA_R_16BF, static_cast<int>(k), static_cast<long long>(m) * k, &beta, X, kCUDA_R_16BF, static_cast<int>(n), static_cast<long long>(m) * n, static_cast<int>(batch),
                 kCUBLAS_COMPUTE_32F, kCUBLAS_GEMM_DEFAULT_TENSOR_OP);
@@ -768,10 +735,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(XlaCublasBgemm, BgemmImpl,
                                   .Attr<int64_t>("ws").Attr<std::string_view>("label"));
 
 
-// ------------------------------------------------------------------------------------------- row cuda_80 (triattn_xla_sm80_fwd)
-// args: q, k, v [B,N,H,S,D] (layout 0) or [B,N,S,H,D] (layout 1) bf16, D in {16, 32, 64}; bias [B,H,S,S] fp32|bf16; [mask u8 [B,N,S]]
-// rets: out (q's shape/dtype); [lse f32 [B,N,H,S] when flags bit 2]; bias_staged f32; fix i32; census i32[4]; then with a mask: keyany u8, rows i32, maskw i32, rgflag i32
-// attrs: scale (f32), flags (i64: bit 0 = mask present, bit 1 = layout 1, bit 2 = lse output), fix_elems (i64: the fix ret's length)
+// Handle `triattn_xla_sm80_fwd` by calling the sm_80 library's forward.
+//
+// args: q, k, v bf16 [B,N,H,S,D] or [B,N,S,H,D] with D in {16, 32, 64}, bias [B,H,S,S] f32 or bf16,
+// optional mask u8 [B,N,S].
+// rets: out, lse f32 [B,N,H,S] if flags bit 2 is set, then scratch and counter buffers.
 static ffi::Error Sm80FwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::RemainingRets rets, float scale, int64_t flags, int64_t fix_elems) {
   triattn_sm80_fwd_fn fwd = nullptr;
   { std::lock_guard<std::mutex> lk(g_mu); fwd = g_sm80_fwd; }
@@ -786,7 +754,7 @@ static ffi::Error Sm80FwdImpl(CUstream stream, ffi::RemainingArgs args, ffi::Rem
   c.abi_version = TRIATTN_SM80_ABI_VERSION;
   const int64_t D = qd[4], B = qd[0], N = qd[1], H = layout ? qd[3] : qd[2], S = layout ? qd[2] : qd[3];
   c.B = (int32_t)B; c.N = (int32_t)N; c.H = (int32_t)H; c.S = (int32_t)S; c.D = (int32_t)D;
-  int64_t st[4];                                                  // element strides of (B, N, H, S) for a contiguous array in the given layout
+  int64_t st[4];
   if (layout == 0) { st[3] = D; st[2] = S * D; st[1] = H * S * D; st[0] = N * H * S * D; }
   else             { st[2] = D; st[3] = H * D; st[1] = S * H * D; st[0] = N * S * H * D; }
   for (int i = 0; i < 4; ++i) { c.sq[i] = c.sk[i] = c.sv[i] = c.so[i] = st[i]; }

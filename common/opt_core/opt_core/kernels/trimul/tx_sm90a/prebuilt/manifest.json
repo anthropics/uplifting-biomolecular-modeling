@@ -1,10 +1,10 @@
 {
  "binaries": {
   "torch2.13.0+cu130-cpython-311-x86_64-linux-gnu-sm90": {
-   "built_utc": "2026-09-11T07:46:12Z",
+   "build_s": 80.0,
+   "built_utc": "2026-12-12T22:47:15Z",
    "bytes": 1304824,
    "file": "torch2.13.0+cu130-cpython-311-x86_64-linux-gnu-sm90/protenix_trimul_tx_sm90.so",
-   "migrated_from_key": "torch213_cu130_sm90",
    "module": "protenix_trimul_tx_sm90",
    "nvcc_flags": [
     "-O3",
@@ -16,22 +16,22 @@
     "-Xcompiler -ffile-prefix-map=<scratch>=csrc"
    ],
    "python_soabi": "cpython-311-x86_64-linux-gnu",
-   "sha256": "e913917e2d714daa98feb97f40973adc29994c392b75a26b15db1284928af64a",
+   "sha256": "d96fd7ab3103fb3262b2dae6c30c3e9e582284e3b7299cab5f0dd7fe60258f82",
    "toolchain": {
     "cuda": "13.0",
-    "device_built_on": "NVIDIA H100 80GB HBM3",
+    "device_built_on": null,
     "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0",
     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
+    "python": "3.11.15",
     "torch": "2.13.0+cu130"
    }
   },
   "torch2.13.0+cu130-cpython-312-x86_64-linux-gnu-sm90": {
-   "build_s": 65.7,
-   "built_utc": "2026-09-11T15:22:21Z",
-   "bytes": 1293752,
+   "build_s": 79.8,
+   "built_utc": "2026-12-12T22:47:15Z",
+   "bytes": 1310112,
    "file": "torch2.13.0+cu130-cpython-312-x86_64-linux-gnu-sm90/protenix_trimul_tx_sm90.so",
    "module": "protenix_trimul_tx_sm90",
-   "note": "built in the cp312 dev image of the torch 2.13.0+cu130 line",
    "nvcc_flags": [
     "-O3",
     "-std=c++17",
@@ -42,23 +42,23 @@
     "-Xcompiler -ffile-prefix-map=<scratch>=csrc"
    ],
    "python_soabi": "cpython-312-x86_64-linux-gnu",
-   "sha256": "0a47260e04409ab50b80e58029b0093b19927a9551a5a816e00833b90a042f91",
+   "sha256": "92ea91356e8434487551fe31844a28a9d6de8d12d6b16058ebc430d9776476d7",
    "toolchain": {
     "cuda": "13.0",
-    "device_built_on": "NVIDIA H100 80GB HBM3",
-    "gcc": "gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0",
+    "device_built_on": null,
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0",
     "nvcc": "Build cuda_13.0.r13.0/compiler.36424714_0",
-    "python": "3.12.1",
+    "python": "3.12.13",
     "torch": "2.13.0+cu130"
    }
   },
   "torch2.11.0+cu128-cpython-312-x86_64-linux-gnu-sm90": {
-   "build_s": 59.7,
-   "built_utc": "2026-09-12T01:22:49Z",
+   "build_s": 83.5,
+   "built_utc": "2026-12-12T22:47:19Z",
    "bytes": 1234248,
    "file": "torch2.11.0+cu128-cpython-312-x86_64-linux-gnu-sm90/protenix_trimul_tx_sm90.so",
    "module": "protenix_trimul_tx_sm90",
-   "note": "built inside the torch 2.11.0+cu128 / cpython-312 image of the inverse-folding stack that runs it, with the CUDA 12.8.93 compiler of that runtime release, ninja and the CUTLASS v4.7.1 headers added on top; H100",
+   "note": "Built with CUDA 12.8.1 against torch 2.11.0+cu130, and given its key by hand. It has not been run on torch 2.11.0+cu128.",
    "nvcc_flags": [
     "-O3",
     "-std=c++17",
@@ -69,18 +69,17 @@
     "-Xcompiler -ffile-prefix-map=<scratch>=csrc"
    ],
    "python_soabi": "cpython-312-x86_64-linux-gnu",
-   "sha256": "edddd50f7d94350c81f49d83153d10080b7e4cc1ac76bfb314ec0a068c5771aa",
+   "sha256": "7860bc5084d1d49d9ba6e775416a4940ee8d7d107bf1fe5c11c19fe130030269",
    "toolchain": {
     "cuda": "12.8",
-    "device_built_on": "NVIDIA H100 80GB HBM3",
-    "gcc": "gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0",
+    "device_built_on": null,
+    "gcc": "gcc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0",
     "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
-    "python": "3.12.14",
-    "torch": "2.11.0+cu128"
+    "python": "3.12.13",
+    "torch": "2.11.0+cu130"
    }
   }
  },
- "key_grammar": "torch<torch.__version__>-<sysconfig SOABI>-sm90 (ops.abi_tag): one directory per (torch, CUDA, CPython, platform, arch)",
  "loadcheck": {
   "N": 160,
   "bmm": "2fcadc8027523d8eec75d584a666c67c",
@@ -88,12 +87,12 @@
   "k1s": "cc39992a2a52acf6ccba1af032429278",
   "k3": "9414bfc304fa84bb81a47007d6c9401c",
   "k3s2": "7e9bf7908ead74ed5717446061edcc53",
-  "k3s3": "18f04baf532336098be2ffaa5c98c160",
-  "note": "closed-form inputs (ops._closed_form_inputs); k1/k3/k1x/k3x must match (this package's kernels), bmm informational (cuBLAS)"
+  "k3s3": "18f04baf532336098be2ffaa5c98c160"
  },
  "package": "protenix_fpf_trimul_tx",
  "sources": {
-  "csrc/trimul_tx.cu": "19fb2bdf4a6845339592fd0c0c8772470492df105ba4a1a6ea21809da2a2d1aa",
-  "csrc/tx_ptx.h": "848836474c9b3a219c15cfb2dd8494e7438175dd31769c5c15408c782f5b60ec"
+  "csrc/exact_math.cuh": "6b01074f34e7f679edb7d002db5bdf13faeb90563c205fba4e9278942c96718a",
+  "csrc/trimul_tx.cu": "d4c9ec5c370f6b9c74b0793f5c1d59277c30e0abd3f7a8d932fab4beaf43907e",
+  "csrc/tx_ptx.h": "5a92eab10bea85b0f004b1b650b93b16cee01a161cb34a727a499ee2edf82a02"
  }
 }

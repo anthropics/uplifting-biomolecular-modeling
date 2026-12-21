@@ -1,7 +1,10 @@
-# The stock exception (STOCK.md 'The stock exception'): with --of3_weights, an absent (padding) template slot presents the GAP one-hot to
-#   SingleTemplateEmbedding instead of restype 0 (ALA) — OpenFold3's convention, which the ported weights were trained on. Gated on global_config.of3_weights;
-#   behaviour with AlphaFold 3's own weights unchanged. Applies with `patch -p1` in the archive root (alphafold3-bc32b22f/), alone on the pinned commit.
-#   Licence: Apache-2.0, the same as the file it patches. In this kit: applied in every mode, off included (stock/PINS.json upstream.patches; STOCK.md).
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): this patch changes AlphaFold 3's
+# template_modules.py as follows.
+# With --of3_weights, encodes empty (padding) template slots as GAP instead of restype 0 (ALA).
+# This is OpenFold3's convention, which the ported weights were trained on.
+# Behavior with AlphaFold 3's own weights is unchanged. The kit uses this patch in every mode, including `off`.
+# Apply it to the pinned commit with `patch -p1` in the archive root (alphafold3-bc32b22f/).
+# Licence: Apache-2.0, the same as the file it patches.
 diff --git a/src/alphafold3/model/network/template_modules.py b/src/alphafold3/model/network/template_modules.py
 index 38b4d67..832f2c3 100644
 --- a/src/alphafold3/model/network/template_modules.py

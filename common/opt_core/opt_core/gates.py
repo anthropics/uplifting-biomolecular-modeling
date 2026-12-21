@@ -1,64 +1,32 @@
-"""Box gates: what a kit checks before it applies anything, engine-free.
+"""Environment checks that a kit runs before applying optimizations.
 
-Contract. A :class:`Gate` is one named check with a verdict, a reason and words; :func:`run_gates` runs every check and records every
-verdict (the first refusal is the activation's reason; a later refusal is still recorded — nothing is silent). ``ok`` means the
-activation may proceed past the check. A check REFUSES only for what cannot run or must not run: the stock engine's distribution at
-another version than the tree pins (:func:`version_gate` ``stock=``), an ``opt_core`` older than the kit's minimum
-(:func:`core_pin_check`), missing or altered carried bytes (:func:`verify_sums`). Uncertainty about the ENVIRONMENT — a framework or
-toolchain wheel at another patch level, a card no engine was measured on, an unreadable memory size or pin table — passes WITH WORDS
-(``Gate.words``: blank-free ``key=value`` tokens in :func:`opt_core.report.word`'s grammar, e.g. ``stack=drift(torch:2.13.0!=2.12.1)``,
-``card=uncertified(NVIDIA_L4,22731MiB)``, ``core_pin=unreadable``) that the kit prints on its activation line
-(:func:`opt_core.report.with_words` / :func:`opt_core.report.words_of`) and records; the fact each check found stays in ``details``.
-The probes are the box as found: :func:`nvidia_smi_probe` (no torch import) and :func:`torch_gpu_probe` (imports torch) return the
-same superset ``{"name", "cc", "sm", "memory_mib", "probe"}``; a kit that embeds the probe in its report projects it to its own keys
-(``keys=``) so the report's bytes do not move. Three GPU checks, each the transcription of one form of the comparison:
-:func:`gpu_name_check` (the card name contains a token), :func:`gpu_cc_check` (the compute capability), and :func:`gpu_class_check`
-(name AND memory size); each records ``details["match"]`` (True · False · None = no requirement or nothing probed) and never refuses —
-a lever that cannot run on a card says so through :mod:`opt_core.arch` (mechanism floors), not here. :func:`dist_version` reads
-distribution metadata without importing the package. :func:`read_sums` / :func:`verify_sums` are ``<sha256>  <relpath>`` manifests with
-total accounting (checked, missing, mismatched); :func:`carry_gate` reads the kit's carry manifest at its one place, ``opt/SHA256SUMS``
-(entries relative to ``opt/``). :func:`binary_refusal` holds a compiled binary the core ships (extension module, cubin) to the
-``SHA256SUMS`` line that lists it — in its own directory, else the nearest directory above it inside the package — before any loader
-maps it: unlisted or altered bytes are refused by name, exactly as an absent binary is. :func:`core_pin_check` compares a kit's ``[tool.opt_core]`` pin with the ``opt_core`` actually imported
-— the kit's first gate; equality is the git commit the tree is checked out at, not a restated hash, so the pin carries no tree digest.
-
-Three outcomes, never a fourth. A mode is all of its levers on the card's class: (a) a lever that engages under named uncertainty is
-ACTIVE and its words print (exit 0); (b) a lever that CANNOT RUN where its mechanism was asked to — a kernel that does not compile or
-launch, an unsupported shape or dtype met at run time, a capture that fails, a card below a mechanism's architecture floor — is not a
-quiet subset of the mode and not a continuation on the engine's stock code: the lever raises, the exception carries the attribute
-``cannot_run = True`` (:func:`cannot_run` marks one, :func:`is_cannot_run` reads it; the core's own refusal classes carry it as a class
-attribute), it propagates out of the lever to the kit, and the kit refuses the MODE by name (its NOT ACTIVE line,
-``opt_core.report.EXIT_NOT_ACTIVE``); (c) an accounting violation (a census that does not close, an undeclared fallback reason, an
-``error:*`` event) fails closed through :func:`opt_core.report.verdict` / :meth:`opt_core.counters.Ledger.gate`.
+The version and checksum checks can fail, while the GPU checks are only informational.
 """
+
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
+import threading
+import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping, Optional, Sequence, Tuple
 
 
 def word(key: str, value=None, *parts) -> str:
-    """:func:`opt_core.report.word`, imported on first use: a stock process under the deterministic recipe imports this module
-    (``precision.recipe`` -> ``precision.policy`` -> ``gates``) and may hold no core module beyond the recipe's own, so ``opt_core.report``
-    is never loaded by importing ``opt_core.gates`` (tests/test_det_path_imports.py)."""
+    """Call `opt_core.report.word`, importing it lazily."""
     from .report import word as _word  # noqa: PLC0415
+
     return _word(key, value, *parts)
-
-
-# ------------------------------------------------------------------------------------------------------------------ gate records
 
 
 @dataclass
 class Gate:
-    """One check: ``ok`` with ``reason`` None, or refused with the reason (a sentence a report can carry verbatim). ``forced`` marks a
-    refusal overridden by the kit's force switch (recorded, not silent). ``words`` are the named uncertainty a PASSING check found
-    (module contract): the activation proceeds and prints them."""
-
     name: str
     ok: bool
     reason: Optional[str] = None
@@ -67,76 +35,83 @@ class Gate:
     words: Tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
-        return {"name": self.name, "ok": self.ok, "reason": self.reason, "details": dict(self.details), "forced": self.forced,
-                "words": list(self.words)}
+        return {
+            "name": self.name,
+            "ok": self.ok,
+            "reason": self.reason,
+            "details": dict(self.details),
+            "forced": self.forced,
+            "words": list(self.words),
+        }
 
 
 def cannot_run(exc: BaseException) -> BaseException:
-    """``exc`` marked as a cannot-run event (module contract (b)): ``raise gates.cannot_run(SomeError("<lever>: <why>"))``."""
+    """Mark `exc` as meaning that an optimization cannot run here."""
     try:
-        exc.cannot_run = True                      # type: ignore[attr-defined]
-    except AttributeError:                         # an exception type without instance attributes: wrap nothing, the caller names it
+        exc.cannot_run = True  # type: ignore[attr-defined]
+    except AttributeError:
         pass
     return exc
 
 
 def is_cannot_run(exc: BaseException) -> bool:
-    """True when ``exc`` is a cannot-run event: it, or its class, carries ``cannot_run = True``."""
     return bool(getattr(exc, "cannot_run", False))
 
 
 def run_gates(checks: Sequence[Callable[[], Gate]]) -> list:
-    """Run every check in order and return every gate (a check that raises becomes a refused gate naming the exception)."""
     out = []
     for check in checks:
         try:
             g = check()
         except Exception as e:  # noqa: BLE001
-            g = Gate(name=getattr(check, "__name__", "gate"), ok=False, reason=f"{getattr(check, '__name__', 'gate')} raised {e!r}")
+            g = Gate(
+                name=getattr(check, "__name__", "gate"),
+                ok=False,
+                reason=f"{getattr(check, '__name__', 'gate')} raised {e!r}",
+            )
         out.append(g)
     return out
 
 
 def first_refusal(gates: Iterable[Gate]) -> Optional[str]:
-    """The reason of the first gate that refused and was not forced, or None."""
     for g in gates:
         if not g.ok and not g.forced:
-            return g.reason or f"{g.name} refused"
+            return g.reason or f"{g.name} check failed"
     return None
 
 
 def apply_force(gate: Gate, forced: bool) -> Gate:
-    """A refused gate under the kit's force switch: ``ok`` stays False, ``forced`` becomes True (the report records the override)."""
     if forced and not gate.ok:
         gate.forced = True
     return gate
 
 
-# ------------------------------------------------------------------------------------------------------------------ versions and pins
-
-
 def dist_version(name: str) -> Optional[str]:
-    """The installed distribution's version from its metadata (no import of the package), or None when it is not installed."""
     try:
         from importlib import metadata
+
         return metadata.version(name)
     except Exception:  # noqa: BLE001
         return None
 
 
 def load_pins(path: str) -> dict:
-    """The kit's pin document (JSON) — its own; the core reads it for the kit and interprets nothing."""
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
 
-def version_gate(pins: Mapping[str, str], found: Mapping[str, Optional[str]], *, force: bool = False, name: str = "versions",
-                 stock: Optional[Iterable[str]] = None) -> Gate:
-    """The pinned distributions against the versions on the box (``found``: the same names -> version, None = not installed). ``stock``
-    names the pin entries that are the STOCK ENGINE's distribution(s): one of those at another version (or absent) refuses by name — the
-    tree's patches and equality records are of that source. Every other entry (torch, triton, numpy, CUDA wheels …: the
-    framework and toolchain) at another version passes with the word ``stack=drift(<dist>:<found>!=<pinned>,…)``. Details carry every name
-    with ``pinned``, ``found`` and ``drift``; ``details["stock"]`` lists the stock entries."""
+def version_gate(
+    pins: Mapping[str, str],
+    found: Mapping[str, Optional[str]],
+    *,
+    force: bool = False,
+    name: str = "versions",
+    stock: Optional[Iterable[str]] = None,
+) -> Gate:
+    """Compare pinned package versions with installed ones.
+
+    A mismatch in a package listed in `stock` fails. Other mismatches are recorded but pass.
+    """
     stock_names = tuple(stock or ())
     details = {k: {"pinned": pins[k], "found": found.get(k), "drift": found.get(k) != pins[k]} for k in pins}
     details = dict(details, stock=list(stock_names))
@@ -144,12 +119,12 @@ def version_gate(pins: Mapping[str, str], found: Mapping[str, Optional[str]], *,
     drift = [k for k in pins if k not in stock_names and found.get(k) != pins[k]]
     words = (word("stack", "drift", *[f"{k}:{found.get(k)}!={pins[k]}" for k in drift]),) if drift else ()
     if bad_stock:
-        reason = "; ".join(f"{k}: pinned {pins[k]}, found {found.get(k)}" for k in bad_stock)
-        return apply_force(Gate(name=name, ok=False, reason=f"version mismatch — {reason}", details=details, words=words), force)
+        reason = "; ".join(f"{k}: expected {pins[k]}, found {found.get(k)}" for k in bad_stock)
+        return apply_force(
+            Gate(name=name, ok=False, reason=f"version mismatch: {reason}", details=details, words=words), force
+        )
     return Gate(name=name, ok=True, details=details, words=words)
 
-
-# ------------------------------------------------------------------------------------------------------------------ the GPU
 
 PROBE_KEYS = ("name", "cc", "sm", "memory_mib", "probe")
 
@@ -158,20 +133,64 @@ def _project(gpu: dict, keys: Optional[Sequence[str]]) -> dict:
     return gpu if keys is None else {k: gpu.get(k) for k in keys}
 
 
-def nvidia_smi_probe(timeout_s: float = 20, index: int = 0, *, keys: Optional[Sequence[str]] = None) -> dict:
-    """GPU equality without torch: name, compute capability, ``sm<digits>`` and memory (MiB) of GPU ``index`` from nvidia-smi.
-    ``probe`` names the source (``nvidia-smi``) or why there is none; the other fields are then None. ``keys`` projects the dict to
-    the kit's own keys."""
+_CUDA_GPUS_CODE = """
+import ctypes as c
+cuda, name, cc, size, i = c.CDLL("libcuda.so.1"), c.create_string_buffer(256), (c.c_int * 2)(), c.c_size_t(), 0
+while not (cuda.cuInit(0) or cuda.cuDeviceGetName(name, 256, i)
+           or cuda.cuDeviceComputeCapability(cc, c.byref(cc, 4), i) or cuda.cuDeviceTotalMem_v2(c.byref(size), i)):
+    print(f"{name.value.decode()}, {cc[0]}.{cc[1]}, {size.value >> 20}")
+    i += 1
+"""
+
+
+def _cuda_gpus() -> list:
+    """Return "name, compute capability, MiB" for each GPU that CUDA sees.
+
+    Uses a subprocess to avoid initializing CUDA in this process.
+    """
+    try:
+        return subprocess.run(
+            [sys.executable or "", "-I", "-S", "-c", _CUDA_GPUS_CODE], capture_output=True, text=True, timeout=30
+        ).stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def row_of_cuda_0(rows: Sequence[str]) -> str:
+    """Return the nvidia-smi row for the same GPU model as CUDA's first GPU, or else the first.
+
+    Each row must begin with the GPU name.
+    """
+    names = [row.split(",")[0].strip() for row in rows]
+    if len(set(names)) > 1 and (seen := _cuda_gpus()) and (name := seen[0].split(",")[0].strip()) in names:
+        return rows[names.index(name)]
+    return rows[0]
+
+
+def nvidia_smi_probe(timeout_s: float = 120, index: int = 0, *, keys: Optional[Sequence[str]] = None) -> dict:
+    """Probe a GPU's name, compute capability and memory via nvidia-smi, without torch.
+
+    If nvidia-smi can't use NVML, describe CUDA's first GPU instead and set
+    TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC=0 unless it is already set.
+    """
     empty = {"name": None, "cc": None, "sm": None, "memory_mib": None}
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=timeout_s)
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,compute_cap,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
     except Exception as e:  # noqa: BLE001
         return _project(dict(empty, probe=f"nvidia-smi unavailable ({type(e).__name__})"), keys)
     lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
-    if out.returncode != 0 or len(lines) <= index:
+    if out.returncode != 0 and "NVML" in out.stdout and (seen := _cuda_gpus()):
+        # Without this, expandable segments need NVML in PyTorch 2.13+.
+        os.environ.setdefault("TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC", "0")
+        lines, index = seen, 0
+    elif out.returncode != 0 or len(lines) <= index:
         return _project(dict(empty, probe=f"nvidia-smi rc={out.returncode}"), keys)
-    parts = [x.strip() for x in lines[index].split(",")]
+    parts = [x.strip() for x in (lines[index] if index else row_of_cuda_0(lines)).split(",")]
     name = parts[0]
     cc = parts[1] if len(parts) > 1 and parts[1] else None
     mem = None
@@ -180,18 +199,37 @@ def nvidia_smi_probe(timeout_s: float = 20, index: int = 0, *, keys: Optional[Se
             mem = int(float(parts[2]))
         except ValueError:
             mem = None
-    return _project({"name": name, "cc": cc, "sm": ("sm" + cc.replace(".", "")) if cc else None, "memory_mib": mem, "probe": "nvidia-smi"}, keys)
+    return _project(
+        {
+            "name": name,
+            "cc": cc,
+            "sm": ("sm" + cc.replace(".", "")) if cc else None,
+            "memory_mib": mem,
+            "probe": "nvidia-smi",
+        },
+        keys,
+    )
 
 
 def torch_gpu_probe(index: int = 0, *, keys: Optional[Sequence[str]] = None) -> dict:
-    """The same shape from torch (imports torch): the device properties of GPU ``index``; memory in MiB from ``total_memory``."""
     import torch
+
     if not torch.cuda.is_available():
-        return _project({"name": None, "cc": None, "sm": None, "memory_mib": None, "probe": "torch: cuda not available"}, keys)
+        return _project(
+            {"name": None, "cc": None, "sm": None, "memory_mib": None, "probe": "torch: cuda not available"}, keys
+        )
     p = torch.cuda.get_device_properties(index)
     cc = f"{p.major}.{p.minor}"
-    return _project({"name": torch.cuda.get_device_name(index), "cc": cc, "sm": f"sm{p.major}{p.minor}",
-                     "memory_mib": int(p.total_memory // (1024 * 1024)), "probe": "torch"}, keys)
+    return _project(
+        {
+            "name": torch.cuda.get_device_name(index),
+            "cc": cc,
+            "sm": f"sm{p.major}{p.minor}",
+            "memory_mib": int(p.total_memory // (1024 * 1024)),
+            "probe": "torch",
+        },
+        keys,
+    )
 
 
 def _mib(mem) -> str:
@@ -199,16 +237,22 @@ def _mib(mem) -> str:
 
 
 def _unprobed(gpu: Mapping) -> str:
-    """``card=unprobed(<why>)``: no card name could be read (the probe's reason)."""
     return word("card", "unprobed", gpu.get("probe") or "no_probe")
 
 
-def gpu_name_check(gpu: Optional[Mapping], contains: Optional[str], *, name: str = "gpu", fold_case: bool = False) -> Gate:
-    """The card name contains ``contains`` (substring; case-sensitive unless ``fold_case`` — the kit passes the form of its own comparison;
-    None = no requirement). Always ok: another card carries ``card=uncertified(<name>)``, no card read ``card=unprobed(<why>)``;
-    ``details["match"]`` is the comparison's result (None without a requirement or a name)."""
+def gpu_name_check(
+    gpu: Optional[Mapping], contains: Optional[str], *, name: str = "gpu", fold_case: bool = False
+) -> Gate:
+    """Record whether the GPU name contains `contains`, without ever failing."""
     gpu = dict(gpu or {})
-    details = {"name": gpu.get("name"), "cc": gpu.get("cc"), "probe": gpu.get("probe"), "required": contains, "fold_case": bool(fold_case), "match": None}
+    details = {
+        "name": gpu.get("name"),
+        "cc": gpu.get("cc"),
+        "probe": gpu.get("probe"),
+        "required": contains,
+        "fold_case": bool(fold_case),
+        "match": None,
+    }
     if not gpu.get("name"):
         return Gate(name=name, ok=True, details=details, words=(_unprobed(gpu),) if contains else ())
     if not contains:
@@ -220,8 +264,7 @@ def gpu_name_check(gpu: Optional[Mapping], contains: Optional[str], *, name: str
 
 
 def gpu_cc_check(gpu: Optional[Mapping], cc: Optional[str], *, name: str = "gpu_cc") -> Gate:
-    """The compute capability equals ``cc`` (``"9.0"``; None = no requirement). Always ok: another capability carries
-    ``card=unlisted-cc(<cc>)`` (``none`` when it could not be read); ``details["match"]`` is the comparison's result."""
+    """Record whether the compute capability equals `cc`, without ever failing."""
     gpu = dict(gpu or {})
     details = {"name": gpu.get("name"), "cc": gpu.get("cc"), "required": cc, "match": None}
     if cc is None:
@@ -231,38 +274,38 @@ def gpu_cc_check(gpu: Optional[Mapping], cc: Optional[str], *, name: str = "gpu_
     return Gate(name=name, ok=True, details=details, words=words)
 
 
-# the GPU classes a kit may name as its target: the card AND its memory size, both measured on a box of that class.
-# ``memory_mib`` = the memory size the class is named by; ``memory_mib_members`` (when present) = EVERY memory size the class admits — the A100 class is
-# one class by compute capability (8.0) with two parts, 80 GB (SXM4 / PCIe, 81920 MiB) and 40 GB (40960 MiB). A kit's memory-dependent choice
-# keys off the PROBED memory (``gpu_memory_member`` / ``arch.device_memory``), never off the class name.
+# Known GPU classes. `memory_mib_members` lists every memory size that a class covers.
+# Memory-dependent choices should use the probed memory, not the class name.
 GPU_CLASSES = {
-    "H100": {"name_contains": "H100", "memory_mib": 81559, "cc": "9.0"},                                          # NVIDIA H100 80GB HBM3
-    "A100": {"name_contains": "A100", "memory_mib": 81920, "cc": "8.0", "memory_mib_members": (81920, 40960)},     # NVIDIA A100: the 80 GB and the 40 GB parts
-    "A100_80GB": {"name_contains": "A100", "memory_mib": 81920, "cc": "8.0"},                                     # the 80 GB part only (SXM4 or PCIe)
-    "A100_40GB": {"name_contains": "A100", "memory_mib": 40960, "cc": "8.0"},                                     # the 40 GB part only (SXM4 or PCIe)
-    "H200": {"name_contains": "H200", "memory_mib": 143771, "cc": "9.0"},                                         # NVIDIA H200 (141 GB; compute capability 9.0 = the H100's key in every cell table — a row here only names the card: no lookup of another class reads it)
+    "H100": {"name_contains": "H100", "memory_mib": 81559, "cc": "9.0"},
+    "A100": {"name_contains": "A100", "memory_mib": 81920, "cc": "8.0", "memory_mib_members": (81920, 40960)},
+    "A100_80GB": {"name_contains": "A100", "memory_mib": 81920, "cc": "8.0"},
+    "A100_40GB": {"name_contains": "A100", "memory_mib": 40960, "cc": "8.0"},
+    "H200": {"name_contains": "H200", "memory_mib": 143771, "cc": "9.0"},
 }
 GPU_MEMORY_TOLERANCE_MIB = 1024
 
 
 def class_memory_members(cls: Mapping) -> Tuple[int, ...]:
-    """The memory sizes (MiB) a GPU_CLASSES row admits: its ``memory_mib_members`` when present, else its one ``memory_mib``."""
     members = cls.get("memory_mib_members")
     return tuple(int(m) for m in members) if members else (int(cls["memory_mib"]),)
 
 
 def _memory_member(cls: Mapping, mem, tolerance_mib: int) -> Optional[int]:
-    """The member of ``cls`` the probed ``mem`` (MiB) is within ``tolerance_mib`` of (the nearest when two qualify), else None."""
     if mem is None:
         return None
     near = [m for m in class_memory_members(cls) if abs(int(mem) - m) <= tolerance_mib]
     return min(near, key=lambda m: abs(int(mem) - m)) if near else None
 
 
-def gpu_memory_member(gpu: Optional[Mapping], target: str, *, tolerance_mib: int = GPU_MEMORY_TOLERANCE_MIB,
-                      classes: Mapping[str, Mapping] = GPU_CLASSES) -> Optional[int]:
-    """The memory member (MiB) of class ``target`` the PROBED card is — the key a kit writes its memory-dependent rows against (81920 or 40960
-    for A100): None when the class is unknown, no GPU, the name is not the class's, or the probed memory matches no member."""
+def gpu_memory_member(
+    gpu: Optional[Mapping],
+    target: str,
+    *,
+    tolerance_mib: int = GPU_MEMORY_TOLERANCE_MIB,
+    classes: Mapping[str, Mapping] = GPU_CLASSES,
+) -> Optional[int]:
+    """Return which memory size of class `target` the probed GPU matches, or None."""
     gpu = dict(gpu or {})
     cls = classes.get(target)
     if cls is None or not gpu.get("name") or cls["name_contains"] not in gpu["name"]:
@@ -270,23 +313,35 @@ def gpu_memory_member(gpu: Optional[Mapping], target: str, *, tolerance_mib: int
     return _memory_member(cls, gpu.get("memory_mib"), tolerance_mib)
 
 
-def gpu_class_check(gpu: Optional[Mapping], target: Optional[str], *, tolerance_mib: int = GPU_MEMORY_TOLERANCE_MIB,
-                    classes: Mapping[str, Mapping] = GPU_CLASSES, name: str = "gpu_class") -> Gate:
-    """The box's GPU against the named class: the name contains the class's token AND the memory size is within ``tolerance_mib`` of one
-    of the class's members (a name substring alone accepts another-memory variant of the card). Always ok — a card outside the class is
-    where no engine was measured, named, not refused: ``card=uncertified(<name>,<MiB>MiB)`` for another name or another memory size,
-    ``card=uncertified(<name>,memory_unknown)`` when the size could not be read, ``card=unprobed(<why>)`` without a card name,
-    ``target=unlisted(<target>)`` for a class this table does not know. No target: ok, nothing compared. ``details["match"]`` is the
-    comparison's result (None: no target, unknown target, or no card); ``details["memory_member"]`` is the member matched (None otherwise) —
-    the key a memory-dependent choice reads (:func:`gpu_memory_member`)."""
+def gpu_class_check(
+    gpu: Optional[Mapping],
+    target: Optional[str],
+    *,
+    tolerance_mib: int = GPU_MEMORY_TOLERANCE_MIB,
+    classes: Mapping[str, Mapping] = GPU_CLASSES,
+    name: str = "gpu_class",
+) -> Gate:
+    """Record whether the GPU name and memory match class `target`, without ever failing."""
     gpu = dict(gpu or {})
-    details = {"target": target, "name": gpu.get("name"), "memory_mib": gpu.get("memory_mib"), "cc": gpu.get("cc"), "probe": gpu.get("probe"),
-               "match": None, "memory_member": None}
+    details = {
+        "target": target,
+        "name": gpu.get("name"),
+        "memory_mib": gpu.get("memory_mib"),
+        "cc": gpu.get("cc"),
+        "probe": gpu.get("probe"),
+        "match": None,
+        "memory_member": None,
+    }
     if not target:
         return Gate(name=name, ok=True, details=details)
     cls = classes.get(target)
     if cls is None:
-        return Gate(name=name, ok=True, details=dict(details, known=sorted(classes)), words=(word("target", "unlisted", target),))
+        return Gate(
+            name=name,
+            ok=True,
+            details=dict(details, known=sorted(classes)),
+            words=(word("target", "unlisted", target),),
+        )
     if not gpu.get("name"):
         return Gate(name=name, ok=True, details=details, words=(_unprobed(gpu),))
     mem = gpu.get("memory_mib")
@@ -298,15 +353,10 @@ def gpu_class_check(gpu: Optional[Mapping], target: Optional[str], *, tolerance_
     return Gate(name=name, ok=True, details=details, words=(word("card", "uncertified", gpu["name"], _mib(mem)),))
 
 
-# ------------------------------------------------------------------------------------------------------------------ bytes: sums and the tree rule
-
-CARRY_MANIFEST = "SHA256SUMS"           # opt/SHA256SUMS: every carried kit file under opt/ with its sha256, paths relative to opt/
+CARRY_MANIFEST = "SHA256SUMS"  # Checksum manifest, with paths relative to its own directory.
 
 
 def sha256_file(path: str) -> str:
-    """sha256 (hex) of one file, read in chunks so a large file never loads whole into memory. Re-exported as
-    ``opt_core.extern.digest_file`` for out-of-git artifacts; here for ``verify_sums``/``carry_gate`` and
-    ``opt_core.compare``'s output-tree digests (outputs are not in git -- a legitimate, non-manifest use)."""
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
@@ -315,7 +365,6 @@ def sha256_file(path: str) -> str:
 
 
 def read_sums(path: str) -> dict:
-    """A ``<sha256>  <relpath>`` manifest (sha256sum format; blank lines and ``#`` comments skipped) as {relpath: sha256}."""
     out: dict = {}
     with open(path, "r", encoding="utf-8") as fh:
         for ln in fh:
@@ -329,9 +378,10 @@ def read_sums(path: str) -> dict:
     return out
 
 
-def verify_sums(root: str, sums: Mapping[str, str], subset: Optional[Iterable[str]] = None, *, name: str = "sums") -> Gate:
-    """Every listed file (or the ``subset`` of paths) under ``root`` re-hashes to its digest. Details: ``checked``, ``missing``,
-    ``mismatched`` (relpath -> {expected, found}; a subset path the manifest does not list is a mismatch with expected None), ``listed``."""
+def verify_sums(
+    root: str, sums: Mapping[str, str], subset: Optional[Iterable[str]] = None, *, name: str = "sums"
+) -> Gate:
+    """Check files under `root` against their SHA-256 checksums in `sums`."""
     paths = list(subset) if subset is not None else list(sums)
     missing, mismatched, checked = [], {}, 0
     for rel in paths:
@@ -348,40 +398,41 @@ def verify_sums(root: str, sums: Mapping[str, str], subset: Optional[Iterable[st
             mismatched[rel] = {"expected": sums[rel], "found": found}
     details = {"checked": checked, "missing": missing, "mismatched": mismatched, "listed": len(sums)}
     if missing or mismatched:
-        return Gate(name=name, ok=False, reason=f"{len(missing)} missing, {len(mismatched)} mismatched of {len(paths)} listed under {root}", details=details)
+        return Gate(
+            name=name,
+            ok=False,
+            reason=f"{len(missing)} missing and {len(mismatched)} mismatched of {len(paths)} files listed under {root}",
+            details=details,
+        )
     return Gate(name=name, ok=True, details=details)
 
 
 def carry_manifest_path(opt_dir: str) -> str:
-    """``<opt_dir>/SHA256SUMS`` — the one spelling of a kit's carry manifest."""
     return os.path.join(opt_dir, CARRY_MANIFEST)
 
 
 def carry_gate(opt_dir: str, subset: Optional[Iterable[str]] = None) -> Gate:
-    """The carried kit bytes of ``opt_dir`` against ``opt/SHA256SUMS`` (all entries, or ``subset`` — the files a mode needs)."""
+    """Verify bundled files in `opt_dir` against the SHA256SUMS in that directory."""
     path = carry_manifest_path(opt_dir)
     if not os.path.isfile(path):
-        return Gate(name="carry", ok=False, reason=f"carry manifest missing: {path}", details={"path": path})
+        return Gate(name="carry", ok=False, reason=f"checksum file not found: {path}", details={"path": path})
     g = verify_sums(opt_dir, read_sums(path), subset, name="carry")
     g.details["path"] = path
     return g
 
 
-# ------------------------------------------------------------------------------------------------------------ shipped binaries
-
-BINARY_SUMS = CARRY_MANIFEST            # the same spelling inside the core: a compiled binary the package ships is a line of a SHA256SUMS in
-                                        # its own directory or in a directory above it (the nearest that lists it), relative to that directory
+BINARY_SUMS = CARRY_MANIFEST
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
-_SUMS_READ: dict = {}                   # SHA256SUMS path -> {relpath: sha256} ({} when unreadable), read once per process
-_BINARY_VERDICTS: dict = {}             # binary path -> None (listed, digest equal) | the refusal reason; hashed once per process
-BINARIES_HELD: list = []                # [(path relative to the package, sha256[:16])] of every binary that passed, in load order
+_SUMS_READ: dict = {}
+_BINARY_VERDICTS: dict = {}
+BINARIES_HELD: list = []
 
 
 def binary_sums_for(path: str) -> Optional[Tuple[str, Optional[str]]]:
-    """``(SHA256SUMS path, entry key)`` for the binary at ``path``: the nearest SHA256SUMS — the file's own directory first, then each
-    directory above it up to the package directory — that lists the file (the key is the file's path relative to that directory,
-    ``/``-separated). When none lists it: ``(nearest SHA256SUMS, None)``, or ``None`` when there is no SHA256SUMS at all. For a path
-    outside the package only its own directory is consulted."""
+    """Return (SHA256SUMS path, key) for the nearest SHA256SUMS that lists `path`.
+
+    If none lists it, return (nearest SHA256SUMS, None), or None if no SHA256SUMS is found.
+    """
     p = os.path.abspath(path)
     d = os.path.dirname(p)
     inside = (d + os.sep).startswith(_PACKAGE_DIR + os.sep)
@@ -411,11 +462,11 @@ def _sums_read(sums_path: str) -> dict:
 
 
 def binary_refusal(path: str, data: Optional[bytes] = None) -> Optional[str]:
-    """``None`` when the compiled binary at ``path`` is a line of its SHA256SUMS (:func:`binary_sums_for`) and its bytes re-hash to that
-    line (``data``: the bytes the caller already read, hashed in place of the file). Otherwise the reason, one clause — no SHA256SUMS,
-    not listed, unreadable, or the digest differing — after one ``[opt_core] SHA256SUMS: refused <path>: <reason>`` line on stderr; the
-    caller then refuses the binary by name exactly as it refuses an absent one. A path outside the package whose directory carries no
-    SHA256SUMS is not a shipped binary: ``None``, unchecked. One verdict per path per process."""
+    """Return why the binary at `path` fails its checksum, or None if it passes.
+
+    Paths outside the package with no SHA256SUMS are not checked. Call this before loading the
+    binary, and reject it on failure.
+    """
     p = os.path.abspath(path)
     if p in _BINARY_VERDICTS:
         return _BINARY_VERDICTS[p]
@@ -426,7 +477,7 @@ def binary_refusal(path: str, data: Optional[bytes] = None) -> Optional[str]:
     digest = None
     if found is None:
         if inside:
-            reason = f"no {BINARY_SUMS} in or above its directory lists it"
+            reason = f"not listed in any {BINARY_SUMS} in its directory or above"
     else:
         sums_path, key = found
         want = _sums_read(sums_path).get(key) if key is not None else None
@@ -447,24 +498,21 @@ def binary_refusal(path: str, data: Optional[bytes] = None) -> Optional[str]:
             BINARIES_HELD.append((rel, digest[:16]))
     else:
         import sys  # noqa: PLC0415
-        print(f"[opt_core] {BINARY_SUMS}: refused {rel}: {reason}", file=sys.stderr, flush=True)
+
+        print(f"[opt_core] {BINARY_SUMS}: not loading {rel}: {reason}", file=sys.stderr, flush=True)
     return reason
 
 
-# ------------------------------------------------------------------------------------------------------------------ the core pin
-
-PIN_TABLE = "opt_core"          # [tool.opt_core] in a kit's pyproject.toml
-PIN_KEYS = ("path", "version")               # version: the MINIMUM core version the kit needs
+PIN_TABLE = "opt_core"  # Table [tool.opt_core] in a kit's pyproject.toml.
+PIN_KEYS = ("path", "version")  # `version` is the minimum opt_core version.
 _PIN_LINE = re.compile(r'^\s*(path|version)\s*=\s*"([^"]*)"')
 
 
 def version_tuple(text) -> tuple:
-    """``"0.5.17.4"`` -> ``(0, 5, 17, 4)``; a non-numeric component counts as -1 (older than any release)."""
     return tuple(int(p) if p.isdigit() else -1 for p in str(text or "").strip().split("."))
 
 
 def read_pin_table(pyproject_path: str) -> dict:
-    """The ``[tool.opt_core]`` table of a pyproject (``tomllib`` when available, else a reader of that one table's string keys)."""
     try:
         import tomllib
     except ModuleNotFoundError:
@@ -475,7 +523,7 @@ def read_pin_table(pyproject_path: str) -> dict:
     out, inside = {}, False
     with open(pyproject_path, "r", encoding="utf-8") as fh:
         for ln in fh:
-            s = ln.split("#", 1)[0].strip()                 # a trailing comment after a table header is legal TOML
+            s = ln.split("#", 1)[0].strip()  # TOML allows a comment after a table header.
             if s.startswith("["):
                 inside = s.replace(" ", "") == f"[tool.{PIN_TABLE}]"
                 continue
@@ -486,36 +534,199 @@ def read_pin_table(pyproject_path: str) -> dict:
 
 
 def core_pin(pyproject_path: str) -> dict:
-    """The kit's pin: ``path`` (relative to the pyproject; ``abs_path`` resolved) and ``version`` (the minimum core version). Both keys are required."""
     pin = read_pin_table(pyproject_path)
     missing = [k for k in PIN_KEYS if not pin.get(k)]
     if missing:
-        raise ValueError(f"{pyproject_path}: [tool.{PIN_TABLE}] lacks {', '.join(missing)}")
+        raise ValueError(f"{pyproject_path}: [tool.{PIN_TABLE}] is missing {', '.join(missing)}")
     pin["abs_path"] = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(pyproject_path)), pin["path"]))
     return pin
 
 
 def imported_core() -> dict:
-    """The ``opt_core`` this process imports: its version and package directory."""
     import opt_core
+
     pkg_dir = os.path.dirname(os.path.abspath(opt_core.__file__))
     return {"version": opt_core.__version__, "package_dir": pkg_dir}
 
 
 def core_pin_check(pyproject_path: str, *, force: bool = False) -> Gate:
-    """The kit's pin against the imported core: the imported version must be at least the pinned one. An older core refuses by name
-    (a core below the kit's minimum lacks names the kit calls); ``force`` records the override. A pin that cannot be read (no such
-    file, no ``[tool.opt_core]`` table, a key missing) passes with the word ``core_pin=unreadable`` and ``details["unreadable"]`` = why:
-    the imported core serves unpinned. Details carry both sides."""
+    """Check that the imported opt_core is at least the kit's pinned version."""
     core = imported_core()
     try:
         pin = core_pin(pyproject_path)
     except Exception as e:  # noqa: BLE001
-        return Gate(name="opt_core_pin", ok=True, details={"pinned": None, "imported": core, "unreadable": str(e)},
-                    words=(word("core_pin", "unreadable"),))
+        return Gate(
+            name="opt_core_pin",
+            ok=True,
+            details={"pinned": None, "imported": core, "unreadable": str(e)},
+            words=(word("core_pin", "unreadable"),),
+        )
     details = {"pinned": {k: pin[k] for k in PIN_KEYS}, "pinned_abs_path": pin["abs_path"], "imported": core}
     if version_tuple(core["version"]) < version_tuple(pin["version"]):
-        g = Gate(name="opt_core_pin", ok=False, details=details,
-                 reason=f"opt_core pinned >= v{pin['version']} at {pin['path']}, imported v{core['version']} from {core['package_dir']}")
+        g = Gate(
+            name="opt_core_pin",
+            ok=False,
+            details=details,
+            reason=(
+                f"opt_core v{pin['version']} or newer is required (at {pin['path']}), but v{core['version']} was "
+                f"imported from {core['package_dir']}"
+            ),
+        )
         return apply_force(g, force)
     return Gate(name="opt_core_pin", ok=True, details=details)
+
+
+def before_capture() -> None:
+    """Disable garbage_collection_threshold if it would break CUDA graph capture."""
+    if "garbage_collection_threshold" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "") + os.environ.get(
+        "PYTORCH_ALLOC_CONF", ""
+    ):
+        from .mem.torch_alloc import drop_threshold
+
+        drop_threshold()
+
+
+@functools.lru_cache(maxsize=None)
+def guard_captures() -> None:
+    """Patch PyTorch to close a CUDA graph capture if Ctrl-C interrupts its start.
+
+    Otherwise the capture stays open and every later call fails.
+    """
+    import torch
+
+    def undone_by(undo, begin, first=lambda: None):
+        @functools.wraps(begin)
+        def guarded(self, *args, **kwargs):
+            first()
+            try:
+                return begin(self, *args, **kwargs)
+            except KeyboardInterrupt:
+                undo(self)
+                raise
+
+        return guarded
+
+    if hasattr(cuda := getattr(torch, "cuda", None), "graph"):
+        end = lambda graph: cuda.is_current_stream_capturing() and graph.capture_end()
+        leave = lambda block: block.stream_ctx.src_prev_stream and (
+            end(block.cuda_graph),
+            block.stream_ctx.__exit__(None, None, None),
+        )
+        cuda.CUDAGraph.capture_begin = undone_by(end, cuda.CUDAGraph.capture_begin, before_capture)
+        cuda.graph.__enter__, cuda.graph.__exit__ = (
+            undone_by(leave, cuda.graph.__enter__),
+            undone_by(leave, cuda.graph.__exit__),
+        )
+
+
+_TURN = threading.RLock()
+
+
+def wait_for(lock):
+    """Return `lock` for a `with` block, warning once if another thread keeps it for 10 seconds."""
+    try:
+        free = lock.acquire(timeout=10)
+    finally:  # A script's time limit can be raised just as acquire() succeeds.
+        try:
+            lock.release()
+        except RuntimeError:  # Another thread still holds it.
+            pass
+    if not free:
+        from .lost import _warn
+
+        _warn(
+            "opt_core",
+            "a thread is waiting for the model, which serves one thread at a time. To run in parallel, use one "
+            "process per GPU. If a hook waits for that thread, the program will hang.",
+        )
+    return lock
+
+
+def in_turn(fold):
+    """Serialize calls to `fold`, since predictions share buffers and CUDA graphs."""
+
+    @functools.wraps(fold)
+    def call(*words, **named):
+        with wait_for(_TURN):
+            return fold(*words, **named)
+
+    return call
+
+
+def part_in_turn(part):
+    """Like `in_turn`, but unlocked when grad is enabled, to avoid an autograd deadlock."""
+    import torch
+
+    locked = in_turn(part)
+    return functools.wraps(part)(lambda *words, **named: (part if torch.is_grad_enabled() else locked)(*words, **named))
+
+
+def torch_mode(kit: str = "opt_core") -> bool:
+    """Return whether a TorchDispatchMode or a user's TorchFunctionMode is active.
+
+    Custom kernels would bypass such a mode, and CUDA graphs captured under it would replay the
+    mode's effects.
+    """
+    import torch
+
+    ours = ("torch.utils._device", "opt_core.", kit + ".")
+    return bool(torch._C._len_torch_dispatch_stack()) or any(
+        not type(mode).__module__.startswith(ours) for mode in torch.overrides._get_current_function_mode_stack()
+    )
+
+
+_FIRST_GPU: dict = {}
+
+
+def call_on_gpu_of(tensor, function, arguments: dict):
+    """Return `function(**arguments)`, called with the tensor's GPU as the current device."""
+    import torch  # noqa: PLC0415
+
+    for kernel in ("exactln", "dit_exact"):  # Keep these for the current GPU, where kits load them directly.
+        _FIRST_GPU.setdefault(kernel, torch.cuda.current_device())
+    with torch.cuda.device(tensor.device):
+        return function(**arguments)
+
+
+def on_another_gpu(tensor, first_only: bool) -> bool:
+    if getattr(tensor, "is_cuda", False) is not True:
+        return False
+    import torch  # noqa: PLC0415
+
+    if not torch.cuda.is_initialized():
+        return False
+    gpu = tensor.get_device()
+    return gpu != torch.cuda.current_device() or first_only and gpu != _FIRST_GPU.setdefault("index", gpu)
+
+
+def loaded_on_another_gpu(kernel: str) -> bool:
+    """Warn and return True if `kernel`, which loads once per process, was first used on another GPU."""
+    import torch  # noqa: PLC0415
+
+    if not torch.cuda.is_initialized():
+        return False
+    gpu = torch.cuda.current_device()
+    if gpu == _FIRST_GPU.setdefault(kernel, gpu):
+        return False
+    warnings.warn(f"opt_core: the {kernel} kernel only runs on one GPU per process, so other GPUs use slower code.")
+    return True
+
+
+def keep_float32_sums() -> None:
+    """Keep cuBLAS fp16 accumulation off for accuracy, ignoring later requests to enable it."""
+    core = sys.modules.get("torch._C")
+    if hasattr(core, "_set_cublas_allow_fp16_accumulation"):
+        _ignore_fp16_accumulation(core._get_cublas_allow_fp16_accumulation())
+        core._set_cublas_allow_fp16_accumulation(False)
+        core._set_cublas_allow_fp16_accumulation = _ignore_fp16_accumulation
+
+
+@functools.lru_cache(None)
+def _ignore_fp16_accumulation(on) -> None:
+    if on:
+        print(
+            "[opt_core] NOTE torch's allow_fp16_accumulation stays off in this process, as it would "
+            "make this kit less accurate",
+            file=sys.stderr,
+            flush=True,
+        )

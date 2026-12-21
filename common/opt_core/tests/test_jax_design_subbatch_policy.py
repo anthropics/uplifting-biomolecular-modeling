@@ -1,5 +1,5 @@
-"""jax_design.subbatch_policy: the request parser, every named source of the decision, the census fragment, the quadratic fit,
-and the import hygiene (nothing under opt_core.jax_design imports jax or torch)."""
+"""Tests for the JAX design subbatch policy, and that importing it loads no framework."""
+
 import subprocess
 import sys
 
@@ -8,13 +8,13 @@ import pytest
 from opt_core.jax_design import subbatch_policy as sp
 
 
-# ----------------------------------------------------------------------------------------------------- parse_request
-
-
-@pytest.mark.parametrize("text,expected", [
-    (None, "auto"), ("auto", "auto"), ("AUTO", "auto"), ("stock", "stock"),
-    ("none", None), ("null", None), ("0", None), ("", None), ("unchunked", None), (" 4 ", 4), ("128", 128),
-])
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (None, "auto"), ("auto", "auto"), ("AUTO", "auto"), ("stock", "stock"),
+        ("none", None), ("null", None), ("0", None), ("", None), ("unchunked", None), (" 4 ", 4), ("128", 128),
+    ],
+)
 def test_parse_request_words(text, expected):
     assert sp.parse_request(text) == expected
 
@@ -28,24 +28,17 @@ def test_parse_request_default_and_errors():
         sp.parse_request("-2")
 
 
-# ----------------------------------------------------------------------------------------------------- choose: every source
-
-
-
-
-
-GB = 10 ** 9
-PEAK = sp.QuadraticPeak(a=7.2e-5, b=1.0e-3, c=0.5, unit=1e9, margin=0.10)   # a fixture polynomial; the values are the test's own
+GB = 10**9
+PEAK = sp.QuadraticPeak(a=7.2e-5, b=1.0e-3, c=0.5, unit=1e9, margin=0.10)
 
 
 def test_stock_value_is_required_and_validated():
     with pytest.raises(TypeError):
-        sp.choose(tokens=500, requested=None)                      # the engine's chunk is the kit's to supply; the core holds no value
-    assert sp.choose(tokens=500, stock_value=None, requested="auto", device_bytes=1, peak_estimator=PEAK).value is None   # an unchunked stock
+        sp.choose(tokens=500, requested=None)  # `stock_value` has no default.
+    assert sp.choose(tokens=500, stock_value=None, requested="auto", device_bytes=1, peak_estimator=PEAK).value is None
     for bad in (0, -4, True, 2.5):
         with pytest.raises(sp.PolicyError):
             sp.choose(tokens=500, stock_value=bad, requested=None)
-
 
 
 def test_requested_values_do_not_consult_the_estimate():
@@ -56,7 +49,7 @@ def test_requested_values_do_not_consult_the_estimate():
     with pytest.raises(sp.PolicyError):
         sp.choose(stock_value=4, tokens=500, requested=0)
     with pytest.raises(sp.PolicyError):
-        sp.choose(stock_value=4, tokens=500, requested=True)          # a bool is not a chunk
+        sp.choose(stock_value=4, tokens=500, requested=True)
 
 
 def test_auto_fits_and_exceeds():
@@ -71,12 +64,19 @@ def test_auto_fits_and_exceeds():
 def test_auto_without_a_device_size_is_named_either_way():
     d = sp.choose(tokens=571, requested="auto", device_bytes=None, peak_estimator=PEAK, stock_value=4)
     assert (d.value, d.source, d.details["when_device_unknown"]) == (4, "auto:no_device", "stock")
-    d = sp.choose(tokens=571, requested="auto", device_bytes=0, peak_estimator=PEAK, stock_value=4, when_device_unknown="unchunked")
+    d = sp.choose(
+        tokens=571,
+        requested="auto",
+        device_bytes=0,
+        peak_estimator=PEAK,
+        stock_value=4,
+        when_device_unknown="unchunked",
+    )
     assert (d.value, d.source) == (None, "auto:no_device")
     with pytest.raises(sp.PolicyError):
         sp.choose(stock_value=4, tokens=571, requested="auto", peak_estimator=PEAK, when_device_unknown="guess")
     with pytest.raises(sp.PolicyError):
-        sp.choose(stock_value=4, tokens=571, requested="auto", device_bytes=80 * GB)        # auto needs the adapter's estimator
+        sp.choose(stock_value=4, tokens=571, requested="auto", device_bytes=80 * GB)
 
 
 def test_stock_rule_source():
@@ -109,31 +109,43 @@ def test_every_source_is_declared():
 def test_fixed_is_the_kits_shipped_constant_with_source_kit():
     d = sp.fixed(stock_value=4, tokens=900, value=None)
     assert (d.value, d.source, d.tokens, d.estimated_bytes, d.device_bytes) == (None, "kit", 900, None, None)
-    assert d.fields("grad_subbatch") == {"grad_subbatch": "none", "grad_subbatch_source": "kit"} and "shipped" in d.reason()
+    assert (
+        d.fields("grad_subbatch") == {"grad_subbatch": "none", "grad_subbatch_source": "kit"}
+        and "default" in d.reason()
+    )
     assert sp.fixed(stock_value=4, tokens=900, value=4).fields() == {"subbatch": 4, "subbatch_source": "kit"}
     for bad in (0, -1, True, "4"):
         with pytest.raises(sp.PolicyError):
             sp.fixed(stock_value=4, tokens=900, value=bad)
 
 
-# ----------------------------------------------------------------------------------------------------- census fragment + record
-
-
 def test_fields_and_record_shape():
     d = sp.choose(tokens=571, requested="auto", device_bytes=80 * GB, peak_estimator=PEAK, stock_value=4)
-    assert d.fields() == {"subbatch": "none", "subbatch_source": "auto:fits", "subbatch_est_gb": round(PEAK(571) / 1e9, 1), "subbatch_dev_gb": 80}
+    assert d.fields() == {
+        "subbatch": "none",
+        "subbatch_source": "auto:fits",
+        "subbatch_est_gb": round(PEAK(571) / 1e9, 1),
+        "subbatch_dev_gb": 80,
+    }
     from opt_core import report
-    assert report.kv(**d.fields()) == f"subbatch=none subbatch_source=auto:fits subbatch_est_gb={PEAK(571) / 1e9:.1f} subbatch_dev_gb=80"
+
+    assert (
+        report.kv(**d.fields())
+        == f"subbatch=none subbatch_source=auto:fits subbatch_est_gb={PEAK(571) / 1e9:.1f} subbatch_dev_gb=80"
+    )
     assert list(d.fields(prefix="grad_subbatch"))[:2] == ["grad_subbatch", "grad_subbatch_source"]
     rec = d.as_dict()
-    assert set(rec) == {"value", "source", "tokens", "stock_value", "estimated_bytes", "device_bytes", "requested", "details"}
+    assert set(rec) == {
+        "value", "source", "tokens", "stock_value", "estimated_bytes", "device_bytes", "requested", "details",
+    }
     assert rec["requested"] == "auto" and rec["tokens"] == 571
     assert sp.choose(stock_value=4, tokens=500, requested=8).fields() == {"subbatch": 8, "subbatch_source": "requested"}
-    for src_decision in (d, sp.choose(stock_value=4, tokens=500, requested=8), sp.choose(stock_value=4, tokens=571, requested="auto", peak_estimator=PEAK)):
+    for src_decision in (
+        d,
+        sp.choose(stock_value=4, tokens=500, requested=8),
+        sp.choose(stock_value=4, tokens=571, requested="auto", peak_estimator=PEAK),
+    ):
         assert isinstance(src_decision.reason(), str) and src_decision.reason()
-
-
-# ----------------------------------------------------------------------------------------------------- the quadratic fit
 
 
 def test_fit_quadratic_is_exact_through_three_points_and_least_squares_beyond():
@@ -156,17 +168,18 @@ def test_quadratic_peak_is_monotone_over_design_sizes():
     assert vals == sorted(vals)
 
 
-# ----------------------------------------------------------------------------------------------------- import hygiene
-
-
 def test_importing_the_package_pulls_no_framework():
-    code = ("import sys; import opt_core.jax_design; import opt_core.jax_design.subbatch_policy as sp; "
-            "sp.choose(stock_value=4, tokens=500, requested='auto', device_bytes=1, peak_estimator=sp.QuadraticPeak(1,1,1)); "
-            "bad = [m for m in ('jax', 'jaxlib', 'torch', 'triton', 'numpy') if m in sys.modules]; "
-            "print(','.join(bad)); sys.exit(1 if bad else 0)")
+    code = (
+        "import sys; import opt_core.jax_design; import opt_core.jax_design.subbatch_policy as sp; "
+        "sp.choose(stock_value=4, tokens=500, requested='auto', device_bytes=1, "
+        "peak_estimator=sp.QuadraticPeak(1,1,1)); bad = [m for m in ('jax', 'jaxlib', 'torch', 'triton', 'numpy') if "
+        "m in sys.modules]; print(','.join(bad)); sys.exit(1 if bad else 0)"
+    )
     import os
     import opt_core
-    core_dir = os.path.dirname(os.path.dirname(os.path.abspath(opt_core.__file__)))      # common/opt_core (tree or install)
+
+    # Directory that contains the opt_core package.
+    core_dir = os.path.dirname(os.path.dirname(os.path.abspath(opt_core.__file__)))
     env = dict(os.environ, PYTHONPATH=core_dir + os.pathsep + os.environ.get("PYTHONPATH", ""))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert r.returncode == 0, f"framework modules imported: {r.stdout.strip()} {r.stderr[-300:]}"

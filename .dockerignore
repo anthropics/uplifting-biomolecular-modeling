@@ -1,0 +1,26 @@
+# Keep outputs, caches, weights and virtual environments out of the build context.
+.git
+cache
+data
+in
+inputs
+jit
+mpnn_weights
+my_inputs
+out
+runs
+weights
+work
+borzoi/inputs
+chrombpnet/inputs
+flashzoi/inputs
+*/cache
+flashzoi/in
+*/out
+*/runs
+*/weights
+*/opt/venv
+*/stock/venv
+**/*.sif
+*/venv
+*/*-env

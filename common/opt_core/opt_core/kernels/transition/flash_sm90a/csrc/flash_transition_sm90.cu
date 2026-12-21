@@ -1,16 +1,20 @@
-// flash_transition_sm90.cu — the Protenix-v2 pair Transition statement  z + Linear_o( SiLU(Linear_a(LN(z))) * Linear_b(LN(z)) )  as ONE sm_90a kernel
-// (variant LN=0: the LayerNorm runs first as the stock kernel and this kernel consumes its output y; variant LN=1: the kernel consumes the raw rows and
-// computes the LayerNorm in its prologue with the stock fast_layernorm arithmetic — see ln_row_lane).  Per 128-row tile: y stays in shared memory, the hidden dimension
-// (1024) is processed in chunks of 32: GEMM1 (wgmma SS, m64n64k16 chain over K=256) -> SwiGLU in registers -> GEMM2 (wgmma RS, m64n256k16, the h chunk
-// is the register A operand) accumulating out[128,256] in fp32 registers; weight chunks stream through TMA rings ([Wa_j;Wb_j] 64x256 x3 slots, Wo chunk
-// 256x32 x4 slots) multicast to a 2-CTA cluster; 1 producer warpgroup + 2 consumer warpgroups (64 rows each); residual add + bf16 stores through an
-// smem-staged, 16-byte coalesced epilogue.
-// Numerics = the stock chain under bf16 autocast, bit for bit: bf16 x bf16 products accumulated in fp32 in ascending K (== the cuBLAS result on the
-// shapes used here, checked with torch.equal on model tensors), a = bf16(acc), silu(a) -> bf16, b*silu(a) -> bf16, u = bf16(acc2), out = bf16(fp32(z)+fp32(u)).
-// The SiLU on a bf16 value is checked EXHAUSTIVELY (all 65536 bf16 inputs) against torch's F.silu at load time (silu_table).
-// Structure credits: NVIDIA CUTLASS/CuTe (BSD-3-Clause) sm90 TMA/wgmma tutorial and warp-specialized mainloop conventions (headers are a build-time
-// dependency); the accumulator->A-operand register relayout `convert_layout_acc_Aregs` follows FlashAttention-3 hopper/utils.h (BSD-3-Clause, Dao AI Lab).
-// See LICENSE_NOTE.md next to this file.
+// Fused Protenix-v2 pair Transition, z + Linear_o(SiLU(LN(z) Wa^T) * (LN(z) Wb^T)), as one sm_90a kernel.
+//
+// With LN=1 the kernel computes the LayerNorm in its prologue, using Protenix's fast_layernorm
+// arithmetic. Each 128-row tile keeps its normalized rows in shared memory and processes the hidden
+// units in chunks of 32. Weight chunks are multicast across a 2-CTA cluster.
+//
+// Numerics = the stock chain under bf16 autocast, bit for bit: bf16 x bf16 products accumulated in
+// fp32 in ascending K (== the cuBLAS result on the shapes used here, checked with torch.equal on
+// model tensors), a = bf16(acc), silu(a) -> bf16, b*silu(a) -> bf16, u = bf16(acc2), out =
+// bf16(fp32(z)+fp32(u)).
+//
+// Structure credits: NVIDIA CUTLASS/CuTe (BSD-3-Clause) sm90 TMA/wgmma tutorial and
+// warp-specialized mainloop conventions (headers are a build-time dependency); the
+// accumulator->A-operand register relayout `convert_layout_acc_Aregs` follows FlashAttention-3
+// hopper/utils.h (BSD-3-Clause, Dao AI Lab).
+//
+// See LICENSE_NOTE.md in the parent directory.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -23,8 +27,9 @@
 
 using namespace cute;
 
+// Convert accumulator layout ((2,2,V),MMA_M,MMA_N) to ((2,2,2),MMA_M,(V/2,MMA_N)), as in FA3 (BSD-3-Clause).
 template <typename Layout0>
-CUTE_DEVICE auto convert_layout_acc_Aregs(Layout0 acc_layout) {      // FA3 (BSD-3): ((2,2,V),MMA_M,MMA_N) -> ((2,2,2),MMA_M,(V/2,MMA_N))
+CUTE_DEVICE auto convert_layout_acc_Aregs(Layout0 acc_layout) {
   auto l = logical_divide(get<0, 2>(acc_layout), Tile<_2>{});
   return make_layout(make_layout(get<0, 0>(acc_layout), get<0, 1>(acc_layout), get<0, 0>(l)), get<1>(acc_layout), coalesce(make_layout(get<0, 1>(l), get<2>(acc_layout))));
 }
@@ -38,12 +43,13 @@ struct Cfg {
   static constexpr int BH = BH_, S1 = S1_, S2 = S2_;
   using AtomW1 = GMMA::Layout_K_SW128_Atom<T>;
   using AtomW2 = std::conditional_t<(BH % 64 == 0), GMMA::Layout_K_SW128_Atom<T>, GMMA::Layout_K_SW64_Atom<T>>;
-  using SmemLayoutY  = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<T>{}, make_shape(Int<kBM>{}, Int<kC>{})));          // (128, 256)
-  using SmemLayoutW1 = decltype(tile_to_shape(AtomW1{}, make_shape(Int<2 * BH>{}, Int<kC>{}, Int<S1>{})));                    // (2BH, 256, S1)
-  using SmemLayoutW2 = decltype(tile_to_shape(AtomW2{}, make_shape(Int<kC>{}, Int<BH>{}, Int<S2>{})));                        // (256, BH, S2)
-  using Mma1 = decltype(make_tiled_mma(SM90::GMMA::ss_op_selector<T, T, float, Shape<Int<64>, Int<2 * BH>, Int<kC>>>()));     // m64 n(2BH) SS
-  using MmaH = decltype(make_tiled_mma(SM90::GMMA::ss_op_selector<T, T, float, Shape<Int<64>, Int<BH>, Int<kC>>>()));         // layout donor
-  using Mma2 = decltype(make_tiled_mma(SM90::GMMA::rs_op_selector<T, T, float, Shape<Int<64>, Int<kC>, Int<BH>>>()));         // m64 n256 RS
+  using SmemLayoutY  = decltype(tile_to_shape(GMMA::Layout_K_SW128_Atom<T>{}, make_shape(Int<kBM>{}, Int<kC>{})));
+  using SmemLayoutW1 = decltype(tile_to_shape(AtomW1{}, make_shape(Int<2 * BH>{}, Int<kC>{}, Int<S1>{})));
+  using SmemLayoutW2 = decltype(tile_to_shape(AtomW2{}, make_shape(Int<kC>{}, Int<BH>{}, Int<S2>{})));
+  using Mma1 = decltype(make_tiled_mma(SM90::GMMA::ss_op_selector<T, T, float, Shape<Int<64>, Int<2 * BH>, Int<kC>>>()));
+  // Used only for its accumulator layout.
+  using MmaH = decltype(make_tiled_mma(SM90::GMMA::ss_op_selector<T, T, float, Shape<Int<64>, Int<BH>, Int<kC>>>()));
+  using Mma2 = decltype(make_tiled_mma(SM90::GMMA::rs_op_selector<T, T, float, Shape<Int<64>, Int<kC>, Int<BH>>>()));
   struct SharedStorage {
     alignas(1024) cute::ArrayEngine<T, cosize_v<SmemLayoutY>>  Y;
     alignas(1024) cute::ArrayEngine<T, cosize_v<SmemLayoutW1>> W1;
@@ -53,17 +59,13 @@ struct Cfg {
   };
 };
 
-// SiLU of a bf16-valued float: silu(a) = a * rcp(1 + 2^(-a*log2 e)) with ex2.approx / rcp.approx.  The stock op (F.silu on a bf16 tensor, fp32 math,
-// round-to-nearest-even to bf16) is a function of 65536 inputs; silu_table() below reproduces this function for every input so the loader can compare
-// it with torch's own output bit for bit before the kernel is used.
+// SiLU via ex2.approx and rcp.approx.
 __device__ __forceinline__ float silu_f(float af) {
   float e, r;
   asm("ex2.approx.f32 %0, %1;" : "=f"(e) : "f"(-af * 1.4426950408889634f));
   asm("rcp.approx.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
   return af * r;
 }
-// Pairwise SwiGLU: every bf16 rounding through cvt.rn.bf16x2.f32 (one instruction per PAIR of values):
-// rne(a0),rne(b0) | rne(a1),rne(b1) | rne(sv0),rne(sv1) | rne(h0),rne(h1) -> the packed h register (low half = element i, high half = element i+1).
 __device__ __forceinline__ float bf16lo_as_float(uint32_t v) { return __uint_as_float(v << 16); }
 __device__ __forceinline__ float bf16hi_as_float(uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) { __nv_bfloat162 t = __floats2bfloat162_rn(lo, hi); return *reinterpret_cast<uint32_t*>(&t); }
@@ -71,9 +73,10 @@ __device__ __forceinline__ uint32_t swiglu_pair(float a0, float a1, float b0, fl
   uint32_t ab0 = pack_bf16x2(a0, b0), ab1 = pack_bf16x2(a1, b1);
   float a0r = bf16lo_as_float(ab0), b0r = bf16hi_as_float(ab0), a1r = bf16lo_as_float(ab1), b1r = bf16hi_as_float(ab1);
   uint32_t svp = pack_bf16x2(silu_f(a0r), silu_f(a1r));
-  return pack_bf16x2(b0r * bf16lo_as_float(svp), b1r * bf16hi_as_float(svp));   // bf16 x bf16 products are exact in fp32; one rounding like the stock `b * silu(a)`
+  // bf16 products are exact in fp32, so one rounding matches upstream `b * silu(a)`.
+  return pack_bf16x2(b0r * bf16lo_as_float(svp), b1r * bf16hi_as_float(svp));
 }
-__global__ void silu_table_kernel(__nv_bfloat16* out) {           // out[i] = bf16(silu(bf16 with bit pattern i))
+__global__ void silu_table_kernel(__nv_bfloat16* out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < 65536) { __nv_bfloat16_raw r; r.x = (unsigned short)i; float a = __bfloat162float(__nv_bfloat16(r)); out[i] = __float2bfloat16(silu_f(a)); }
 }
@@ -85,98 +88,115 @@ template <int STAGES> struct Ring {
 };
 
 
-// ---- LayerNorm in the prologue (variant LN=1).  Arithmetic = the stock Protenix fast_layernorm forward (LayerNormForwardV2<bf16, float4>, built with
-// --use_fast_math: every fp32 op flush-to-zero, division -> rcp.approx + multiply/fma, rsqrt -> rsqrt.approx) reproduced instruction for instruction per
-// lane: one warp per row, lane l owns columns [8l, 8l+8): sequential single-element Welford over its 8 values, xor-butterfly (16,8,4,2,1) Welford merge,
-// var = m2 * rcp(count), inv = rsqrt(max(var,0) + eps), out = bf16_rn(((x - mean) * inv) * gamma + beta) with gamma/beta the bf16-cast parameters.
-// Inline PTX pins each rounding/flush/contraction so the result does not depend on this file's compiler flags.
-__device__ __forceinline__ float ftz_add(float a, float b) { float r; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float ftz_sub(float a, float b) { float r; asm("sub.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float ftz_mul(float a, float b) { float r; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float ftz_fma(float a, float b, float c) { float r; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c)); return r; }
-__device__ __forceinline__ float ftz_rcp(float a) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); return r; }
-__device__ __forceinline__ float ftz_rsqrt(float a) { float r; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); return r; }
-__device__ __forceinline__ float ftz_max(float a, float b) { float r; asm("max.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float bf16lo(uint32_t u) { return __uint_as_float(u << 16); }
-__device__ __forceinline__ float bf16hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
-// one row: v = this lane's 8 raw bf16 (as 4 x b32, element 2k = low half), g/b = gamma/beta for the same 8 columns; returns the 8 normalized bf16 packed.
-__device__ __forceinline__ uint4 ln_row_lane(uint4 v, uint4 g, uint4 b, float eps) {
-  float x[8] = {bf16lo(v.x), bf16hi(v.x), bf16lo(v.y), bf16hi(v.y), bf16lo(v.z), bf16hi(v.z), bf16lo(v.w), bf16hi(v.w)};
-  float mean = 0.f, m2 = 0.f, count = 0.f;
-  CUTE_UNROLL
-  for (int i = 0; i < 8; ++i) {
-    count = ftz_add(count, 1.f); float rc = ftz_rcp(count);
-    float d1 = ftz_sub(x[i], mean); mean = ftz_fma(d1, rc, mean); float d2 = ftz_sub(x[i], mean); m2 = ftz_fma(d1, d2, m2);
-  }
-  CUTE_UNROLL
-  for (int mask = 16; mask >= 1; mask >>= 1) {
-    float bm = __shfl_xor_sync(0xffffffffu, mean, mask), bm2 = __shfl_xor_sync(0xffffffffu, m2, mask), bc = __shfl_xor_sync(0xffffffffu, count, mask);
-    if (bc != 0.f) {
-      float nc = ftz_add(count, bc); float rc = ftz_rcp(nc); float delta = ftz_sub(bm, mean);
-      float dd = ftz_mul(delta, delta); float nb = ftz_mul(bc, rc); float ddc = ftz_mul(count, dd);
-      mean = ftz_fma(nb, delta, mean); float t = ftz_fma(nb, ddc, bm2); m2 = ftz_add(m2, t); count = nc;
-    }
-  }
-  float var = ftz_mul(ftz_rcp(count), m2); var = ftz_max(var, 0.f); float inv = ftz_rsqrt(ftz_add(var, eps));
-  float gg[8] = {bf16lo(g.x), bf16hi(g.x), bf16lo(g.y), bf16hi(g.y), bf16lo(g.z), bf16hi(g.z), bf16lo(g.w), bf16hi(g.w)};
-  float bb[8] = {bf16lo(b.x), bf16hi(b.x), bf16lo(b.y), bf16hi(b.y), bf16lo(b.z), bf16hi(b.z), bf16lo(b.w), bf16hi(b.w)};
-  float o[8];
-  CUTE_UNROLL
-  for (int i = 0; i < 8; ++i) { float t = ftz_mul(inv, ftz_sub(x[i], mean)); o[i] = ftz_fma(t, gg[i], bb[i]); }
-  uint4 r; r.x = pack_bf16x2(o[0], o[1]); r.y = pack_bf16x2(o[2], o[3]); r.z = pack_bf16x2(o[4], o[5]); r.w = pack_bf16x2(o[6], o[7]);
-  return r;
+// LayerNorm computed in the prologue for variant LN=1.
+//
+// Namespace protenix_ln is from Protenix's protenix/model/layer_norm/kernel/layer_norm_cuda_kernel.cu
+// (Apache-2.0).
+// Copyright 2024 ByteDance and/or its affiliates.
+// Copyright 2020 The OneFlow Authors.
+// Copyright 2021- HPC-AI Technology Inc.
+// Modified by Anthropic PBC (last changed 2026-12-12): normalizes rows of 256 values held in registers.
+namespace protenix_ln {
+
+// Arithmetic that rounds once per call and treats subnormal numbers as zero.
+__device__ __forceinline__ float add(float a, float b) {
+  float y;
+  asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
 }
 
+__device__ __forceinline__ float sub(float a, float b) {
+  float y;
+  asm("sub.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
+
+__device__ __forceinline__ float mul(float a, float b) {
+  float y;
+  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
+
+__device__ __forceinline__ float mul_add(float a, float b, float c) {
+  float y;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(y) : "f"(a), "f"(b), "f"(c));
+  return y;
+}
+
+// The GPU's approximation of 1 / sqrt(a).
+__device__ __forceinline__ float fast_rsqrt(float a) {
+  float y;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(a));
+  return y;
+}
+
+// Apply Protenix's LayerNorm to R rows of 256 values, in place.
+//
+// The whole warp must call this. Lane l holds columns 8l to 8l + 7 of each row x, of the weight w and
+// of the bias b, all converted from bf16. The caller converts the results to bf16.
+//
+// Follows LayerNormForwardV2 in Protenix 2.0.0's layer_norm_cuda_kernel.cu.
+template <int R>
+__device__ __forceinline__ void layer_norm_rows(float (&x)[R][8], const float (&w)[8], const float (&b)[8], float eps) {
+  // Find the mean of this lane's values and their sum of squared deviations, as in WelfordOnline.
+  float mean[R] = {}, m2[R] = {};
+  for (int r = 0; r < R; ++r) {
+    for (int i = 0; i < 8; ++i) {
+      const float delta = sub(x[r][i], mean[r]);
+      mean[r] = mul_add(delta, 1.f / (i + 1), mean[r]);
+      m2[r] = mul_add(delta, sub(x[r][i], mean[r]), m2[r]);
+    }
+  }
+
+  // Combine the lanes, as in WelfordWarpAllReduce. Each step merges two groups of `count` values.
+  for (int mask = 16, count = 8; mask >= 1; mask /= 2, count *= 2) {
+    for (int r = 0; r < R; ++r) {
+      const float other_mean = __shfl_xor_sync(0xffffffff, mean[r], mask);
+      const float other_m2 = __shfl_xor_sync(0xffffffff, m2[r], mask);
+      const float delta = sub(other_mean, mean[r]);
+      mean[r] = mul_add(delta, 0.5f, mean[r]);
+      m2[r] = add(m2[r], mul_add(mul(mul(delta, delta), count), 0.5f, other_m2));
+    }
+  }
+
+  // Normalize, then apply the weight and the bias.
+  for (int r = 0; r < R; ++r) {
+    const float variance = fmaxf(mul(m2[r], 1.f / 256), 0.f);
+    const float inv_std = fast_rsqrt(add(variance, eps));
+    for (int i = 0; i < 8; ++i) x[r][i] = mul_add(mul(sub(x[r][i], mean[r]), inv_std), w[i], b[i]);
+  }
+}
+
+}  // namespace protenix_ln
+
+__device__ __forceinline__ float bf16lo(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float bf16hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
+// Apply LayerNorm to R rows per warp. `v` and `out` hold this lane's 8 bf16 columns of each row.
 template <int R>
 __device__ __forceinline__ void ln_rows_lane_multi(uint4 (&v)[R], uint4 g, uint4 b, float eps, uint4 (&out)[R]) {
-  float x[R][8], mean[R], m2[R], count[R];
+  float x[R][8];
   CUTE_UNROLL
   for (int rr = 0; rr < R; ++rr) {
     x[rr][0] = bf16lo(v[rr].x); x[rr][1] = bf16hi(v[rr].x); x[rr][2] = bf16lo(v[rr].y); x[rr][3] = bf16hi(v[rr].y);
     x[rr][4] = bf16lo(v[rr].z); x[rr][5] = bf16hi(v[rr].z); x[rr][6] = bf16lo(v[rr].w); x[rr][7] = bf16hi(v[rr].w);
-    mean[rr] = 0.f; m2[rr] = 0.f; count[rr] = 0.f;
-  }
-  CUTE_UNROLL
-  for (int i = 0; i < 8; ++i) {
-    CUTE_UNROLL
-    for (int rr = 0; rr < R; ++rr) {
-      count[rr] = ftz_add(count[rr], 1.f); float rc = ftz_rcp(count[rr]);
-      float d1 = ftz_sub(x[rr][i], mean[rr]); mean[rr] = ftz_fma(d1, rc, mean[rr]); float d2 = ftz_sub(x[rr][i], mean[rr]); m2[rr] = ftz_fma(d1, d2, m2[rr]);
-    }
-  }
-  CUTE_UNROLL
-  for (int mask = 16; mask >= 1; mask >>= 1) {
-    float bm[R], bm2[R], bc[R];
-    CUTE_UNROLL
-    for (int rr = 0; rr < R; ++rr) { bm[rr] = __shfl_xor_sync(0xffffffffu, mean[rr], mask); bm2[rr] = __shfl_xor_sync(0xffffffffu, m2[rr], mask); bc[rr] = __shfl_xor_sync(0xffffffffu, count[rr], mask); }
-    CUTE_UNROLL
-    for (int rr = 0; rr < R; ++rr) {
-      if (bc[rr] != 0.f) {
-        float nc = ftz_add(count[rr], bc[rr]); float rc = ftz_rcp(nc); float delta = ftz_sub(bm[rr], mean[rr]);
-        float dd = ftz_mul(delta, delta); float nb = ftz_mul(bc[rr], rc); float ddc = ftz_mul(count[rr], dd);
-        mean[rr] = ftz_fma(nb, delta, mean[rr]); float t = ftz_fma(nb, ddc, bm2[rr]); m2[rr] = ftz_add(m2[rr], t); count[rr] = nc;
-      }
-    }
   }
   float gg[8] = {bf16lo(g.x), bf16hi(g.x), bf16lo(g.y), bf16hi(g.y), bf16lo(g.z), bf16hi(g.z), bf16lo(g.w), bf16hi(g.w)};
   float bb[8] = {bf16lo(b.x), bf16hi(b.x), bf16lo(b.y), bf16hi(b.y), bf16lo(b.z), bf16hi(b.z), bf16lo(b.w), bf16hi(b.w)};
+  protenix_ln::layer_norm_rows<R>(x, gg, bb, eps);
   CUTE_UNROLL
   for (int rr = 0; rr < R; ++rr) {
-    float var = ftz_mul(ftz_rcp(count[rr]), m2[rr]); var = ftz_max(var, 0.f); float inv = ftz_rsqrt(ftz_add(var, eps));
-    float o[8];
-    CUTE_UNROLL
-    for (int i = 0; i < 8; ++i) { float t = ftz_mul(inv, ftz_sub(x[rr][i], mean[rr])); o[i] = ftz_fma(t, gg[i], bb[i]); }
+    const float (&o)[8] = x[rr];
     out[rr].x = pack_bf16x2(o[0], o[1]); out[rr].y = pack_bf16x2(o[2], o[3]); out[rr].z = pack_bf16x2(o[4], o[5]); out[rr].w = pack_bf16x2(o[6], o[7]);
   }
 }
-// standalone form (load-time check of the LN arithmetic against the LayerNorm module on real rows): one warp per row, global in / global out.
+// Standalone LayerNorm for load-time checks, one warp per row.
 __global__ void ln_rows_kernel(T const* __restrict__ x, int ld_x, T const* __restrict__ g, T const* __restrict__ b, T* __restrict__ y, int ld_y, int M, float eps) {
   int lane = threadIdx.x & 31; long row = (long(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   if (row >= M) return;
-  uint4 v = *reinterpret_cast<uint4 const*>(x + row * ld_x + 8 * lane);
+  uint4 v[1] = {*reinterpret_cast<uint4 const*>(x + row * ld_x + 8 * lane)}, o[1];
   uint4 gv = *reinterpret_cast<uint4 const*>(g + 8 * lane), bv = *reinterpret_cast<uint4 const*>(b + 8 * lane);
-  uint4 o = ln_row_lane(v, gv, bv, eps);
-  *reinterpret_cast<uint4*>(y + row * ld_y + 8 * lane) = o;
+  ln_rows_lane_multi<1>(v, gv, bv, eps, o);
+  *reinterpret_cast<uint4*>(y + row * ld_y + 8 * lane) = o[0];
 }
 
 template <class CFG, bool LN, int LNR, class TmaY, class TmaW1, class TmaW2>
@@ -211,7 +231,7 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
   const uint16_t mask = uint16_t((1u << kCluster) - 1u);
 
   if (wg == 0) {
-    // =============================== producer warpgroup: warp 0 -> y + W1 ring, warp 1 -> W2 ring ===============================
+    // Producer: warp 0 loads y and W1, warp 1 loads W2.
     cutlass::arch::warpgroup_reg_dealloc<24>();
     if (warp_idx == 0 && lane_predicate) {
       Tensor mY  = tma_y.get_tma_tensor(make_shape(M, Int<kC>{}));
@@ -220,7 +240,7 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
       FullBar::arrive_and_expect_tx(&smem.y_full, int(sizeof(T)) * kBM * kC);
       copy(tma_y.with(smem.y_full), tYg, tYs);
       Tensor mW1 = tma_w1.get_tma_tensor(make_shape(2 * NH, Int<kC>{}));
-      Tensor gW1 = local_tile(mW1, make_shape(Int<2 * BH>{}, Int<kC>{}), make_coord(_, 0));                              // (2BH, 256, nchunk)
+      Tensor gW1 = local_tile(mW1, make_shape(Int<2 * BH>{}, Int<kC>{}), make_coord(_, 0));
       auto [tW1g, tW1s] = tma_partition(tma_w1, cta_rank, Layout<Int<kCluster>>{}, group_modes<0,2>(sW1), group_modes<0,2>(gW1));
       constexpr int kBytesW1 = int(sizeof(T)) * 2 * BH * kC;
       Ring<S1> p1(1);
@@ -232,7 +252,7 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
       }
     } else if (warp_idx == 1 && lane_predicate) {
       Tensor mW2 = tma_w2.get_tma_tensor(make_shape(Int<kC>{}, NH));
-      Tensor gW2 = local_tile(mW2, make_shape(Int<kC>{}, Int<BH>{}), make_coord(0, _));                                    // (256, BH, nchunk)
+      Tensor gW2 = local_tile(mW2, make_shape(Int<kC>{}, Int<BH>{}), make_coord(0, _));
       auto [tW2g, tW2s] = tma_partition(tma_w2, cta_rank, Layout<Int<kCluster>>{}, group_modes<0,2>(sW2), group_modes<0,2>(gW2));
       constexpr int kBytesW2 = int(sizeof(T)) * kC * BH;
       Ring<S2> p2(1);
@@ -244,7 +264,6 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
       }
     }
   } else {
-    // =============================== consumer warpgroups ===============================
     cutlass::arch::warpgroup_reg_alloc<240>();
     const int cw = wg - 1;
     typename CFG::Mma1 mma1; typename CFG::Mma2 mma2; typename CFG::MmaH mmah;
@@ -253,31 +272,31 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
     auto wgs1 = mma1.get_slice(Int<0>{});
     auto wgs2 = mma2.get_slice(Int<0>{});
     auto thr2 = mma2.get_thread_slice(tid);
-    Tensor sYw = local_tile(sY, make_shape(Int<64>{}, Int<kC>{}), make_coord(cw, 0));           // (64, 256): this warpgroup's rows (cw is warp-uniform)
-    Tensor tCrY  = wgs1.make_fragment_A(wgs1.partition_A(sYw));                                  // (MMA, 1, 16)
-    Tensor tCrW1 = wgs1.make_fragment_B(wgs1.partition_B(sW1));                                  // (MMA, 1, 16, S1)
-    Tensor tCrW2 = wgs2.make_fragment_B(wgs2.partition_B(sW2));                                  // (MMA, 1, BH/16, S2)
+    Tensor sYw = local_tile(sY, make_shape(Int<64>{}, Int<kC>{}), make_coord(cw, 0));
+    Tensor tCrY  = wgs1.make_fragment_A(wgs1.partition_A(sYw));
+    Tensor tCrW1 = wgs1.make_fragment_B(wgs1.partition_B(sW1));
+    Tensor tCrW2 = wgs2.make_fragment_B(wgs2.partition_B(sW2));
     constexpr int KB1 = decltype(size<2>(tCrW1))::value, KB2 = decltype(size<2>(tCrW2))::value;
     static_assert(KB1 == kC / 16 && KB2 == BH / 16 && decltype(size<2>(tCrY))::value == KB1, "k blocks");
-    Tensor acc1  = partition_fragment_C(mma1, make_shape(Int<64>{}, Int<2 * BH>{}));              // GEMM1 accumulator (a | b halves)
-    Tensor acc2  = partition_fragment_C(mma2, make_shape(Int<64>{}, Int<kC>{}));                   // 128 fp32 / thread
-    Tensor accH  = partition_fragment_C(mmah, make_shape(Int<64>{}, Int<BH>{}));                  // layout donor
-    Tensor rHa = make_tensor<T>(convert_layout_acc_Aregs(accH.layout()));                          // ((2,2,2), 1, BH/16) bf16, double-buffered:
-    Tensor rHb = make_tensor<T>(convert_layout_acc_Aregs(accH.layout()));                          //   h(c) is written while GEMM2(c-1) still reads the other buffer
+    // GEMM1 accumulator for the Wa and Wb projections.
+    Tensor acc1  = partition_fragment_C(mma1, make_shape(Int<64>{}, Int<2 * BH>{}));
+    Tensor acc2  = partition_fragment_C(mma2, make_shape(Int<64>{}, Int<kC>{}));
+    Tensor accH  = partition_fragment_C(mmah, make_shape(Int<64>{}, Int<BH>{}));
+    Tensor rHa = make_tensor<T>(convert_layout_acc_Aregs(accH.layout()));  // Double-buffered bf16 SwiGLU output.
+    Tensor rHb = make_tensor<T>(convert_layout_acc_Aregs(accH.layout()));
     Tensor rHa32 = recast<uint32_t>(rHa); Tensor rHb32 = recast<uint32_t>(rHb);
     constexpr int NV_H = decltype(size(rHa))::value;
     static_assert(NV_H % 2 == 0 && decltype(size(rHa32))::value * 2 == NV_H, "uint32 view pairs consecutive bf16 elements");
     static_assert(NV_H * 2 == decltype(size(acc1))::value && decltype(size<2>(rHa))::value == KB2, "a|b halves / k blocks");
     const bool leader = (tid % 32) == 0;
-    // Ping-pong (FlashAttention-3 style): the two consumer warpgroups take turns ISSUING their wgmma batches (named barriers 1 and 2), so the tensor
-    // core executes WG0's batch, then WG1's, ... and each warpgroup's SwiGLU runs while the other warpgroup's GEMMs execute (instead of both
-    // warpgroups waiting on the same TMA barrier, issuing together, and doing their ALU phases together with the tensor core idle).
+    // Ping-pong (FlashAttention-3 style): the consumer warpgroups take turns issuing wgmma, so
+    // one's SwiGLU overlaps the other's GEMMs.
     auto tc_acquire = [&]() { cutlass::arch::NamedBarrier::sync(256, 1 + cw); };
     auto tc_handoff = [&]() { cutlass::arch::NamedBarrier::arrive(256, 2 - cw); };
-    if (cw == 1) cutlass::arch::NamedBarrier::arrive(256, 1);                                    // WG0 issues first
+    if (cw == 1) cutlass::arch::NamedBarrier::arrive(256, 1);  // Consumer warpgroup 0 issues first.
     const int row0 = int(blockIdx.x) * kBM + 64 * cw;
-    constexpr int VEC_PER_ROW = kC * int(sizeof(T)) / 16;                                       // 32 x 16-byte vectors per row
-    constexpr int NVEC = (64 * VEC_PER_ROW) / 128;                                               // 16 vectors per thread (a warp covers one row per step)
+    constexpr int VEC_PER_ROW = kC * int(sizeof(T)) / 16;
+    constexpr int NVEC = (64 * VEC_PER_ROW) / 128;
     uint4 resv[NVEC];
     auto prefetch_residual = [&]() {
       if (has_res) {
@@ -289,7 +308,7 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
       }
     };
     auto release = [&](uint64_t* bar) { if (leader) { for (uint32_t r = 0; r < uint32_t(kCluster); ++r) { EmptyBar::arrive(bar, r, 1u); } } };
-    auto issue_gemm1 = [&](int slot) {                                 // acc1 = y . W1(slot)^T, one ascending k16 chain, left in flight
+    auto issue_gemm1 = [&](int slot) {  // Compute acc1 = y @ W1[slot]^T asynchronously.
       warpgroup_fence_operand(acc1);
       warpgroup_arrive();
       mma1.accumulate_ = GMMA::ScaleOut::Zero;
@@ -297,41 +316,40 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
       for (int k = 0; k < KB1; ++k) { gemm(mma1, tCrY(_, _, k), tCrW1(_, _, k, slot), acc1); mma1.accumulate_ = GMMA::ScaleOut::One; }
       warpgroup_commit_batch();
     };
-    auto issue_gemm2 = [&](int slot, auto& rH, auto& rH32) {           // acc2 += h . W2(slot)^T (h = rH registers), left in flight
+    auto issue_gemm2 = [&](int slot, auto& rH, auto& rH32) {  // Compute acc2 += rH @ W2[slot]^T asynchronously.
       warpgroup_fence_operand(acc2); warpgroup_fence_operand(rH32);
       warpgroup_arrive();
       CUTE_UNROLL
       for (int k = 0; k < KB2; ++k) { gemm(mma2, rH(_, _, k), tCrW2(_, _, k, slot), acc2); }
       warpgroup_commit_batch();
     };
-    auto swiglu_to = [&](auto& rH32) {                                 // h(c) <- SwiGLU of the retired GEMM1 accumulator (reads acc1 only: no in-place accumulator
-      CUTE_UNROLL                                                      // writes, so no register renaming is needed while GEMM2(c-1) is still pending)
+    auto swiglu_to = [&](auto& rH32) {  // GEMM1 must have finished writing acc1.
+      CUTE_UNROLL
       for (int i = 0; i < NV_H; i += 2) { rH32(i / 2) = swiglu_pair(acc1(i), acc1(i + 1), acc1(i + NV_H), acc1(i + 1 + NV_H)); }
     };
     FullBar::wait(&smem.y_full, 0);
     if constexpr (LN) {
-      // sY holds the RAW rows here; normalize this warpgroup's 64 rows in place (warp w: rows 16w..16w+15, one full warp per row = the stock lane mapping),
-      // then make the generic-proxy smem writes visible to the async proxy (wgmma reads sY through descriptors) and sync the warpgroup.
+      // sY holds the raw rows here. Normalize this warpgroup's 64 rows in place with one full warp
+      // per row, which repeats Protenix's lane mapping. Then make the generic-proxy writes visible
+      // to the async proxy, which wgmma uses to read sY, and sync the warpgroup.
       const int lane = tid & 31, wq = tid >> 5;
       const uint4 gv = *reinterpret_cast<uint4 const*>(lnw + 8 * lane), bv = *reinterpret_cast<uint4 const*>(lnb + 8 * lane);
       CUTE_UNROLL
-      for (int j0 = 0; j0 < 16; j0 += LNR) {                          // LNR independent rows in flight per warp (the per-row chains are latency-bound)
+      for (int j0 = 0; j0 < 16; j0 += LNR) {  // Several rows per warp in flight to hide latency.
         uint4* p[LNR]; uint4 v[LNR], o[LNR];
         CUTE_UNROLL
         for (int rr = 0; rr < LNR; ++rr) { p[rr] = reinterpret_cast<uint4*>(&sYw(16 * wq + j0 + rr, 8 * lane)); v[rr] = *p[rr]; }
         ln_rows_lane_multi<LNR>(v, gv, bv, eps, o);
+        // Rows past M keep the TMA zero fill.
         CUTE_UNROLL
-        for (int rr = 0; rr < LNR; ++rr) { if (row0 + 16 * wq + j0 + rr < M) *p[rr] = o[rr]; }   // rows past M keep the TMA zero-fill (never stored)
+        for (int rr = 0; rr < LNR; ++rr) { if (row0 + 16 * wq + j0 + rr < M) *p[rr] = o[rr]; }
       }
       cutlass::arch::fence_view_async_shared();
       cutlass::arch::NamedBarrier::sync(128, 3 + cw);
     }
     clear(acc2);
     Ring<S1> r1(0); Ring<S2> r2(0);
-    // Schedule (per consumer warpgroup; wgmma group count is 0 or 1 at every loop boundary, bodies are branch-free):
-    //   prologue : G1(0); wait<0>; SwiGLU(0) -> hA
-    //   step(c)  : issue G1(c); issue G2(c-1)[h_prev]; wait<1> (=> G1(c) and G2(c-2) retired); release W1(c), W2(c-2); SwiGLU(c): acc1 -> h_cur
-    //   final    : G2(last)[h_last]; wait<0>; release
+    // Pipeline: SwiGLU of chunk c overlaps GEMM2 of chunk c-1.
     int prev_s2 = -1;
     {
       int s1 = r1.idx; uint32_t p1 = r1.phase; r1.advance();
@@ -344,44 +362,44 @@ void kernel(int M, int NH, __grid_constant__ TmaY const tma_y, __grid_constant__
     }
     auto step = [&](auto& h_prev, auto& h_prev32, auto& h_cur32) {
       int s1 = r1.idx; uint32_t p1 = r1.phase; r1.advance();
-      int s2 = r2.idx; uint32_t p2 = r2.phase; r2.advance();          // W2 slot of chunk c-1
+      int s2 = r2.idx; uint32_t p2 = r2.phase; r2.advance();
       FullBar::wait(&smem.w1_full[s1], p1);
       FullBar::wait(&smem.w2_full[s2], p2);
       tc_acquire();
-      issue_gemm1(s1);                                                 // G1(c)
-      issue_gemm2(s2, h_prev, h_prev32);                               // G2(c-1)
+      issue_gemm1(s1);
+      issue_gemm2(s2, h_prev, h_prev32);
       tc_handoff();
-      warpgroup_wait<1>();                                             // G1(c) retired (and G2(c-2)); G2(c-1) may run on
+      warpgroup_wait<1>();  // GEMM1(c) has retired. GEMM2(c-1) may still be running.
       warpgroup_fence_operand(acc1);
       release(&smem.w1_empty[s1]);
       if (prev_s2 >= 0) release(&smem.w2_empty[prev_s2]);
       prev_s2 = s2;
-      swiglu_to(h_cur32);                                              // overlaps G2(c-1) on the tensor core
+      swiglu_to(h_cur32);
     };
-    // chunks 1..nchunk-1 (nchunk even -> odd count): pairs (hA->hB, hB->hA) then one last step writing hB
+    // nchunk is even, so the final step writes rHb.
     for (int c = 1; c + 1 < nchunk; c += 2) { step(rHa, rHa32, rHb32); step(rHb, rHb32, rHa32); }
     step(rHa, rHa32, rHb32);
     {
       int s2 = r2.idx; uint32_t p2 = r2.phase; r2.advance();
       FullBar::wait(&smem.w2_full[s2], p2);
-      tc_acquire(); issue_gemm2(s2, rHb, rHb32); tc_handoff();         // G2(last)
-      prefetch_residual();                                             // residual rows stream in under the last GEMM2
+      tc_acquire(); issue_gemm2(s2, rHb, rHb32); tc_handoff();
+      prefetch_residual();  // Load residual rows while the last GEMM2 runs.
       warpgroup_wait<0>();
       warpgroup_fence_operand(acc2);
       release(&smem.w2_empty[prev_s2]); release(&smem.w2_empty[s2]);
     }
-    // ---- epilogue.  Stage this warpgroup's [64, 256] output tile (bf16-rounded = the stock rounding of the fp32 GEMM result) through ITS OWN rows of
-    // the y tile in SMEM (dead once this warpgroup's last GEMM1 retired; the other warpgroup never reads them), then stream out coalesced 16-byte
-    // vectors with the residual add (bf16(fp32(x) + fp32(u)) = the stock `z += u` rounding); the residual vectors were prefetched under the last GEMM2.
+    // Epilogue: stage the output in this warpgroup's sY rows, then store 16-byte vectors, adding
+    // the residual if present.
     {
       Tensor cO = make_identity_tensor(make_shape(Int<64>{}, Int<kC>{}));
-      Tensor tCcO = thr2.partition_C(cO);                                        // (row, col) of each accumulator value; (i, i+1) = adjacent columns
+      Tensor tCcO = thr2.partition_C(cO);
       CUTE_UNROLL
       for (int i = 0; i < size(acc2); i += 2) {
         int r = get<0>(tCcO(i)), col = get<1>(tCcO(i));
-        *reinterpret_cast<uint32_t*>(&sYw(r, col)) = pack_bf16x2(acc2(i), acc2(i + 1));   // swizzle keeps 16-byte chunks intact -> (col, col+1) adjacent
+        // The swizzle keeps (col, col+1) adjacent.
+        *reinterpret_cast<uint32_t*>(&sYw(r, col)) = pack_bf16x2(acc2(i), acc2(i + 1));
       }
-      cutlass::arch::NamedBarrier::sync(128, 3 + cw);                             // this warpgroup only
+      cutlass::arch::NamedBarrier::sync(128, 3 + cw);
       CUTE_UNROLL
       for (int j = 0; j < NVEC; ++j) {
         int v = tid + 128 * j, r = v / VEC_PER_ROW, c8 = (v % VEC_PER_ROW) * 8;
@@ -432,10 +450,10 @@ template <int BH, int S1, int S2> int64_t smem_of() { return int64_t(sizeof(type
 inline void silu_table_launch(torch::Tensor out) { silu_table_kernel<<<256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<__nv_bfloat16*>(out.data_ptr())); C10_CUDA_CHECK(cudaGetLastError()); }
 }  // namespace flash_transition
 
-// ---- host entry points -------------------------------------------------------------------------------------------------------------------------
-// flash_transition(y, w1p, wo, res, out):  y [M,256] bf16 (LayerNorm output, unit column stride, 16-byte aligned rows);  w1p [2*NH,256] bf16 = per hidden
-// chunk j of 32: rows [64j,64j+32) = Wa[32j:32j+32], rows [64j+32,64j+64) = Wb[32j:32j+32];  wo [256,NH] bf16 (= linear_no_bias.weight);  res [M,256] bf16 or
-// None;  out [M,256] bf16 (written; must not alias y).  NH % 64 == 0.  One instantiation: 32-wide hidden chunks, rings of 3 (W1) and 4 (Wo) slots.
+// Run the fused Transition on LayerNorm output `y`, which is [M, 256] bf16 with 16-byte aligned
+// rows. `w1p` is [2*NH, 256] and alternates 32-row chunks of Wa and Wb. `wo` is the [256, NH]
+// weight of linear_no_bias. `out` and the optional residual `res` are [M, 256], and `out` must not
+// alias `y`.
 constexpr int kBH = 32, kS1 = 3, kS2 = 4;
 void flash_transition_fwd(torch::Tensor y, torch::Tensor w1p, torch::Tensor wo, c10::optional<torch::Tensor> res, torch::Tensor out) {
   const at::cuda::OptionalCUDAGuard guard(y.device());
@@ -445,9 +463,8 @@ void flash_transition_fwd(torch::Tensor y, torch::Tensor w1p, torch::Tensor wo, 
   TORCH_CHECK((reinterpret_cast<uintptr_t>(y.data_ptr()) % 16) == 0 && (reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) == 0 && (!res.has_value() || (reinterpret_cast<uintptr_t>(res->data_ptr()) % 16) == 0), "flash_transition: 16-byte alignment");
   flash_transition::launch<kBH, kS1, kS2, false, 1>(y, w1p, wo, res, out, nullptr, nullptr, 0.f);
 }
-// flash_transition_ln(x, w1p, wo, res, out, ln_w, ln_b, eps): same statement with the LayerNorm computed in-kernel from the RAW rows x (bf16 [M,256]);
-// ln_w / ln_b = the LayerNorm weight / bias cast to bf16 ([256], contiguous); eps = its epsilon.  out must not alias x.
-constexpr int kLNR = 4;      // rows in flight per warp in the LayerNorm prologue
+// Like flash_transition_fwd, but compute the LayerNorm in-kernel from raw rows x. `out` must not alias `x`.
+constexpr int kLNR = 4;
 void flash_transition_ln_fwd(torch::Tensor x, torch::Tensor w1p, torch::Tensor wo, c10::optional<torch::Tensor> res, torch::Tensor out, torch::Tensor ln_w, torch::Tensor ln_b, double eps) {
   const at::cuda::OptionalCUDAGuard guard(x.device());
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && w1p.scalar_type() == torch::kBFloat16 && wo.scalar_type() == torch::kBFloat16 && out.scalar_type() == torch::kBFloat16, "flash_transition_ln: dtypes must be bf16");
@@ -459,7 +476,6 @@ void flash_transition_ln_fwd(torch::Tensor x, torch::Tensor w1p, torch::Tensor w
   auto lw = reinterpret_cast<flash_transition::T const*>(ln_w.data_ptr()); auto lb = reinterpret_cast<flash_transition::T const*>(ln_b.data_ptr());
   flash_transition::launch<kBH, kS1, kS2, true, kLNR>(x, w1p, wo, res, out, lw, lb, float(eps));
 }
-// ln_rows(x, ln_w, ln_b, y, eps): y = LayerNorm(x) rows with the in-kernel arithmetic (load-time check against the LayerNorm module on real rows).
 void ln_rows(torch::Tensor x, torch::Tensor ln_w, torch::Tensor ln_b, torch::Tensor y, double eps) {
   const at::cuda::OptionalCUDAGuard guard(x.device());
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && y.scalar_type() == torch::kBFloat16 && ln_w.scalar_type() == torch::kBFloat16 && ln_b.scalar_type() == torch::kBFloat16, "ln_rows: dtypes");

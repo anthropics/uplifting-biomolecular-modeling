@@ -1,10 +1,11 @@
-"""Tests of the kit-local weights digest memo (a core recipe; only the import line is specific to this package)."""
+"""Tests for the cached SHA-256 digests of weight files."""
+
 import json
 import os
 
 import pytest
 
-from af3_jax_opt import digest_memo as dm  # KIT: af3_jax_opt
+from af3_jax_opt import digest_memo as dm
 from af3_jax_opt import outputs
 
 
@@ -48,7 +49,7 @@ def test_a_changed_stat_key_is_hashed_again(tmp_path):
 def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
     f = _write(tmp_path / "w.bin", b"x" * 100)
     memo = str(tmp_path / "memo")
-    dm.digest(f, memo, hasher=lambda p: "1" * 64)  # a stale entry
+    dm.digest(f, memo, hasher=lambda p: "1" * 64)
     calls = []
     h, c = dm.digest(f, memo, refresh=True, hasher=lambda p: calls.append(p) or dm.sha256_file(p))
     assert calls == [os.path.realpath(f)] and c is None and h == dm.sha256_file(f)
@@ -58,7 +59,7 @@ def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
 
 def test_the_digest_decides_not_the_stat(tmp_path):
     a = _write(tmp_path / "a.bin", b"x" * 100)
-    b = _write(tmp_path / "b.bin", b"z" * 100)  # same size, other bytes
+    b = _write(tmp_path / "b.bin", b"z" * 100)  # Same size, different bytes.
     memo = str(tmp_path / "memo")
     ha, _ = dm.digest(a, memo)
     hb, cb = dm.digest(b, memo)
@@ -74,17 +75,22 @@ def test_a_corrupt_memo_file_is_ignored_not_trusted(tmp_path):
     assert c is None and h == dm.sha256_file(f)
 
 
-# --- merged from test_outputs.py (file consolidation, tests unchanged) ---
-
 CIF = "data_x\n_ma_model_list.model_id 1\n_atom_site.id 1\n"
 
 
 def test_output_set(tmp_path):
-    d = tmp_path / "item" / "seed-1_sample-0"; d.mkdir(parents=True)
-    (d / "item_model.cif").write_text(CIF); (d / "item_confidences.json").write_text("{}"); (d / "item_summary_confidences.json").write_text("{}")
-    (tmp_path / "item" / "item_ranking_scores.csv").write_text("x")                           # not in the prediction set
-    (tmp_path / "item" / "item_model.cif").write_text(CIF)                                       # the top-level copy: not seed-level
+    d = tmp_path / "item" / "seed-1_sample-0"
+    d.mkdir(parents=True)
+    (d / "item_model.cif").write_text(CIF)
+    (d / "item_confidences.json").write_text("{}")
+    (d / "item_summary_confidences.json").write_text("{}")
+    (tmp_path / "item" / "item_ranking_scores.csv").write_text("x")
+    (tmp_path / "item" / "item_model.cif").write_text(CIF)
     files = outputs.output_files(str(tmp_path))
-    assert files == ["item/seed-1_sample-0/item_confidences.json", "item/seed-1_sample-0/item_model.cif", "item/seed-1_sample-0/item_summary_confidences.json"]
+    assert files == [
+        "item/seed-1_sample-0/item_confidences.json",
+        "item/seed-1_sample-0/item_model.cif",
+        "item/seed-1_sample-0/item_summary_confidences.json",
+    ]
     assert outputs.count_predictions(str(tmp_path)) == 1
     assert outputs.expected_predictions(["--num_diffusion_samples=3"], 2) == 6

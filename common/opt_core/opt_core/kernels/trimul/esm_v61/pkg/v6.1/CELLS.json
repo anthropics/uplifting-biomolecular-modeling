@@ -2,28 +2,16 @@
  "package": "esmfold2_trimul",
  "version": "v6.1",
  "sealed": "2026-09-11",
- "op": "as ../v6/CELLS.json (ESMFold2 TriangleMultiplication incl. residual; K1 -> bmm -> K3)",
- "kernels": {
-  "stock_fused": "upstream fused backend = STOCK",
-  "t9_opt_core_fpf_trimul_v4": "opt_core fpf_trimul_v4 4.4.2 via the kit route (the opt_core kernel of this op)",
-  "v5": "src/ef2_trimul_v5.py Triton route (unchanged from v6)",
-  "v6": "the route with K3 = k3v6.1 (bin/k3v6.1_fastsig1_lnfold1.sm_90a.cubin: the FIXED kernel of record)",
-  "k3_t9math_v5src": "K3 ALONE: t9's K3 operations compiled from the v5 source (proxy for opt_core's K3)",
-  "k3v5_sigmoid": "K3 ALONE: v5 Triton K3 with tanh.approx sigmoid",
-  "k3cute_fs1_lf1": "K3 ALONE: k3v6.1 of record",
-  "k3cute_fs0_lf1": "K3 ALONE: k3v6.1 exact-sigmoid build"
- },
+ "op": "ESMFold2 TriangleMultiplication incl. residual; K1 -> bmm -> K3",
  "baseline_columns": {
-  "vs_stock": "stock ms / kernel ms (whole rows)",
-  "vs_opt_core_kernel": "t9 (whole) or t9-math K3 proxy (K3 rows) ms / kernel ms",
-  "vs_v6_unfixed_same_kernel": "../v6 CELLS row of the same kernel name (unfixed cubin, earlier session of the same box) ms / this ms"
+  "vs_stock": "speedup over stock_fused",
+  "vs_opt_core_kernel": "speedup over fpf_trimul_v4, or for K3 alone over a stand-in for its K3"
  },
- "unit": "ms per call; tflops as ../v6",
- "protocol": "as ../v6/CELLS.json (CUDA events; interleaved bursts 3 x 20, min of per-round medians; ~3 s sustained with nvidia-smi clocks/power)",
+ "unit": "ms per call",
  "device": "NVIDIA H100 80GB HBM3 (SXM, 700 W limit, 132 SMs, max SM clock 1980 MHz)",
  "stack": "torch 2.13.0+cu130, triton 3.7.1, CUDA 13.0, NVRTC 13.0.88, nvidia-cutlass 4.2.0.0, python 3.12",
  "fix": "k3v6 release-ordering fix (src/PATCHES/k3v6_release_ordering_fix.diff): both consumer-side slot releases (empty_stage after the x^T/z ldmatrix copies, empty_res after the residual ldmatrix) are issued only after every ldmatrix instruction that read the slot has returned its data \u2014 one destination register per ldmatrix XOR-ed, warp-reduced (__reduce_or_sync), AND-ed with a run-time zero (%dynamic_smem_size >> 20) and added to the arrive's address, so the SYNCS.ARRIVE carries a true data dependency on the loads (SASS: every LDSM between the slot's PHASECHK and its release is covered by a scoreboard wait, its own or a later in-order LDSM's) \u2014 plus fence.proxy.async.shared::cta before the arrive (generic-proxy reads ordered before the async-proxy TMA write the release permits). Arithmetic unchanged: the v6 sealed vectors replay BITWISE with these cubins.",
- "coverage_rule": "every LDSM between a slot's SYNCS.PHASECHK (full wait) and its release SYNCS.ARRIVE is covered before the arrive by a wait-mask on its OWN scoreboard ('own') or on the scoreboard of a LATER LDSM of the same warp ('via_later': shared-memory loads of a warp return in order \u2014 the basis on which ptxas itself elides scoreboards of earlier loads). Per site lists below; acceptance of 'via_later' is the reviewer's ruling to make.",
+ "coverage_rule": "every LDSM between a slot's SYNCS.PHASECHK (full wait) and its release SYNCS.ARRIVE is covered before the arrive by a wait-mask on its OWN scoreboard ('own') or on the scoreboard of a LATER LDSM of the same warp ('via_later': shared-memory loads of a warp return in order \u2014 the basis on which ptxas itself elides scoreboards of earlier loads). Per site lists below; they, and the 'via_later' rule, are not independently confirmed.",
  "cells": [
   {
    "cc": "9.0",
@@ -52,10 +40,8 @@
    "power_w_sustained": 256.83,
    "vs_opt_core_kernel": 0.446,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.005,
    "max_abs_err_vs_fp32": 0.3125,
-   "mean_abs_err_vs_fp32": 0.012812,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012812
   },
   {
    "cc": "9.0",
@@ -68,7 +54,7 @@
    "n_bucket": 128,
    "Np": 128,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.12429,
    "ms_sustained": 0.12512,
@@ -84,10 +70,8 @@
    "power_w_sustained": 278.78,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 2.244,
-   "vs_v6_unfixed_same_kernel": 1.019,
    "max_abs_err_vs_fp32": 0.3125,
-   "mean_abs_err_vs_fp32": 0.012811,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012811
   },
   {
    "cc": "9.0",
@@ -116,10 +100,8 @@
    "power_w_sustained": 298.76,
    "vs_opt_core_kernel": 1.12,
    "vs_stock": 2.513,
-   "vs_v6_unfixed_same_kernel": 1.02,
    "max_abs_err_vs_fp32": 0.3125,
-   "mean_abs_err_vs_fp32": 0.01281,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01281
   },
   {
    "cc": "9.0",
@@ -148,10 +130,8 @@
    "power_w_sustained": 242.0,
    "vs_opt_core_kernel": 0.626,
    "vs_stock": 1.404,
-   "vs_v6_unfixed_same_kernel": 1.021,
    "max_abs_err_vs_fp32": 0.61328,
-   "mean_abs_err_vs_fp32": 0.01621,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01621
   },
   {
    "cc": "9.0",
@@ -164,7 +144,7 @@
    "n_bucket": 128,
    "Np": 128,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.03814,
    "ms_sustained": 0.03731,
@@ -180,10 +160,8 @@
    "power_w_sustained": 249.33,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.01,
    "max_abs_err_vs_fp32": 0.3125,
-   "mean_abs_err_vs_fp32": 0.01281,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01281
   },
   {
    "cc": "9.0",
@@ -212,10 +190,8 @@
    "power_w_sustained": 267.55,
    "vs_opt_core_kernel": 0.968,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.03,
    "max_abs_err_vs_fp32": 0.3125,
-   "mean_abs_err_vs_fp32": 0.01281,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01281
   },
   {
    "cc": "9.0",
@@ -244,10 +220,8 @@
    "power_w_sustained": 259.53,
    "vs_opt_core_kernel": 0.338,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.015,
    "max_abs_err_vs_fp32": 0.61328,
-   "mean_abs_err_vs_fp32": 0.01621,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01621
   },
   {
    "cc": "9.0",
@@ -276,10 +250,8 @@
    "power_w_sustained": 191.87,
    "vs_opt_core_kernel": 0.341,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.019,
    "max_abs_err_vs_fp32": 0.61328,
-   "mean_abs_err_vs_fp32": 0.01621,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01621
   },
   {
    "cc": "9.0",
@@ -308,10 +280,8 @@
    "power_w_sustained": 249.31,
    "vs_opt_core_kernel": 0.466,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.042,
    "max_abs_err_vs_fp32": 0.39648,
-   "mean_abs_err_vs_fp32": 0.011928,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011928
   },
   {
    "cc": "9.0",
@@ -324,7 +294,7 @@
    "n_bucket": 128,
    "Np": 128,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.12664,
    "ms_sustained": 0.12467,
@@ -340,10 +310,8 @@
    "power_w_sustained": 272.69,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 2.147,
-   "vs_v6_unfixed_same_kernel": 1.01,
    "max_abs_err_vs_fp32": 0.39648,
-   "mean_abs_err_vs_fp32": 0.011927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011927
   },
   {
    "cc": "9.0",
@@ -372,10 +340,8 @@
    "power_w_sustained": 299.62,
    "vs_opt_core_kernel": 1.132,
    "vs_stock": 2.43,
-   "vs_v6_unfixed_same_kernel": 1.019,
    "max_abs_err_vs_fp32": 0.39648,
-   "mean_abs_err_vs_fp32": 0.011926,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011926
   },
   {
    "cc": "9.0",
@@ -404,10 +370,8 @@
    "power_w_sustained": 244.69,
    "vs_opt_core_kernel": 0.636,
    "vs_stock": 1.366,
-   "vs_v6_unfixed_same_kernel": 1.023,
    "max_abs_err_vs_fp32": 0.72974,
-   "mean_abs_err_vs_fp32": 0.01516,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01516
   },
   {
    "cc": "9.0",
@@ -420,7 +384,7 @@
    "n_bucket": 128,
    "Np": 128,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.03856,
    "ms_sustained": 0.03712,
@@ -436,10 +400,8 @@
    "power_w_sustained": 251.51,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.39648,
-   "mean_abs_err_vs_fp32": 0.011927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011927
   },
   {
    "cc": "9.0",
@@ -468,10 +430,8 @@
    "power_w_sustained": 259.775,
    "vs_opt_core_kernel": 0.962,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.007,
    "max_abs_err_vs_fp32": 0.39648,
-   "mean_abs_err_vs_fp32": 0.011926,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011926
   },
   {
    "cc": "9.0",
@@ -500,10 +460,8 @@
    "power_w_sustained": 255.04500000000002,
    "vs_opt_core_kernel": 0.342,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 0.72974,
-   "mean_abs_err_vs_fp32": 0.01516,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01516
   },
   {
    "cc": "9.0",
@@ -532,10 +490,8 @@
    "power_w_sustained": 192.5,
    "vs_opt_core_kernel": 0.343,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.006,
    "max_abs_err_vs_fp32": 0.72974,
-   "mean_abs_err_vs_fp32": 0.01516,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01516
   },
   {
    "cc": "9.0",
@@ -564,10 +520,8 @@
    "power_w_sustained": 691.11,
    "vs_opt_core_kernel": 0.806,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.019,
    "max_abs_err_vs_fp32": 0.42383,
-   "mean_abs_err_vs_fp32": 0.012695,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012695
   },
   {
    "cc": "9.0",
@@ -580,7 +534,7 @@
    "n_bucket": 256,
    "Np": 256,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.2337,
    "ms_sustained": 0.23715,
@@ -596,10 +550,8 @@
    "power_w_sustained": 657.45,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.241,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.42383,
-   "mean_abs_err_vs_fp32": 0.012694,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012694
   },
   {
    "cc": "9.0",
@@ -628,10 +580,8 @@
    "power_w_sustained": 653.08,
    "vs_opt_core_kernel": 1.037,
    "vs_stock": 1.287,
-   "vs_v6_unfixed_same_kernel": 1.003,
    "max_abs_err_vs_fp32": 0.42383,
-   "mean_abs_err_vs_fp32": 0.012696,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012696
   },
   {
    "cc": "9.0",
@@ -660,10 +610,8 @@
    "power_w_sustained": 591.48,
    "vs_opt_core_kernel": 1.137,
    "vs_stock": 1.411,
-   "vs_v6_unfixed_same_kernel": 1.039,
    "max_abs_err_vs_fp32": 1.10059,
-   "mean_abs_err_vs_fp32": 0.016137,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.016137
   },
   {
    "cc": "9.0",
@@ -676,7 +624,7 @@
    "n_bucket": 256,
    "Np": 256,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.10285,
    "ms_sustained": 0.10176,
@@ -692,10 +640,8 @@
    "power_w_sustained": 597.31,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.42383,
-   "mean_abs_err_vs_fp32": 0.012696,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012696
   },
   {
    "cc": "9.0",
@@ -724,10 +670,8 @@
    "power_w_sustained": 544.97,
    "vs_opt_core_kernel": 1.034,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.42383,
-   "mean_abs_err_vs_fp32": 0.012696,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012696
   },
   {
    "cc": "9.0",
@@ -756,10 +700,8 @@
    "power_w_sustained": 533.16,
    "vs_opt_core_kernel": 0.897,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.021,
    "max_abs_err_vs_fp32": 1.10059,
-   "mean_abs_err_vs_fp32": 0.016137,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.016137
   },
   {
    "cc": "9.0",
@@ -788,10 +730,8 @@
    "power_w_sustained": 426.485,
    "vs_opt_core_kernel": 0.905,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.026,
    "max_abs_err_vs_fp32": 1.10059,
-   "mean_abs_err_vs_fp32": 0.016137,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.016137
   },
   {
    "cc": "9.0",
@@ -820,10 +760,8 @@
    "power_w_sustained": 692.86,
    "vs_opt_core_kernel": 0.823,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.008,
    "max_abs_err_vs_fp32": 0.61719,
-   "mean_abs_err_vs_fp32": 0.011628,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011628
   },
   {
    "cc": "9.0",
@@ -836,7 +774,7 @@
    "n_bucket": 256,
    "Np": 256,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.23565,
    "ms_sustained": 0.2359,
@@ -852,10 +790,8 @@
    "power_w_sustained": 669.28,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.215,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 0.61719,
-   "mean_abs_err_vs_fp32": 0.011628,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011628
   },
   {
    "cc": "9.0",
@@ -884,10 +820,8 @@
    "power_w_sustained": 627.6,
    "vs_opt_core_kernel": 1.034,
    "vs_stock": 1.256,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.61719,
-   "mean_abs_err_vs_fp32": 0.011628,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011628
   },
   {
    "cc": "9.0",
@@ -916,10 +850,8 @@
    "power_w_sustained": 605.82,
    "vs_opt_core_kernel": 1.148,
    "vs_stock": 1.395,
-   "vs_v6_unfixed_same_kernel": 1.026,
    "max_abs_err_vs_fp32": 0.98828,
-   "mean_abs_err_vs_fp32": 0.014954,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014954
   },
   {
    "cc": "9.0",
@@ -932,7 +864,7 @@
    "n_bucket": 256,
    "Np": 256,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.10378,
    "ms_sustained": 0.10211,
@@ -948,10 +880,8 @@
    "power_w_sustained": 605.025,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.61719,
-   "mean_abs_err_vs_fp32": 0.011628,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011628
   },
   {
    "cc": "9.0",
@@ -980,10 +910,8 @@
    "power_w_sustained": 581.23,
    "vs_opt_core_kernel": 1.035,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.002,
    "max_abs_err_vs_fp32": 0.61719,
-   "mean_abs_err_vs_fp32": 0.011628,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011628
   },
   {
    "cc": "9.0",
@@ -1012,10 +940,8 @@
    "power_w_sustained": 523.46,
    "vs_opt_core_kernel": 0.916,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.015,
    "max_abs_err_vs_fp32": 0.98828,
-   "mean_abs_err_vs_fp32": 0.014954,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014954
   },
   {
    "cc": "9.0",
@@ -1044,10 +970,8 @@
    "power_w_sustained": 430.33500000000004,
    "vs_opt_core_kernel": 0.925,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.014,
    "max_abs_err_vs_fp32": 0.98828,
-   "mean_abs_err_vs_fp32": 0.014954,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014954
   },
   {
    "cc": "9.0",
@@ -1076,10 +1000,8 @@
    "power_w_sustained": 693.625,
    "vs_opt_core_kernel": 0.905,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.994,
    "max_abs_err_vs_fp32": 0.42578,
-   "mean_abs_err_vs_fp32": 0.012525,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012525
   },
   {
    "cc": "9.0",
@@ -1092,7 +1014,7 @@
    "n_bucket": 384,
    "Np": 384,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.52226,
    "ms_sustained": 0.53066,
@@ -1108,10 +1030,8 @@
    "power_w_sustained": 691.11,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.105,
-   "vs_v6_unfixed_same_kernel": 0.992,
    "max_abs_err_vs_fp32": 0.42578,
-   "mean_abs_err_vs_fp32": 0.012525,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012525
   },
   {
    "cc": "9.0",
@@ -1140,10 +1060,8 @@
    "power_w_sustained": 689.975,
    "vs_opt_core_kernel": 1.046,
    "vs_stock": 1.155,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.42578,
-   "mean_abs_err_vs_fp32": 0.012524,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012524
   },
   {
    "cc": "9.0",
@@ -1172,10 +1090,8 @@
    "power_w_sustained": 690.375,
    "vs_opt_core_kernel": 1.197,
    "vs_stock": 1.323,
-   "vs_v6_unfixed_same_kernel": 0.991,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.015983,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015983
   },
   {
    "cc": "9.0",
@@ -1188,7 +1104,7 @@
    "n_bucket": 384,
    "Np": 384,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.22072,
    "ms_sustained": 0.2175,
@@ -1204,10 +1120,8 @@
    "power_w_sustained": 638.1700000000001,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.989,
    "max_abs_err_vs_fp32": 0.42578,
-   "mean_abs_err_vs_fp32": 0.012524,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012524
   },
   {
    "cc": "9.0",
@@ -1236,10 +1150,8 @@
    "power_w_sustained": 649.01,
    "vs_opt_core_kernel": 1.055,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.99,
    "max_abs_err_vs_fp32": 0.42578,
-   "mean_abs_err_vs_fp32": 0.012524,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012524
   },
   {
    "cc": "9.0",
@@ -1268,10 +1180,8 @@
    "power_w_sustained": 649.565,
    "vs_opt_core_kernel": 1.523,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.994,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.015983,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015983
   },
   {
    "cc": "9.0",
@@ -1300,10 +1210,8 @@
    "power_w_sustained": 668.38,
    "vs_opt_core_kernel": 1.523,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.015983,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015983
   },
   {
    "cc": "9.0",
@@ -1332,10 +1240,8 @@
    "power_w_sustained": 694.495,
    "vs_opt_core_kernel": 0.905,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.984,
    "max_abs_err_vs_fp32": 0.47473,
-   "mean_abs_err_vs_fp32": 0.011471,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011471
   },
   {
    "cc": "9.0",
@@ -1348,7 +1254,7 @@
    "n_bucket": 384,
    "Np": 384,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.52322,
    "ms_sustained": 0.5295,
@@ -1364,10 +1270,8 @@
    "power_w_sustained": 690.365,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.105,
-   "vs_v6_unfixed_same_kernel": 0.98,
    "max_abs_err_vs_fp32": 0.47473,
-   "mean_abs_err_vs_fp32": 0.011471,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011471
   },
   {
    "cc": "9.0",
@@ -1396,10 +1300,8 @@
    "power_w_sustained": 692.395,
    "vs_opt_core_kernel": 1.041,
    "vs_stock": 1.15,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 0.47473,
-   "mean_abs_err_vs_fp32": 0.011471,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011471
   },
   {
    "cc": "9.0",
@@ -1428,10 +1330,8 @@
    "power_w_sustained": 690.74,
    "vs_opt_core_kernel": 1.201,
    "vs_stock": 1.327,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 1.13281,
-   "mean_abs_err_vs_fp32": 0.014807,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014807
   },
   {
    "cc": "9.0",
@@ -1444,7 +1344,7 @@
    "n_bucket": 384,
    "Np": 384,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.22078,
    "ms_sustained": 0.21734,
@@ -1460,10 +1360,8 @@
    "power_w_sustained": 643.605,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 0.47473,
-   "mean_abs_err_vs_fp32": 0.011471,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011471
   },
   {
    "cc": "9.0",
@@ -1492,10 +1390,8 @@
    "power_w_sustained": 641.83,
    "vs_opt_core_kernel": 1.054,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.016,
    "max_abs_err_vs_fp32": 0.47473,
-   "mean_abs_err_vs_fp32": 0.011471,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011471
   },
   {
    "cc": "9.0",
@@ -1524,10 +1420,8 @@
    "power_w_sustained": 627.41,
    "vs_opt_core_kernel": 1.51,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.008,
    "max_abs_err_vs_fp32": 1.13281,
-   "mean_abs_err_vs_fp32": 0.014807,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014807
   },
   {
    "cc": "9.0",
@@ -1556,10 +1450,8 @@
    "power_w_sustained": 680.4,
    "vs_opt_core_kernel": 1.507,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 1.13281,
-   "mean_abs_err_vs_fp32": 0.014807,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014807
   },
   {
    "cc": "9.0",
@@ -1588,10 +1480,8 @@
    "power_w_sustained": 694.6,
    "vs_opt_core_kernel": 0.88,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.41113,
-   "mean_abs_err_vs_fp32": 0.012397,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012397
   },
   {
    "cc": "9.0",
@@ -1604,7 +1494,7 @@
    "n_bucket": 512,
    "Np": 512,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.88381,
    "ms_sustained": 0.91136,
@@ -1620,10 +1510,8 @@
    "power_w_sustained": 690.5550000000001,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.136,
-   "vs_v6_unfixed_same_kernel": 0.986,
    "max_abs_err_vs_fp32": 0.41113,
-   "mean_abs_err_vs_fp32": 0.012397,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012397
   },
   {
    "cc": "9.0",
@@ -1652,10 +1540,8 @@
    "power_w_sustained": 691.22,
    "vs_opt_core_kernel": 1.054,
    "vs_stock": 1.198,
-   "vs_v6_unfixed_same_kernel": 0.992,
    "max_abs_err_vs_fp32": 0.41113,
-   "mean_abs_err_vs_fp32": 0.012396,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012396
   },
   {
    "cc": "9.0",
@@ -1684,10 +1570,8 @@
    "power_w_sustained": 690.73,
    "vs_opt_core_kernel": 1.234,
    "vs_stock": 1.402,
-   "vs_v6_unfixed_same_kernel": 1.018,
    "max_abs_err_vs_fp32": 1.19531,
-   "mean_abs_err_vs_fp32": 0.015889,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015889
   },
   {
    "cc": "9.0",
@@ -1700,7 +1584,7 @@
    "n_bucket": 512,
    "Np": 512,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.38518,
    "ms_sustained": 0.36806,
@@ -1716,10 +1600,8 @@
    "power_w_sustained": 699.4300000000001,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.017,
    "max_abs_err_vs_fp32": 0.41113,
-   "mean_abs_err_vs_fp32": 0.012396,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012396
   },
   {
    "cc": "9.0",
@@ -1748,10 +1630,8 @@
    "power_w_sustained": 697.49,
    "vs_opt_core_kernel": 1.039,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.994,
    "max_abs_err_vs_fp32": 0.41113,
-   "mean_abs_err_vs_fp32": 0.012396,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012396
   },
   {
    "cc": "9.0",
@@ -1780,10 +1660,8 @@
    "power_w_sustained": 690.9100000000001,
    "vs_opt_core_kernel": 1.56,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.983,
    "max_abs_err_vs_fp32": 1.19531,
-   "mean_abs_err_vs_fp32": 0.015889,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015889
   },
   {
    "cc": "9.0",
@@ -1812,10 +1690,8 @@
    "power_w_sustained": 676.265,
    "vs_opt_core_kernel": 1.575,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 1.19531,
-   "mean_abs_err_vs_fp32": 0.015889,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015889
   },
   {
    "cc": "9.0",
@@ -1844,10 +1720,8 @@
    "power_w_sustained": 694.64,
    "vs_opt_core_kernel": 0.878,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.0,
    "max_abs_err_vs_fp32": 0.64453,
-   "mean_abs_err_vs_fp32": 0.011235,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011235
   },
   {
    "cc": "9.0",
@@ -1860,7 +1734,7 @@
    "n_bucket": 512,
    "Np": 512,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 0.8751,
    "ms_sustained": 0.91504,
@@ -1876,10 +1750,8 @@
    "power_w_sustained": 691.1700000000001,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.139,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.64453,
-   "mean_abs_err_vs_fp32": 0.011234,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011234
   },
   {
    "cc": "9.0",
@@ -1908,10 +1780,8 @@
    "power_w_sustained": 689.28,
    "vs_opt_core_kernel": 1.048,
    "vs_stock": 1.193,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.64453,
-   "mean_abs_err_vs_fp32": 0.011235,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011235
   },
   {
    "cc": "9.0",
@@ -1940,10 +1810,8 @@
    "power_w_sustained": 692.39,
    "vs_opt_core_kernel": 1.209,
    "vs_stock": 1.377,
-   "vs_v6_unfixed_same_kernel": 0.989,
    "max_abs_err_vs_fp32": 1.16016,
-   "mean_abs_err_vs_fp32": 0.01466,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01466
   },
   {
    "cc": "9.0",
@@ -1956,7 +1824,7 @@
    "n_bucket": 512,
    "Np": 512,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.38144,
    "ms_sustained": 0.368,
@@ -1972,10 +1840,8 @@
    "power_w_sustained": 698.3,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.055,
    "max_abs_err_vs_fp32": 0.64453,
-   "mean_abs_err_vs_fp32": 0.011235,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011235
   },
   {
    "cc": "9.0",
@@ -2004,10 +1870,8 @@
    "power_w_sustained": 698.41,
    "vs_opt_core_kernel": 1.057,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.056,
    "max_abs_err_vs_fp32": 0.64453,
-   "mean_abs_err_vs_fp32": 0.011235,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011235
   },
   {
    "cc": "9.0",
@@ -2036,10 +1900,8 @@
    "power_w_sustained": 678.4449999999999,
    "vs_opt_core_kernel": 1.578,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.041,
    "max_abs_err_vs_fp32": 1.16016,
-   "mean_abs_err_vs_fp32": 0.01466,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01466
   },
   {
    "cc": "9.0",
@@ -2068,10 +1930,8 @@
    "power_w_sustained": 692.9300000000001,
    "vs_opt_core_kernel": 1.576,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.019,
    "max_abs_err_vs_fp32": 1.16016,
-   "mean_abs_err_vs_fp32": 0.01466,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01466
   },
   {
    "cc": "9.0",
@@ -2100,10 +1960,8 @@
    "power_w_sustained": 692.49,
    "vs_opt_core_kernel": 0.929,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 0.51562,
-   "mean_abs_err_vs_fp32": 0.012151,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012151
   },
   {
    "cc": "9.0",
@@ -2116,7 +1974,7 @@
    "n_bucket": 768,
    "Np": 768,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 2.07445,
    "ms_sustained": 2.09334,
@@ -2132,10 +1990,8 @@
    "power_w_sustained": 689.39,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.077,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 0.45117,
-   "mean_abs_err_vs_fp32": 0.012151,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012151
   },
   {
    "cc": "9.0",
@@ -2164,10 +2020,8 @@
    "power_w_sustained": 689.625,
    "vs_opt_core_kernel": 1.07,
    "vs_stock": 1.152,
-   "vs_v6_unfixed_same_kernel": 1.008,
    "max_abs_err_vs_fp32": 0.45117,
-   "mean_abs_err_vs_fp32": 0.012151,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012151
   },
   {
    "cc": "9.0",
@@ -2196,10 +2050,8 @@
    "power_w_sustained": 692.735,
    "vs_opt_core_kernel": 1.268,
    "vs_stock": 1.365,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.83887,
-   "mean_abs_err_vs_fp32": 0.015714,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015714
   },
   {
    "cc": "9.0",
@@ -2212,7 +2064,7 @@
    "n_bucket": 768,
    "Np": 768,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.91006,
    "ms_sustained": 0.79997,
@@ -2228,10 +2080,8 @@
    "power_w_sustained": 696.78,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.45117,
-   "mean_abs_err_vs_fp32": 0.012151,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012151
   },
   {
    "cc": "9.0",
@@ -2260,10 +2110,8 @@
    "power_w_sustained": 699.19,
    "vs_opt_core_kernel": 1.114,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.011,
    "max_abs_err_vs_fp32": 0.45117,
-   "mean_abs_err_vs_fp32": 0.012151,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.012151
   },
   {
    "cc": "9.0",
@@ -2292,10 +2140,8 @@
    "power_w_sustained": 692.83,
    "vs_opt_core_kernel": 1.805,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.968,
    "max_abs_err_vs_fp32": 0.83887,
-   "mean_abs_err_vs_fp32": 0.015714,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015714
   },
   {
    "cc": "9.0",
@@ -2324,10 +2170,8 @@
    "power_w_sustained": 697.785,
    "vs_opt_core_kernel": 1.844,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.976,
    "max_abs_err_vs_fp32": 0.83887,
-   "mean_abs_err_vs_fp32": 0.015714,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015714
   },
   {
    "cc": "9.0",
@@ -2356,10 +2200,8 @@
    "power_w_sustained": 695.86,
    "vs_opt_core_kernel": 0.953,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.996,
    "max_abs_err_vs_fp32": 0.69141,
-   "mean_abs_err_vs_fp32": 0.010916,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010916
   },
   {
    "cc": "9.0",
@@ -2372,7 +2214,7 @@
    "n_bucket": 768,
    "Np": 768,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 2.14363,
    "ms_sustained": 2.09219,
@@ -2388,10 +2230,8 @@
    "power_w_sustained": 689.18,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.049,
-   "vs_v6_unfixed_same_kernel": 1.0,
    "max_abs_err_vs_fp32": 0.69141,
-   "mean_abs_err_vs_fp32": 0.010916,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010916
   },
   {
    "cc": "9.0",
@@ -2420,10 +2260,8 @@
    "power_w_sustained": 689.5799999999999,
    "vs_opt_core_kernel": 1.092,
    "vs_stock": 1.146,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.69141,
-   "mean_abs_err_vs_fp32": 0.010916,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010916
   },
   {
    "cc": "9.0",
@@ -2452,10 +2290,8 @@
    "power_w_sustained": 692.72,
    "vs_opt_core_kernel": 1.305,
    "vs_stock": 1.369,
-   "vs_v6_unfixed_same_kernel": 0.991,
    "max_abs_err_vs_fp32": 1.2832,
-   "mean_abs_err_vs_fp32": 0.014434,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014434
   },
   {
    "cc": "9.0",
@@ -2468,7 +2304,7 @@
    "n_bucket": 768,
    "Np": 768,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 0.89726,
    "ms_sustained": 0.8031,
@@ -2484,10 +2320,8 @@
    "power_w_sustained": 697.425,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 0.69141,
-   "mean_abs_err_vs_fp32": 0.010916,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010916
   },
   {
    "cc": "9.0",
@@ -2516,10 +2350,8 @@
    "power_w_sustained": 698.7,
    "vs_opt_core_kernel": 1.113,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.008,
    "max_abs_err_vs_fp32": 0.69141,
-   "mean_abs_err_vs_fp32": 0.010916,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010916
   },
   {
    "cc": "9.0",
@@ -2548,10 +2380,8 @@
    "power_w_sustained": 692.76,
    "vs_opt_core_kernel": 1.79,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.975,
    "max_abs_err_vs_fp32": 1.2832,
-   "mean_abs_err_vs_fp32": 0.014434,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014434
   },
   {
    "cc": "9.0",
@@ -2580,10 +2410,8 @@
    "power_w_sustained": 692.2,
    "vs_opt_core_kernel": 1.82,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.983,
    "max_abs_err_vs_fp32": 1.2832,
-   "mean_abs_err_vs_fp32": 0.014434,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014434
   },
   {
    "cc": "9.0",
@@ -2612,10 +2440,8 @@
    "power_w_sustained": 698.24,
    "vs_opt_core_kernel": 0.935,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.085,
    "max_abs_err_vs_fp32": 0.45752,
-   "mean_abs_err_vs_fp32": 0.011967,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011967
   },
   {
    "cc": "9.0",
@@ -2628,7 +2454,7 @@
    "n_bucket": 1024,
    "Np": 1024,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 3.82664,
    "ms_sustained": 3.8556,
@@ -2644,10 +2470,8 @@
    "power_w_sustained": 687.52,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.07,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.45752,
-   "mean_abs_err_vs_fp32": 0.011967,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011967
   },
   {
    "cc": "9.0",
@@ -2676,10 +2500,8 @@
    "power_w_sustained": 691.075,
    "vs_opt_core_kernel": 1.067,
    "vs_stock": 1.142,
-   "vs_v6_unfixed_same_kernel": 1.002,
    "max_abs_err_vs_fp32": 0.45752,
-   "mean_abs_err_vs_fp32": 0.011967,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011967
   },
   {
    "cc": "9.0",
@@ -2708,10 +2530,8 @@
    "power_w_sustained": 690.75,
    "vs_opt_core_kernel": 1.232,
    "vs_stock": 1.319,
-   "vs_v6_unfixed_same_kernel": 0.996,
    "max_abs_err_vs_fp32": 0.92236,
-   "mean_abs_err_vs_fp32": 0.015559,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015559
   },
   {
    "cc": "9.0",
@@ -2724,7 +2544,7 @@
    "n_bucket": 1024,
    "Np": 1024,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 1.60787,
    "ms_sustained": 1.42438,
@@ -2740,10 +2560,8 @@
    "power_w_sustained": 698.915,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.45752,
-   "mean_abs_err_vs_fp32": 0.011967,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011967
   },
   {
    "cc": "9.0",
@@ -2772,10 +2590,8 @@
    "power_w_sustained": 698.39,
    "vs_opt_core_kernel": 1.146,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.008,
    "max_abs_err_vs_fp32": 0.45752,
-   "mean_abs_err_vs_fp32": 0.011967,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011967
   },
   {
    "cc": "9.0",
@@ -2804,10 +2620,8 @@
    "power_w_sustained": 692.86,
    "vs_opt_core_kernel": 1.902,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.952,
    "max_abs_err_vs_fp32": 0.92236,
-   "mean_abs_err_vs_fp32": 0.015559,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015559
   },
   {
    "cc": "9.0",
@@ -2836,10 +2650,8 @@
    "power_w_sustained": 693.19,
    "vs_opt_core_kernel": 1.929,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.015,
    "max_abs_err_vs_fp32": 0.92236,
-   "mean_abs_err_vs_fp32": 0.015559,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015559
   },
   {
    "cc": "9.0",
@@ -2868,10 +2680,8 @@
    "power_w_sustained": 697.605,
    "vs_opt_core_kernel": 0.887,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.015,
    "max_abs_err_vs_fp32": 0.73047,
-   "mean_abs_err_vs_fp32": 0.010676,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010676
   },
   {
    "cc": "9.0",
@@ -2884,7 +2694,7 @@
    "n_bucket": 1024,
    "Np": 1024,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 3.81534,
    "ms_sustained": 3.84,
@@ -2900,10 +2710,8 @@
    "power_w_sustained": 687.43,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.128,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.73047,
-   "mean_abs_err_vs_fp32": 0.010675,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010675
   },
   {
    "cc": "9.0",
@@ -2932,10 +2740,8 @@
    "power_w_sustained": 690.9549999999999,
    "vs_opt_core_kernel": 1.06,
    "vs_stock": 1.195,
-   "vs_v6_unfixed_same_kernel": 1.012,
    "max_abs_err_vs_fp32": 0.73047,
-   "mean_abs_err_vs_fp32": 0.010675,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010675
   },
   {
    "cc": "9.0",
@@ -2964,10 +2770,8 @@
    "power_w_sustained": 697.5550000000001,
    "vs_opt_core_kernel": 1.216,
    "vs_stock": 1.371,
-   "vs_v6_unfixed_same_kernel": 0.991,
    "max_abs_err_vs_fp32": 1.49609,
-   "mean_abs_err_vs_fp32": 0.014232,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014232
   },
   {
    "cc": "9.0",
@@ -2980,7 +2784,7 @@
    "n_bucket": 1024,
    "Np": 1024,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 1.67789,
    "ms_sustained": 1.39923,
@@ -2996,10 +2800,8 @@
    "power_w_sustained": 698.97,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.938,
    "max_abs_err_vs_fp32": 0.73047,
-   "mean_abs_err_vs_fp32": 0.010675,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010675
   },
   {
    "cc": "9.0",
@@ -3028,10 +2830,8 @@
    "power_w_sustained": 698.97,
    "vs_opt_core_kernel": 1.194,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.993,
    "max_abs_err_vs_fp32": 0.73047,
-   "mean_abs_err_vs_fp32": 0.010675,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010675
   },
   {
    "cc": "9.0",
@@ -3060,10 +2860,8 @@
    "power_w_sustained": 693.25,
    "vs_opt_core_kernel": 1.98,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.973,
    "max_abs_err_vs_fp32": 1.49609,
-   "mean_abs_err_vs_fp32": 0.014232,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014232
   },
   {
    "cc": "9.0",
@@ -3092,10 +2890,8 @@
    "power_w_sustained": 696.7149999999999,
    "vs_opt_core_kernel": 2.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.969,
    "max_abs_err_vs_fp32": 1.49609,
-   "mean_abs_err_vs_fp32": 0.014232,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.014232
   },
   {
    "cc": "9.0",
@@ -3124,10 +2920,8 @@
    "power_w_sustained": 694.865,
    "vs_opt_core_kernel": 0.86,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.50781,
-   "mean_abs_err_vs_fp32": 0.011686,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011686
   },
   {
    "cc": "9.0",
@@ -3140,7 +2934,7 @@
    "n_bucket": 1408,
    "Np": 1408,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 7.70126,
    "ms_sustained": 7.7351,
@@ -3156,10 +2950,8 @@
    "power_w_sustained": 688.13,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.162,
-   "vs_v6_unfixed_same_kernel": 1.006,
    "max_abs_err_vs_fp32": 0.50781,
-   "mean_abs_err_vs_fp32": 0.011686,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011686
   },
   {
    "cc": "9.0",
@@ -3188,10 +2980,8 @@
    "power_w_sustained": 689.12,
    "vs_opt_core_kernel": 1.038,
    "vs_stock": 1.206,
-   "vs_v6_unfixed_same_kernel": 0.987,
    "max_abs_err_vs_fp32": 0.51562,
-   "mean_abs_err_vs_fp32": 0.011686,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011686
   },
   {
    "cc": "9.0",
@@ -3220,10 +3010,8 @@
    "power_w_sustained": 689.345,
    "vs_opt_core_kernel": 1.212,
    "vs_stock": 1.409,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 1.01367,
-   "mean_abs_err_vs_fp32": 0.015344,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015344
   },
   {
    "cc": "9.0",
@@ -3236,7 +3024,7 @@
    "n_bucket": 1408,
    "Np": 1408,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 2.98808,
    "ms_sustained": 2.6432,
@@ -3252,10 +3040,8 @@
    "power_w_sustained": 696.355,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.985,
    "max_abs_err_vs_fp32": 0.51562,
-   "mean_abs_err_vs_fp32": 0.011686,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011686
   },
   {
    "cc": "9.0",
@@ -3284,10 +3070,8 @@
    "power_w_sustained": 700.3499999999999,
    "vs_opt_core_kernel": 1.17,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.981,
    "max_abs_err_vs_fp32": 0.51562,
-   "mean_abs_err_vs_fp32": 0.011686,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011686
   },
   {
    "cc": "9.0",
@@ -3316,10 +3100,8 @@
    "power_w_sustained": 692.9849999999999,
    "vs_opt_core_kernel": 1.958,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.982,
    "max_abs_err_vs_fp32": 1.01367,
-   "mean_abs_err_vs_fp32": 0.015344,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015344
   },
   {
    "cc": "9.0",
@@ -3348,10 +3130,8 @@
    "power_w_sustained": 693.54,
    "vs_opt_core_kernel": 1.838,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.963,
    "max_abs_err_vs_fp32": 1.01367,
-   "mean_abs_err_vs_fp32": 0.015344,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015344
   },
   {
    "cc": "9.0",
@@ -3380,10 +3160,8 @@
    "power_w_sustained": 696.49,
    "vs_opt_core_kernel": 0.869,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.003,
    "max_abs_err_vs_fp32": 0.79688,
-   "mean_abs_err_vs_fp32": 0.010323,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010323
   },
   {
    "cc": "9.0",
@@ -3396,7 +3174,7 @@
    "n_bucket": 1408,
    "Np": 1408,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 8.13277,
    "ms_sustained": 8.31957,
@@ -3412,10 +3190,8 @@
    "power_w_sustained": 695.085,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.15,
-   "vs_v6_unfixed_same_kernel": 1.007,
    "max_abs_err_vs_fp32": 0.79688,
-   "mean_abs_err_vs_fp32": 0.010323,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010323
   },
   {
    "cc": "9.0",
@@ -3444,10 +3220,8 @@
    "power_w_sustained": 688.78,
    "vs_opt_core_kernel": 1.091,
    "vs_stock": 1.255,
-   "vs_v6_unfixed_same_kernel": 0.994,
    "max_abs_err_vs_fp32": 0.82227,
-   "mean_abs_err_vs_fp32": 0.010323,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010323
   },
   {
    "cc": "9.0",
@@ -3476,10 +3250,8 @@
    "power_w_sustained": 692.25,
    "vs_opt_core_kernel": 1.222,
    "vs_stock": 1.406,
-   "vs_v6_unfixed_same_kernel": 0.971,
    "max_abs_err_vs_fp32": 1.49228,
-   "mean_abs_err_vs_fp32": 0.013996,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013996
   },
   {
    "cc": "9.0",
@@ -3492,7 +3264,7 @@
    "n_bucket": 1408,
    "Np": 1408,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 2.9649,
    "ms_sustained": 2.63013,
@@ -3508,10 +3280,8 @@
    "power_w_sustained": 699.3900000000001,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.992,
    "max_abs_err_vs_fp32": 0.82227,
-   "mean_abs_err_vs_fp32": 0.010323,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010323
   },
   {
    "cc": "9.0",
@@ -3540,10 +3310,8 @@
    "power_w_sustained": 699.005,
    "vs_opt_core_kernel": 1.184,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.82227,
-   "mean_abs_err_vs_fp32": 0.010323,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010323
   },
   {
    "cc": "9.0",
@@ -3572,10 +3340,8 @@
    "power_w_sustained": 692.9649999999999,
    "vs_opt_core_kernel": 1.929,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.98,
    "max_abs_err_vs_fp32": 1.49228,
-   "mean_abs_err_vs_fp32": 0.013996,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013996
   },
   {
    "cc": "9.0",
@@ -3604,10 +3370,8 @@
    "power_w_sustained": 694.165,
    "vs_opt_core_kernel": 1.777,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.893,
    "max_abs_err_vs_fp32": 1.49228,
-   "mean_abs_err_vs_fp32": 0.013996,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013996
   },
   {
    "cc": "9.0",
@@ -3636,10 +3400,8 @@
    "power_w_sustained": 698.3199999999999,
    "vs_opt_core_kernel": 0.854,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.005,
    "max_abs_err_vs_fp32": 0.54468,
-   "mean_abs_err_vs_fp32": 0.011593,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011593
   },
   {
    "cc": "9.0",
@@ -3652,7 +3414,7 @@
    "n_bucket": 1536,
    "Np": 1536,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 9.25685,
    "ms_sustained": 9.42955,
@@ -3668,10 +3430,8 @@
    "power_w_sustained": 688.71,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.17,
-   "vs_v6_unfixed_same_kernel": 1.009,
    "max_abs_err_vs_fp32": 0.54468,
-   "mean_abs_err_vs_fp32": 0.011592,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011592
   },
   {
    "cc": "9.0",
@@ -3700,10 +3460,8 @@
    "power_w_sustained": 692.5350000000001,
    "vs_opt_core_kernel": 1.039,
    "vs_stock": 1.216,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.54468,
-   "mean_abs_err_vs_fp32": 0.011592,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011592
   },
   {
    "cc": "9.0",
@@ -3732,10 +3490,8 @@
    "power_w_sustained": 697.5,
    "vs_opt_core_kernel": 1.159,
    "vs_stock": 1.356,
-   "vs_v6_unfixed_same_kernel": 0.995,
    "max_abs_err_vs_fp32": 1.07031,
-   "mean_abs_err_vs_fp32": 0.015285,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015285
   },
   {
    "cc": "9.0",
@@ -3748,7 +3504,7 @@
    "n_bucket": 1536,
    "Np": 1536,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 3.3068,
    "ms_sustained": 3.17082,
@@ -3764,10 +3520,8 @@
    "power_w_sustained": 698.86,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.003,
    "max_abs_err_vs_fp32": 0.54468,
-   "mean_abs_err_vs_fp32": 0.011592,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011592
   },
   {
    "cc": "9.0",
@@ -3796,10 +3550,8 @@
    "power_w_sustained": 698.535,
    "vs_opt_core_kernel": 1.114,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.007,
    "max_abs_err_vs_fp32": 0.54468,
-   "mean_abs_err_vs_fp32": 0.011592,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011592
   },
   {
    "cc": "9.0",
@@ -3828,10 +3580,8 @@
    "power_w_sustained": 692.75,
    "vs_opt_core_kernel": 1.784,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.971,
    "max_abs_err_vs_fp32": 1.07031,
-   "mean_abs_err_vs_fp32": 0.015285,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015285
   },
   {
    "cc": "9.0",
@@ -3860,10 +3610,8 @@
    "power_w_sustained": 693.23,
    "vs_opt_core_kernel": 1.708,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.924,
    "max_abs_err_vs_fp32": 1.07031,
-   "mean_abs_err_vs_fp32": 0.015285,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.015285
   },
   {
    "cc": "9.0",
@@ -3892,10 +3640,8 @@
    "power_w_sustained": 699.575,
    "vs_opt_core_kernel": 0.863,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.010217,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010217
   },
   {
    "cc": "9.0",
@@ -3908,7 +3654,7 @@
    "n_bucket": 1536,
    "Np": 1536,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 9.39595,
    "ms_sustained": 9.44704,
@@ -3924,10 +3670,8 @@
    "power_w_sustained": 691.6,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.158,
-   "vs_v6_unfixed_same_kernel": 0.994,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.010217,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010217
   },
   {
    "cc": "9.0",
@@ -3956,10 +3700,8 @@
    "power_w_sustained": 693.64,
    "vs_opt_core_kernel": 1.045,
    "vs_stock": 1.21,
-   "vs_v6_unfixed_same_kernel": 0.998,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.010216,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010216
   },
   {
    "cc": "9.0",
@@ -3988,10 +3730,8 @@
    "power_w_sustained": 696.31,
    "vs_opt_core_kernel": 1.187,
    "vs_stock": 1.375,
-   "vs_v6_unfixed_same_kernel": 0.972,
    "max_abs_err_vs_fp32": 1.39258,
-   "mean_abs_err_vs_fp32": 0.013928,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013928
   },
   {
    "cc": "9.0",
@@ -4004,7 +3744,7 @@
    "n_bucket": 1536,
    "Np": 1536,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 3.3393,
    "ms_sustained": 3.15235,
@@ -4020,10 +3760,8 @@
    "power_w_sustained": 698.17,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.0,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.010216,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010216
   },
   {
    "cc": "9.0",
@@ -4052,10 +3790,8 @@
    "power_w_sustained": 699.105,
    "vs_opt_core_kernel": 1.124,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.001,
    "max_abs_err_vs_fp32": 0.76953,
-   "mean_abs_err_vs_fp32": 0.010216,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.010216
   },
   {
    "cc": "9.0",
@@ -4084,10 +3820,8 @@
    "power_w_sustained": 692.855,
    "vs_opt_core_kernel": 1.844,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.997,
    "max_abs_err_vs_fp32": 1.39258,
-   "mean_abs_err_vs_fp32": 0.013928,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013928
   },
   {
    "cc": "9.0",
@@ -4116,10 +3850,8 @@
    "power_w_sustained": 694.4449999999999,
    "vs_opt_core_kernel": 1.725,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 1.39258,
-   "mean_abs_err_vs_fp32": 0.013928,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013928
   },
   {
    "cc": "9.0",
@@ -4148,10 +3880,8 @@
    "power_w_sustained": 701.21,
    "vs_opt_core_kernel": 0.871,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 1.002,
    "max_abs_err_vs_fp32": 0.55469,
-   "mean_abs_err_vs_fp32": 0.011291,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011291
   },
   {
    "cc": "9.0",
@@ -4164,7 +3894,7 @@
    "n_bucket": 2048,
    "Np": 2048,
    "direction": "outgoing",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 18.17802,
    "ms_sustained": 18.33549,
@@ -4180,10 +3910,8 @@
    "power_w_sustained": 688.165,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.148,
-   "vs_v6_unfixed_same_kernel": 1.004,
    "max_abs_err_vs_fp32": 0.55469,
-   "mean_abs_err_vs_fp32": 0.011291,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011291
   },
   {
    "cc": "9.0",
@@ -4212,10 +3940,8 @@
    "power_w_sustained": 694.29,
    "vs_opt_core_kernel": 1.03,
    "vs_stock": 1.182,
-   "vs_v6_unfixed_same_kernel": 0.976,
    "max_abs_err_vs_fp32": 0.55469,
-   "mean_abs_err_vs_fp32": 0.011291,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011291
   },
   {
    "cc": "9.0",
@@ -4244,10 +3970,8 @@
    "power_w_sustained": 698.84,
    "vs_opt_core_kernel": 1.168,
    "vs_stock": 1.34,
-   "vs_v6_unfixed_same_kernel": 0.987,
    "max_abs_err_vs_fp32": 0.95508,
-   "mean_abs_err_vs_fp32": 0.01507,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01507
   },
   {
    "cc": "9.0",
@@ -4260,7 +3984,7 @@
    "n_bucket": 2048,
    "Np": 2048,
    "direction": "outgoing",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 5.61694,
    "ms_sustained": 5.64365,
@@ -4276,10 +4000,8 @@
    "power_w_sustained": 698.62,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.55469,
-   "mean_abs_err_vs_fp32": 0.011291,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011291
   },
   {
    "cc": "9.0",
@@ -4308,10 +4030,8 @@
    "power_w_sustained": 698.12,
    "vs_opt_core_kernel": 1.071,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.55469,
-   "mean_abs_err_vs_fp32": 0.011291,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.011291
   },
   {
    "cc": "9.0",
@@ -4340,10 +4060,8 @@
    "power_w_sustained": 696.4449999999999,
    "vs_opt_core_kernel": 1.542,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.93,
    "max_abs_err_vs_fp32": 0.95508,
-   "mean_abs_err_vs_fp32": 0.01507,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01507
   },
   {
    "cc": "9.0",
@@ -4372,10 +4090,8 @@
    "power_w_sustained": 698.27,
    "vs_opt_core_kernel": 1.602,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.003,
    "max_abs_err_vs_fp32": 0.95508,
-   "mean_abs_err_vs_fp32": 0.01507,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.01507
   },
   {
    "cc": "9.0",
@@ -4404,10 +4120,8 @@
    "power_w_sustained": 698.675,
    "vs_opt_core_kernel": 0.885,
    "vs_stock": 1.0,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.82031,
-   "mean_abs_err_vs_fp32": 0.009927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.009927
   },
   {
    "cc": "9.0",
@@ -4420,7 +4134,7 @@
    "n_bucket": 2048,
    "Np": 2048,
    "direction": "incoming",
-   "kernel": "t9_opt_core_fpf_trimul_v4",
+   "kernel": "v4_opt_core_fpf_trimul_v4",
    "part": "whole TriMul (K1 + bmm + K3)",
    "ms_median": 18.33867,
    "ms_sustained": 18.38474,
@@ -4436,10 +4150,8 @@
    "power_w_sustained": 689.63,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": 1.129,
-   "vs_v6_unfixed_same_kernel": 0.977,
    "max_abs_err_vs_fp32": 0.82031,
-   "mean_abs_err_vs_fp32": 0.009927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.009927
   },
   {
    "cc": "9.0",
@@ -4468,10 +4180,8 @@
    "power_w_sustained": 696.095,
    "vs_opt_core_kernel": 1.064,
    "vs_stock": 1.201,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.82031,
-   "mean_abs_err_vs_fp32": 0.009927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.009927
   },
   {
    "cc": "9.0",
@@ -4500,10 +4210,8 @@
    "power_w_sustained": 696.8,
    "vs_opt_core_kernel": 1.17,
    "vs_stock": 1.322,
-   "vs_v6_unfixed_same_kernel": 0.991,
    "max_abs_err_vs_fp32": 1.60449,
-   "mean_abs_err_vs_fp32": 0.013712,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013712
   },
   {
    "cc": "9.0",
@@ -4516,7 +4224,7 @@
    "n_bucket": 2048,
    "Np": 2048,
    "direction": "incoming",
-   "kernel": "k3_t9math_v5src",
+   "kernel": "k3_v4math_v5src",
    "part": "K3 alone",
    "ms_median": 5.71338,
    "ms_sustained": 5.64378,
@@ -4532,10 +4240,8 @@
    "power_w_sustained": 698.04,
    "vs_opt_core_kernel": 1.0,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.982,
    "max_abs_err_vs_fp32": 0.82031,
-   "mean_abs_err_vs_fp32": 0.009927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.009927
   },
   {
    "cc": "9.0",
@@ -4564,10 +4270,8 @@
    "power_w_sustained": 697.815,
    "vs_opt_core_kernel": 1.09,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.999,
    "max_abs_err_vs_fp32": 0.82031,
-   "mean_abs_err_vs_fp32": 0.009927,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.009927
   },
   {
    "cc": "9.0",
@@ -4596,10 +4300,8 @@
    "power_w_sustained": 698.995,
    "vs_opt_core_kernel": 1.66,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 0.944,
    "max_abs_err_vs_fp32": 1.60449,
-   "mean_abs_err_vs_fp32": 0.013712,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013712
   },
   {
    "cc": "9.0",
@@ -4628,10 +4330,8 @@
    "power_w_sustained": 698.1949999999999,
    "vs_opt_core_kernel": 1.631,
    "vs_stock": null,
-   "vs_v6_unfixed_same_kernel": 1.006,
    "max_abs_err_vs_fp32": 1.60449,
-   "mean_abs_err_vs_fp32": 0.013712,
-   "source_artifact": "pack-pair report (this session's final artifact pack_pair_report.md)"
+   "mean_abs_err_vs_fp32": 0.013712
   }
  ]
 }

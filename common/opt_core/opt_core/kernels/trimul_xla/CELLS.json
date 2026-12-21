@@ -1,6 +1,5 @@
 {
  "schema": "trimul_xla/cells/v1",
- "doc": "units = the tile table of the carried trimul_native sm_90a units, restated from the package's launch module (defaults + by_n buckets: the smallest bucket >= N applies; above the largest bucket its entry applies uncovered); lnm = the LayerNorm-numerics instantiation the package serves as its `fast` class (K1 l2 / K3 l1 for bf16 z, l1 / l1 for fp32-resident z). measured = this row (native_xla) against the JAX arms on the same box: cc, jax line, dtype, c_z x c_hidden, direction, N, arms' ms_median / quartiles, numerics vs the fp32 statement; selection in kernels.pallas' cells follows the default-flip rule (a tier word moves to this row only where it wins by >= 5 % outside the arms' IQR boxes; parity keeps the incumbent; the row stays selectable by word).",
  "units": {
   "128x128": {
    "cubin": "build/sm_90a/tmn90_z128_h128.cubin",
@@ -105,12 +104,10 @@
   "9.0": {
    "rows": [
     "native_xla"
-   ],
-   "doc": "served by word (impl / kernels.pallas row word native_xla); tier words reach it only through kernels.pallas cells that name it first"
+   ]
   },
   "8.0": {
-   "rows": [],
-   "doc": "refused by name (arch): the package's sm_80 units are not carried in this version"
+   "rows": []
   }
  },
  "measured": [

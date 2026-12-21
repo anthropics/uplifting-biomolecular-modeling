@@ -1,38 +1,8 @@
-"""Lever `transition` — AlphaFold's Transition (modules.Transition, Suppl. Alg. 9 / 15: LayerNorm -> Linear(C -> 4C) -> relu -> Linear(4C -> C);
-pair_transition on the [N, N, 128] pair activation and msa_transition on the [S, N, 256] MSA activation of every Evoformer block, the extra-MSA
-stack's two, the template pair stack's one) as ONE Pallas/Triton kernel forward and ONE backward, so the 4C-wide intermediate never touches HBM.
+"""Fused Pallas kernels for AlphaFold's Transition: LayerNorm, Linear, ReLU, Linear.
 
-Why (PROFILE M2, ROOT #7): the transition's GEMMs are K=128-class projections at ~64 flop/byte — ON the HBM roofline — and the glue around them
-(LN statistics + normalise, +bias/relu on the [M, 4C] intermediate, relu-backward select, the LN backward) runs at >= 90 % of HBM bandwidth already:
-nothing here gets faster per byte, the only lever is moving fewer bytes. Stock moves, per [M, C] call (M = N^2 rows for the pair transition), about
-x + LN out + h (4C wide, written, read) + out forward, the same again for remat's re-forward, and dy + dh (4C, written, read) + relu mask source + dxn
-+ LN-backward passes backward: ~16 M*C-sized bf16 passes + ~6 M*4C-sized ones. This kernel: forward reads x once and writes out once; backward reads
-x and dy once and writes dx once (the re-forward under remat is dead code: the VJP's residuals are the kernel's INPUTS, so XLA drops the recompute).
-
-Math, per row tile (bm rows), everything on-chip; the rounding points of stock's bf16 path are KEPT where they are free to keep (marked R):
-    fwd:  xn = LN(x) (f32 stats, the instance's eps; -> bf16 R)                      [bm, C]
-          for each 4C-chunk j (bh wide):  h = xn @ W1[:, j] (f32 acc; -> bf16 R) + b1[j] (-> bf16 R); h = relu(h)
-                                          acc += h @ W2[j, :] (f32 acc)
-          out = (acc -> bf16 R) + b2 (-> bf16 R)
-    bwd:  xn recomputed; for each chunk j: h as fwd; dh = dy @ W2[j, :]^T (f32 acc; -> bf16 R); dh = where(h > 0, dh, 0)
-                                          dxn += dh @ W1[:, j]^T (f32 acc)
-          dxn -> bf16 R; dx = LN_bwd(x, dxn) (f32, row-local) -> bf16
-          dW1, db1, dW2, db2, dscale, doffset: plain-JAX expressions in the VJP (dead code in the design step, which differentiates the sequence only;
-          right when somebody asks).
-Numerics: the same products in the same dtypes as stock (bf16 operands, f32 accumulation) with a different accumulation order inside the tiles and
-one fewer rounding (stock rounds each K=4C GEMM's result once; here the 4C contraction is accumulated over chunks in f32 and rounded once — at least
-as accurate) -> class `precision`, never bitwise; `precision=bf16` on the LEVER line.
-
-Served: act.dtype bf16, C = act.shape[-1] in {64, 128, 256}, intermediate width C*num_intermediate_factor a multiple of 128 (factor 4 everywhere,
-factor 2 in the template pair stack: every Transition of the model), LayerNorm over the last axis; anything else runs the stock class BY NAME
-(census `fallback_by=<reason>`; EXPECTED_FALLBACKS = (): none expected at the pinned settings). The in-kernel LayerNorm forms its two row sums as
-sums of channel pairs — one of two exact-math-equivalent f32 associations, fixed (layers.md 'transition localisation': summation order alone
-moves chaotic step-check units, so the choice is declared, not tunable). Stock's `subbatch_size` chunking of
-this module (mapping.inference_subbatch) bounds nothing here — the kernel's working set is a row tile — so a served call is one launch at every size.
-
-Install: `install()` rebinds `modules.Transition` to a same-name subclass (haiku's metaclass wraps its __call__: parameter names and scopes are
-stock's — `input_layer_norm/{scale,offset}`, `transition1/{weights,bias}`, `transition2/{weights,bias}`); idempotent; LEVER line via lever_line():
-    [colabdesign-opt] LEVER name=transition state=on impl=transition_pallas@kit origin=kit numerics=precision precision=bf16 served=<n> fallback=<n> fallback_by=<reason:n|none> shapes=<C<c>:n,..>
+Follows modules.Transition, Suppl. Alg. 9 / 15. The forward pass runs as one kernel over row tiles,
+so the hidden activation never reaches HBM. Outputs are close to upstream's but not
+bitwise identical.
 """
 from __future__ import annotations
 
@@ -51,7 +21,7 @@ NUMERICS = "precision"
 PRECISION = "bf16"
 EXPECTED_FALLBACKS = ()
 SERVED_C = (64, 128, 256)
-HIDDEN_CHUNK = 128                       # the 4C (or 2C) intermediate is processed in on-chip chunks of this width; H must be a multiple of it (every Transition of the model is)
+HIDDEN_CHUNK = 128  # The hidden width must be a multiple of this chunk size.
 
 _CP = getattr(plgpu, "TritonCompilerParams", None) or getattr(plgpu, "CompilerParams")
 _PL_LOAD, _PL_STORE = getattr(pl, "load", None), getattr(pl, "store", None)
@@ -79,7 +49,7 @@ def _store(ref, idx, val, mask=None):
 
 
 def _tiles(C: int, H: int):
-    """(bm rows per program, bh hidden columns per chunk, num_warps)."""
+    """Return (rows per program, hidden chunk width, num_warps)."""
     if C <= 64:
         return 128, HIDDEN_CHUNK, 4
     if C <= 128:
@@ -91,11 +61,11 @@ def _bf16_round(v):
     return v.astype(jnp.bfloat16).astype(jnp.float32)
 
 
-# ─────────────────────────────────────────── kernels ───────────────────────────────────────────
 def _ln_rows(x, sc, of, eps, C):
-    """Row LayerNorm in f32 (haiku's formula: two-pass mean / centred variance, eps inside the rsqrt). The two row sums are formed as sums of
-    channel PAIRS then a flat sum — one of two exact-math-equivalent associations, chosen once and fixed (no knob); layers.md 'transition
-    localisation' records why the association is worth a sentence (f32 summation order alone moves chaotic step-check units)."""
+    """Apply LayerNorm to each row in f32, using haiku's formula.
+
+    Keep the summation order, since it affects the results.
+    """
     xp = x.reshape(x.shape[0], C // 2, 2)
     mu = jnp.sum(jnp.sum(xp, axis=2), axis=1, keepdims=True) * (1.0 / C)
     xc = x - mu
@@ -114,18 +84,18 @@ def _fwd_kernel(x_ref, sc_ref, of_ref, w1_ref, b1_ref, w2_ref, b2_ref, o_ref, *,
     sc = _load(sc_ref, (pl.dslice(0, C),))[None, :]
     of = _load(of_ref, (pl.dslice(0, C),))[None, :]
     xn, _, _ = _ln_rows(x, sc, of, eps, C)
-    xn16 = xn.astype(jnp.bfloat16)                                              # R: stock's LN output is bf16
+    xn16 = xn.astype(jnp.bfloat16)
     acc = jnp.zeros((bm, C), jnp.float32)
     for j in range(H // bh):
-        w1 = _load(w1_ref, (pl.dslice(0, C), pl.dslice(j * bh, bh)))             # bf16 [C, bh]
+        w1 = _load(w1_ref, (pl.dslice(0, C), pl.dslice(j * bh, bh)))
         b1 = _load(b1_ref, (pl.dslice(j * bh, bh),)).astype(jnp.float32)[None, :]
-        h = pl.dot(xn16, w1).astype(jnp.float32)                                # f32 accumulation
-        h = _bf16_round(_bf16_round(h) + b1)                                    # R, R: stock rounds the GEMM result, then the bf16 bias add
-        h = jnp.maximum(h, 0.0)
+        h = pl.dot(xn16, w1).astype(jnp.float32)
+        h = _bf16_round(_bf16_round(h) + b1)  # Round as upstream does: after the matmul, then after the bias add.
+        h = jnp.where(h <= 0.0, 0.0, h)  # ReLU that propagates NaN.
         w2 = _load(w2_ref, (pl.dslice(j * bh, bh), pl.dslice(0, C)))             # bf16 [bh, C]
         acc += pl.dot(h.astype(jnp.bfloat16), w2).astype(jnp.float32)
     b2 = _load(b2_ref, (pl.dslice(0, C),)).astype(jnp.float32)[None, :]
-    out = _bf16_round(acc) + b2                                                 # R (+ the store's rounding = stock's bf16 bias add)
+    out = _bf16_round(acc) + b2
     _store(o_ref, ridx, out.astype(o_ref.dtype), mask=rmask)
 
 
@@ -142,15 +112,15 @@ def _bwd_kernel(x_ref, dy_ref, sc_ref, of_ref, w1_ref, b1_ref, w2_ref, dx_ref, *
     xn16 = xn.astype(jnp.bfloat16)
     dxn = jnp.zeros((bm, C), jnp.float32)
     for j in range(H // bh):
-        w1 = _load(w1_ref, (pl.dslice(0, C), pl.dslice(j * bh, bh)))             # bf16 [C, bh]
+        w1 = _load(w1_ref, (pl.dslice(0, C), pl.dslice(j * bh, bh)))
         b1 = _load(b1_ref, (pl.dslice(j * bh, bh),)).astype(jnp.float32)[None, :]
         h = pl.dot(xn16, w1).astype(jnp.float32)
         h = _bf16_round(_bf16_round(h) + b1)
-        w2 = _load(w2_ref, (pl.dslice(j * bh, bh), pl.dslice(0, C)))             # bf16 [bh, C]
-        dh = pl.dot(dy16, w2, trans_b=True).astype(jnp.float32)                 # [bm, bh] = dy @ W2[j]^T
-        dh = jnp.where(h > 0.0, _bf16_round(dh), 0.0)                           # R: stock's dh is a bf16 GEMM result; relu backward on stock's (rounded) h
-        dxn += pl.dot(dh.astype(jnp.bfloat16), w1, trans_b=True).astype(jnp.float32)   # [bm, C] += dh @ W1[:, j]^T
-    g = _bf16_round(dxn) * sc                                                   # R: stock's d(LN out) is bf16; LN backward in f32
+        w2 = _load(w2_ref, (pl.dslice(j * bh, bh), pl.dslice(0, C)))
+        dh = pl.dot(dy16, w2, trans_b=True).astype(jnp.float32)
+        dh = jnp.where(h > 0.0, _bf16_round(dh), 0.0)
+        dxn += pl.dot(dh.astype(jnp.bfloat16), w1, trans_b=True).astype(jnp.float32)
+    g = _bf16_round(dxn) * sc
     xhat = xc * r
     mg = jnp.sum(g, axis=1, keepdims=True) * (1.0 / C)
     mgx = jnp.sum(g * xhat, axis=1, keepdims=True) * (1.0 / C)
@@ -178,7 +148,7 @@ def _call_bwd(x2, dy, scale, offset, w1, b1, w2, eps):
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(7,))
 def transition_2d(x2, scale, offset, w1, b1, w2, b2, eps):
-    """out = Linear2(relu(Linear1(LN(x2)))) row-wise on a 2-D [M, C] bf16 array; scale/offset f32 [C]; w1 [C,4C], b1 [4C], w2 [4C,C], b2 [C] bf16."""
+    """Apply the fused Transition to a bf16 [M, C] array, with f32 LayerNorm scale and offset."""
     return _call_fwd(x2, scale, offset, w1, b1, w2, b2, eps)
 
 
@@ -189,7 +159,7 @@ def _t_fwd(x2, scale, offset, w1, b1, w2, b2, eps):
 def _t_bwd(eps, res, dy):
     x2, scale, offset, w1, b1, w2, b2 = res
     dx = _call_bwd(x2, dy, scale, offset, w1, b1, w2, eps)
-    # parameter cotangents: plain JAX (stock's formula and dtypes); dead code in the design step (sequence-only gradient), eliminated by XLA there
+    # Parameter gradients in plain JAX, with upstream's formulas and dtypes.
     xn = reference_layer_norm(x2, scale, offset, eps)
     xf = x2.astype(jnp.float32); mu = jnp.mean(xf, axis=1, keepdims=True); xhat = (xf - mu) * jax.lax.rsqrt(jnp.var(xf, axis=1, keepdims=True) + eps)
     h = jnp.dot(xn, w1, preferred_element_type=jnp.float32).astype(x2.dtype) + b1
@@ -211,7 +181,7 @@ transition_2d.defvjp(_t_fwd, _t_bwd)
 
 
 def transition(x, scale, offset, w1, b1, w2, b2, eps=1e-5):
-    """The fused Transition for x of any rank >= 2 (rows = all leading axes); parameters as modules.Transition holds them (see transition_2d)."""
+    """Apply the fused Transition to x of rank >= 2 over its last axis."""
     C = x.shape[-1]
     return transition_2d(x.reshape(-1, C), scale, offset, w1, b1, w2, b2, eps).reshape(x.shape)
 
@@ -224,13 +194,11 @@ def reference_layer_norm(x, scale, offset, eps=1e-5):
 
 
 def reference_transition(x, scale, offset, w1, b1, w2, b2, eps=1e-5):
-    """Stock's Transition on arrays in stock's dtypes (bf16 operands, XLA's f32 accumulation): the unit tests' A side without haiku."""
     xn = reference_layer_norm(x, scale, offset, eps)
     h = jax.nn.relu(jnp.dot(xn, w1, preferred_element_type=jnp.float32).astype(x.dtype) + b1)
     return jnp.dot(h, w2, preferred_element_type=jnp.float32).astype(x.dtype) + b2
 
 
-# ─────────────────────────────────────────── serving rule ───────────────────────────────────────────
 def _eligibility(act, C, H):
     if jax.default_backend() != "gpu":
         return "platform"
@@ -252,7 +220,7 @@ def _name_scope(name):
 
 
 def _transition_call(self, act, mask, stock_call):
-    """modules.Transition.__call__ (colabdesign_opt lever transition): stock's parameters and names, one fused kernel per direction."""
+    """Run Transition with upstream's parameters, using the fused kernels when supported."""
     import haiku as hk
     c, gc = self.config, self.global_config
     C = int(act.shape[-1])
@@ -261,13 +229,12 @@ def _transition_call(self, act, mask, stock_call):
     if why is not None:
         _CENSUS["fallback"][why] += 1
         return stock_call(self, act, mask)
-    # parameters under stock's names and scopes (<this module>/input_layer_norm/{scale,offset} f32; transition1/{weights [C,H], bias [H]};
-    # transition2/{weights [H,C], bias [C]} in act.dtype through the bf16 custom getter, exactly as common_modules.LayerNorm / Linear request them)
+    # Create parameters under upstream's names, scopes and dtypes.
     with _name_scope("input_layer_norm"):
         scale = hk.get_parameter("scale", (C,), jnp.float32, init=jnp.ones)
         offset = hk.get_parameter("offset", (C,), jnp.float32, init=jnp.zeros)
-    w_init1 = hk.initializers.TruncatedNormal(stddev=float((2.0 / C) ** 0.5))                    # stock initializer='relu' (values matter at init only)
-    w_init2 = hk.initializers.Constant(0.0) if gc.zero_init else hk.initializers.TruncatedNormal(stddev=float((1.0 / H) ** 0.5))   # 'final_init'
+    w_init1 = hk.initializers.TruncatedNormal(stddev=float((2.0 / C) ** 0.5))
+    w_init2 = hk.initializers.Constant(0.0) if gc.zero_init else hk.initializers.TruncatedNormal(stddev=float((1.0 / H) ** 0.5))
     with _name_scope("transition1"):
         w1 = hk.get_parameter("weights", (C, H), act.dtype, init=w_init1)
         b1 = hk.get_parameter("bias", (H,), act.dtype, init=hk.initializers.Constant(0.0))
@@ -323,24 +290,23 @@ def census() -> dict:
             "shapes": dict(_CENSUS["served"]), "fallback_by": dict(_CENSUS["fallback"])}
 
 
-# ─────────────────────────────────────────── kit lever protocol (registry.py; kit 0.4.3) ───────────────────────────────────────────
 class Refusal(RuntimeError):
-    """install() raises this when the lever cannot run here (levers.install turns it into the mode's refusal by name)."""
+    """Raised by install() when this optimization cannot run here."""
 
 
 REFUSALS = (Refusal,)
 
 
 def _require() -> None:
-    """The lever's floor: a GPU backend and jax's Pallas/Triton lowering (the pinned stack: jax 0.6.0)."""
+    """Check for a GPU backend and Pallas Triton lowering."""
     problems = []
     try:
         if jax.default_backend() != "gpu":
-            problems.append(f"backend={jax.default_backend()} (gpu required)")
+            problems.append(f"requires a GPU backend, got {jax.default_backend()}")
     except Exception as e:                                            # noqa: BLE001
         problems.append(f"backend: {e!r}")
     if not hasattr(pl, "pallas_call") or _CP is None:
-        problems.append("jax.experimental.pallas triton lowering absent")
+        problems.append("the Pallas Triton lowering (jax.experimental.pallas) is not available")
     if problems:
         raise Refusal(f"lever {NAME}: " + "; ".join(problems))
 
@@ -357,7 +323,6 @@ def off_line(reason: str) -> str:
 
 
 def lever_line() -> str:
-    """This lever's ONE LEVER line (state=on with its census; the kit's exit printer calls it at process exit)."""
     from opt_core import report as _r
     from ..names import TAG
     if not _STATE["installed"]:
@@ -370,7 +335,7 @@ def lever_line() -> str:
 
 
 def _register_exit_line() -> None:
-    """Hand lever_line to the package's one exit printer (kernels/__init__.py) — a no-op until the registry names this lever."""
+    """Register lever_line to be printed at exit, if the package supports it."""
     try:
         from . import register_exit_line
         register_exit_line(NAME, lever_line)

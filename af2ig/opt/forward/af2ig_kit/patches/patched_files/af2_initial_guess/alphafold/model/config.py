@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Modified by Anthropic PBC (first published 2026-09-17): adds the
+# use_flash_attention setting.
+
 """Model config."""
 
 import copy

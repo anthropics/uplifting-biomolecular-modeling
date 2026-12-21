@@ -1,22 +1,16 @@
-"""k13 -- a persistent warp-specialized Gluon kernel (k12's design: TMA + mbarrier ring, async wgmma, one 8-warp
-compute partition, ROWS pair rows per work item sharing each 16-bit bias tile, persistent over work items) with the key mask
-injected THROUGH THE TENSOR CORE instead of table kernels, bias folding or per-key selects:
+"""Persistent Gluon triangle attention that applies the key mask on the tensor core.
 
-    S = Q K^T + 1 (x) m        m[k] = 0 for kept keys, -2^30 (bf16) / -2^15 (fp16) for masked keys of THIS pair row
+After each Q K^T wgmma, a second wgmma adds m[k] to the scores, where m[k] is 0 for kept keys and a
+large negative value for masked keys. `triattn_k13` returns out [B, N, H, S, D] and requires equal
+query and key lengths, D in {16, 32}, bf16 or fp16, and sm_90.
 
-The rank-1 term is a second, chained asynchronous wgmma (K = 16): A = a constant [128, 16] tile whose column 0 is ones
-(built once per CTA in shared memory), B = a [BLOCK_N, 16] tile per (ring stage, pair row) whose column 0 holds m, built by
-the otherwise idle TMA-producer warpgroup from the raw mask bytes while it streams K/V/bias (the stage's `ready` barrier takes
-two arrivals: the TMA transaction count and the producer's arrive after its shared-memory stores).  The compute partition
-spends zero instructions per logit on masking, arbitrary per-row masks are exact (masked keys weigh exactly 0 once the row
-keeps any key; a row that keeps nothing yields a finite deterministic average, cf. cuEquivariance's uniform average), no
-staging copy of the bias is needed for the mask, and a masked call is ONE kernel launch when the bias arrives 16-bit with S a
-multiple of BLOCK_N.  Key tiles past the last key kept by any of the item's ROWS rows are skipped (in-kernel scan of the rows'
-mask bytes; all tiles when a row keeps nothing).
-
-Host API as k12: triattn_k13(q, k, v, bias, mask=None, scale=None, config=...) -> out [B, N, H, S, D]; square S, D in
-{16, 32}, bf16 / fp16, sm_90.  Numerics otherwise identical to k11/k12 (triton/triattn/).
+The compute partition spends zero instructions per logit on masking, arbitrary per-row masks are
+exact (masked keys weigh exactly 0 once the row keeps any key; a row that keeps nothing yields a
+finite deterministic average, cf. cuEquivariance's uniform average), no staging copy of the bias is
+needed for the mask, and a masked call is ONE kernel launch when the bias arrives 16-bit with S a
+multiple of BLOCK_N.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -42,9 +36,11 @@ _GEN_DIR = os.path.join(_HERE, "_gen")
 INFO: Dict = {}
 _LAUNCHES: Dict = {}
 DEFAULT_CONFIG = dict(ROWS=3, BLOCK_N=64, STAGES=3, REGS_CONS=232, maxnreg=168, CTAS_PER_SM=1)
-KX = 16                    # K extent of the rank-1 mask wgmma (one bf16 k-step)
+KX = 16  # K extent of the rank-1 mask wgmma.
 
-_SRC = SRC_COMMON + '''
+_SRC = (
+    SRC_COMMON
+    + '''
 KXD = gl.constexpr(KX_LIT)
 ROWS_P2 = gl.constexpr(ROWSP2_LIT)          # rows padded to a power of two (the visible-tiles scan holds one row per warp)
 
@@ -314,13 +310,16 @@ def _fwd(q_desc, k_desc, v_desc, b_desc, o_desc, Out, Mask, Dbg,
         mbarrier.invalidate(q_ready.index(s))
         mbarrier.invalidate(q_empty.index(s))
 '''
+)
 
-_S_ISSUE = re.compile(r"^(?P<ind>\s*)s_nx = warpgroup_mma\(qs(?P<row>\d+), k_smem\.index\((?P<idx>[^)]*(?:\([^)]*\))?[^)]*)\)"
-                      r"\.permute\(\(1, 0\)\), pd, use_acc=False, is_async=True\)$")
+_S_ISSUE = re.compile(
+    r"^(?P<ind>\s*)s_nx = warpgroup_mma\(qs(?P<row>\d+), k_smem\.index\((?P<idx>[^)]*(?:\([^)]*\))?[^)]*)\)"
+    r"\.permute\(\(1, 0\)\), pd, use_acc=False, is_async=True\)$"
+)
 
 
 def _with_mask_mma(body: str) -> str:
-    """After every QK^T issue of the generated body, chain the rank-1 mask wgmma on the same accumulator (under HAS_MASK)."""
+    """Chain the rank-1 mask wgmma after each QK^T wgmma in the generated body."""
     out, n_issue = [], 0
     for line in body.split("\n"):
         out.append(line)
@@ -329,23 +328,26 @@ def _with_mask_mma(body: str) -> str:
             n_issue += 1
             ind, idx = m.group("ind"), m.group("idx")
             out.append(f"{ind}if HAS_MASK and (DBG & 1) == 0:")
-            out.append(f"{ind}    s_nx = warpgroup_mma(q1_smem, kx_smem.index({idx}).permute((1, 0)), s_nx, is_async=True)")
+            out.append(
+                f"{ind}    s_nx = warpgroup_mma(q1_smem, kx_smem.index({idx}).permute((1, 0)), s_nx, is_async=True)"
+            )
     if n_issue == 0:
         raise RuntimeError("k13 codegen: no QK^T issue lines found in the generated body")
     return "\n".join(out)
 
 
 def gen_epilogue_k13(rows: int, indent: str) -> list:
-    """After the tile loop: phase B of the last row, drain; then either (EVEN_Q: S_q a multiple of 128, contiguous out) the
-    three output tiles go registers -> o_smem -> TMA store (asynchronous; the previous item's stores are awaited first), or the
-    masked per-thread global stores of k11/k12."""
+    """Generate the epilogue that finishes the last row and stores the output tiles."""
     R = range(rows)
     ep = []
     ep.append(f"{indent}if STAGES == 2:")
     ep.append(f"{indent}    stl = st ^ 1")
     ep.append(f"{indent}else:")
     ep.append(f"{indent}    stl = (st + STAGES - 1) % STAGES")
-    ep.append(f"{indent}acc{rows-1}, l{rows-1}, p16n, pd = _phase_b(acc{rows-1}, l{rows-1}, t_pv, nml_pv, v_smem.index(stl * ROWS + {rows-1}), P_L=P_L)")
+    ep.append(
+        f"{indent}acc{rows - 1}, l{rows - 1}, p16n, pd = _phase_b(acc{rows - 1}, l{rows - 1}, t_pv, nml_pv, "
+        f"v_smem.index(stl * ROWS + {rows - 1}), P_L=P_L)"
+    )
     deps = ", ".join(f"acc{r}" for r in R)
     ep.append(f"{indent}{deps}, s_nx = warpgroup_mma_wait(num_outstanding=0, deps=[{deps}, s_nx])")
     ep.append(f"{indent}p16a = _keep(p16a)")
@@ -355,10 +357,15 @@ def gen_epilogue_k13(rows: int, indent: str) -> list:
     ep.append(f"{indent}    tma.store_wait(0)              # the previous item's output tiles have left o_smem")
     for r in R:
         ep.append(f"{indent}    l_o = gl.convert_layout(l{r}, OROW_L, assert_trivial=True)")
-        ep.append(f"{indent}    o_smem.index({r}).store((acc{r} * gl.expand_dims(1.0 / l_o, 1)).to(Out.dtype.element_ty))")
+        ep.append(
+            f"{indent}    o_smem.index({r}).store((acc{r} * gl.expand_dims(1.0 / l_o, 1)).to(Out.dtype.element_ty))"
+        )
     ep.append(f"{indent}    fence_async_shared()")
     for r in R:
-        ep.append(f"{indent}    tma.async_copy_shared_to_global(o_desc, [orow{r} + q0, 0], o_smem.index({r}))   # rows past N_ROWS repeat row N-1 (identical bytes)")
+        ep.append(
+            f"{indent}    tma.async_copy_shared_to_global(o_desc, [orow{r} + q0, 0], o_smem.index({r}))   # rows past "
+            "N_ROWS repeat row N-1 (identical bytes)"
+        )
     ep.append(f"{indent}else:")
     ep.append(f"{indent}    offs_q = q0 + WG * 64 + gl.arange(0, PM, layout=OROW_L)")
     ep.append(f"{indent}    offs_d = gl.arange(0, HEAD_DIM, layout=OCOL_L)")
@@ -374,11 +381,18 @@ def gen_epilogue_k13(rows: int, indent: str) -> list:
 
 def _render(rows: int) -> str:
     R = range(rows)
-    src = _SRC.replace("ROWS_LIT", str(rows)).replace("KX_LIT", str(KX)).replace("ROWSP2_LIT", str(1 << (rows - 1).bit_length()))
+    src = (
+        _SRC.replace("ROWS_LIT", str(rows))
+        .replace("KX_LIT", str(KX))
+        .replace("ROWSP2_LIT", str(1 << (rows - 1).bit_length()))
+    )
     ir = []
     for r in R:
         ir.append(f"        i{r} = gl.minimum(r0 + {r}, N_ROWS - 1)")
-        ir.append(f"        ii{r} = i{r}          # int32 copy for the TMA coordinate terms (computed inline at each load: nothing stays live)")
+        ir.append(
+            f"        ii{r} = i{r}          # int32 copy for the TMA coordinate terms (computed inline at each "
+            "load: nothing stays live)"
+        )
 
     for r in R:
         ir.append(f"        i{r} = i{r}.to(gl.int64)")
@@ -403,16 +417,31 @@ def _render(rows: int) -> str:
     tail = "    all_keep_something = (" + " & ".join(f"kept{r}" for r in R) + ") != 0"
     ql, pl, kx, mk0, mkn = [], [], [], [], []
     for r in R:
-        ql.append(f"        tma.async_copy_global_to_shared(q_desc, [b * QRB + ii{r} * QRI + h * QRH + q0, b * QCB + ii{r} * QCI + h * QCH], qrb, q_smem.index(qb * ROWS + {r}))")
-        pl.append(f"            tma.async_copy_global_to_shared(k_desc, [b * KRB + ii{r} * KRI + h * KRH + n0, b * KCB + ii{r} * KCI + h * KCH], rb, k_smem.index(st * ROWS + {r}))")
-        pl.append(f"            tma.async_copy_global_to_shared(v_desc, [b * VRB + ii{r} * VRI + h * VRH + n0, b * VCB + ii{r} * VCI + h * VCH], rb, v_smem.index(st * ROWS + {r}))")
+        ql.append(
+            f"        tma.async_copy_global_to_shared(q_desc, [b * QRB + ii{r} * QRI + h * QRH + q0, b * QCB + ii{r} "
+            f"* QCI + h * QCH], qrb, q_smem.index(qb * ROWS + {r}))"
+        )
+        pl.append(
+            f"            tma.async_copy_global_to_shared(k_desc, [b * KRB + ii{r} * KRI + h * KRH + n0, b * KCB + "
+            f"ii{r} * KCI + h * KCH], rb, k_smem.index(st * ROWS + {r}))"
+        )
+        pl.append(
+            f"            tma.async_copy_global_to_shared(v_desc, [b * VRB + ii{r} * VRI + h * VRH + n0, b * VCB + "
+            f"ii{r} * VCI + h * VCH], rb, v_smem.index(st * ROWS + {r}))"
+        )
         mk0.append(f"            mk{r} = gl.load(mask_b + i{r} * smi + offs_k, mask=offs_k < SEQ_K, other=1)")
-        kx.append(f"                    kx_smem.index(st * ROWS + {r}).store(gl.where(gl.expand_dims(mk{r} == 0, 1), xcol, 0.0).to(k_desc.dtype))")
+        kx.append(
+            f"                    kx_smem.index(st * ROWS + {r}).store(gl.where(gl.expand_dims(mk{r} == 0, 1), "
+            "xcol, 0.0).to(k_desc.dtype))"
+        )
         mkn.append(f"                mk{r} = gl.load(mask_b + i{r} * smi + k_nx, mask=k_ok, other=1)")
-    src = src.replace("PRODUCER_QLOADS", "\n".join(ql)).replace("PRODUCER_LOADS", "\n".join(pl)).replace("PRODUCER_KX", "\n".join(kx))
+    src = (
+        src.replace("PRODUCER_QLOADS", "\n".join(ql))
+        .replace("PRODUCER_LOADS", "\n".join(pl))
+        .replace("PRODUCER_KX", "\n".join(kx))
+    )
     src = src.replace("PRODUCER_MK0", "\n".join(mk0)).replace("PRODUCER_MKNEXT", "\n".join(mkn))
     src = src.replace("PRODUCER_MKINIT", "\n".join(f"    mk{r} = gl.full([BLOCK_N], 1, gl.uint8, KROW_L)" for r in R))
-    # the unmasked variant never touches mk*: give the loop-carried names a definition on that path too (dead code there)
     ci = []
     for r in R:
         ci.append(f"        qs{r} = q_smem.index(qb * ROWS + {r})")
@@ -425,7 +454,8 @@ def _render(rows: int) -> str:
     for ph_ in ("ITEM_", "PRODUCER_", "CONSUMER_", "SCAN_", "BODY_"):
         if ph_ in src:
             raise RuntimeError(f"k13 codegen: placeholder {ph_} left in the generated source")
-    src = src.replace("MSEL_LIT", "-1.0e9")          # (k13 never selects per key: its masks go through the tensor core)
+    # The value of `MSEL_LIT` is unused, since this kernel masks on the tensor core.
+    src = src.replace("MSEL_LIT", "-1.0e9")
     return src
 
 
@@ -437,9 +467,6 @@ def kernel_for(rows: int):
     if mod is None:
         src = _render(rows)
         tag = hashlib.sha1(src.encode()).hexdigest()[:10]
-        # the generated module: <this dir>/_gen/<name> on a writable install (unchanged); under a
-        # read-only tree _gen_file writes it under the kit's JIT root, else the temp dir; a file of
-        # that name already there is compared with src, never imported: _gen_exec runs src itself
         path = _gen_file(
             f"k13_rows{rows}_{tag}.py",
             src,
@@ -452,6 +479,7 @@ def kernel_for(rows: int):
         _MODULES[rows] = mod
     return mod._fwd
 
+
 _SENTINELS: Dict = {}
 
 
@@ -460,17 +488,22 @@ def _bf16_exact(x: float) -> bool:
 
 
 def mask_sentinel(scale: float, dtype) -> tuple:
-    """The additive mask term k13 injects through the MMA for masked keys: (E, aone, kxw, (x0, x1, x2, xr)); A operand
-    columns < kxw hold `aone`, the masked rows of the B operand hold the pieces.
+    """Return the mask wgmma constants as (E, aone, kxw, (x0, x1, x2, xr)).
 
-    Kept keys always weigh exactly 0 (the masked logit sits > 10^7 below any kept one).  A row that keeps NOTHING must yield
-    the uniform average of v (cuEquivariance): all its logits must be identical and the base-2 softmax's FFMA(t, log2e,
-    -m*log2e) must then be exactly 0, i.e. m = -2^E exactly (a power of two times log2e is exact in fp32).
-    bf16: the raw accumulator receives X = x0 + x1 + x2 (three bf16-exact pieces of one fp32 number, weight 1 each), found
-    by search so that fl32(X * scale + b) == -2^40 for every |b| <= 4096, while |X| ~ 2^42.5 absorbs any raw q.k up to 2^18:
-    exactly uniform.  fp16 (max 65504, and P is rounded to fp16 for the PV product): one slot 2^14 x (-2^15) = -2^29, low
-    enough that the FFMA's rounding cannot overflow fp16 P; such a row is finite and deterministic but NOT uniform (its
-    weights follow the raw logits quantised to the accumulator spacing) -- documented in the README."""
+    The A operand holds `aone` in columns < kxw, and B holds the x values in masked-key rows. For
+    fp16, a fully masked row gets a finite but not uniform average.
+
+    A row that keeps NOTHING must yield the uniform average of v (cuEquivariance): all its logits
+    must be identical and the base-2 softmax's FFMA(t, log2e, -m*log2e) must then be exactly 0, i.e.
+    m = -2^E exactly (a power of two times log2e is exact in fp32). bf16: the raw accumulator
+    receives X = x0 + x1 + x2 (three bf16-exact pieces of one fp32 number, weight 1 each), found by
+    search so that fl32(X * scale + b) == -2^40 for every |b| <= 4096, while |X| ~ 2^42.5 absorbs
+    any raw q.k up to 2^18: exactly uniform. fp16 (max 65504, and P is rounded to fp16 for the PV
+    product): one slot 2^14 x (-2^15) = -2^29, low enough that the FFMA's rounding cannot overflow
+    fp16 P.
+
+    Those bf16 figures are for E = 40. The code uses E = 64.
+    """
     key = (float(scale), dtype)
     r = _SENTINELS.get(key)
     if r is not None:
@@ -480,16 +513,20 @@ def mask_sentinel(scale: float, dtype) -> tuple:
         _SENTINELS[key] = r
         return r
     from fractions import Fraction
+
     sc = Fraction(float(torch.tensor(scale, dtype=torch.float32).item()))
-    for E in (64,):                 # any E is equivalent for the search (self-similar); 64 absorbs raw |q.k| up to ~2^39 (> any fp16 product sum)
+    for E in (64,):  # With E = 64, adding the mask value rounds away unscaled |q.k| up to about 2^39.
         x32 = torch.tensor(float(-(Fraction(2) ** E) / sc), dtype=torch.float32)
         cands = [x32.item()]
         up, dn = x32.clone(), x32.clone()
         for _ in range(64):
-            up = torch.nextafter(up, torch.tensor(float("inf"))); cands.append(up.item())
-            dn = torch.nextafter(dn, torch.tensor(float("-inf"))); cands.append(dn.item())
-        lo, hi = -(Fraction(2) ** (E - 25)), Fraction(2) ** (E - 24)      # |t| rounds to 2^E iff |t| - 2^E in [lo, hi]
-        bmax = Fraction(2) ** (E - 28)                                   # every |bias| <= 2^36 (E = 64) keeps t == -2^E
+            up = torch.nextafter(up, torch.tensor(float("inf")))
+            cands.append(up.item())
+            dn = torch.nextafter(dn, torch.tensor(float("-inf")))
+            cands.append(dn.item())
+        # In fp32, |x| rounds to 2^E iff |x| - 2^E is in [lo, hi].
+        lo, hi = -(Fraction(2) ** (E - 25)), Fraction(2) ** (E - 24)
+        bmax = Fraction(2) ** (E - 28)  # Masked logits stay at -2^E for any |bias| <= bmax.
         best_c = None
         for X in cands:
             rho = abs(Fraction(X) * sc) - Fraction(2) ** E
@@ -509,14 +546,15 @@ def mask_sentinel(scale: float, dtype) -> tuple:
     raise Unsupported(f"no exact mask sentinel found for scale={scale}")
 
 
-
 def triattn_k13(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] = None, out_dtype=None):
     cfg = dict(DEFAULT_CONFIG)
     if config:
         cfg.update(config)
     rows, bn, stages = int(cfg["ROWS"]), int(cfg["BLOCK_N"]), int(cfg["STAGES"])
     if rows < 2 or (rows <= 3 and stages < 3) or stages < 2:
-        raise ValueError("k13 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)")
+        raise ValueError(
+            "k13 config needs ROWS >= 2, STAGES >= 2, and STAGES >= 3 when ROWS <= 3 (stage-release ordering)"
+        )
     mask_u8 = None
     if mask is not None:
         if mask.dim() != 5:
@@ -524,7 +562,6 @@ def triattn_k13(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
         mask_u8 = (mask if mask.dtype == torch.bool else mask.to(torch.bool)).view(torch.uint8)
         if mask_u8.stride(-1) != 1:
             mask_u8 = mask_u8.contiguous()
-    # staging / descriptors exactly as k11/k12 but WITHOUT mask tables or folding (the mask goes through the tensor core)
     P = prepare(q, k, v, bias, None, scale, bn, need_square=True, dims=(16, 32))
     B, N, H, SQ, SK, D = P["B"], P["N"], P["H"], P["SQ"], P["SK"], P["D"]
     if mask_u8 is not None and tuple(mask_u8.shape) != (B, N, 1, 1, SK):
@@ -535,6 +572,7 @@ def triattn_k13(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
     q_desc, k_desc, v_desc, b_desc, coords = _descriptors(P, bn)
     from triton.experimental.gluon import language as gl
     from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+
     o_desc = TensorDescriptor.from_tensor(out.view(B * N * H * SQ, D), [128, D], _nvmma_layout(128, D, out.dtype))
     even_q = (SQ % 128 == 0) and out.dtype in (torch.bfloat16, torch.float16) and int(cfg.get("TMA_EPI", 1)) == 1
     n_q, n_r = triton.cdiv(SQ, 128), triton.cdiv(N, rows)
@@ -545,30 +583,50 @@ def triattn_k13(q, k, v, bias, mask=None, scale=None, *, config: Optional[Dict] 
     has_mask = mask_u8 is not None
     E_, aone, kxw, pieces = mask_sentinel(P["scale"], P["q"].dtype) if has_mask else (0, 1.0, 1, (0.0, 0.0, 0.0, 0.0))
     dbg = torch.zeros((grid[0], 16, 8), dtype=torch.int64, device=P["dev"]) if int(cfg.get("DBG", 0)) & 8 else out
-    ck = launch(_LAUNCHES, kernel_for(rows), grid, (
-        q_desc, k_desc, v_desc, b_desc, o_desc, out, mask_u8 if has_mask else out, dbg,
-        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        mask_u8.stride(0) if has_mask else 0, mask_u8.stride(1) if has_mask else 0,
-        N, SQ, SK, H, n_q, n_r, n_items, 1.0 / n_q, 1.0 / n_r, 1.0 / H, P["scale"], *pieces,
-        *coords["q"], *coords["k"], *coords["v"]),
-        dict(BLOCK_N=bn, HEAD_DIM=D, STAGES=stages, HAS_MASK=has_mask, REGS_CONS=int(cfg["REGS_CONS"]), KXW=kxw, AONE=aone, DBG=int(cfg.get("DBG", 0)), EVEN_Q=even_q),
+    ck = launch(
+        _LAUNCHES,
+        kernel_for(rows),
+        grid,
+        (
+            q_desc, k_desc, v_desc, b_desc, o_desc, out, mask_u8 if has_mask else out, dbg,
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            mask_u8.stride(0) if has_mask else 0, mask_u8.stride(1) if has_mask else 0,
+            N, SQ, SK, H, n_q, n_r, n_items, 1.0 / n_q, 1.0 / n_r, 1.0 / H, P["scale"], *pieces,
+            *coords["q"], *coords["k"], *coords["v"],
+        ),
+        dict(
+            BLOCK_N=bn,
+            HEAD_DIM=D,
+            STAGES=stages,
+            HAS_MASK=has_mask,
+            REGS_CONS=int(cfg["REGS_CONS"]),
+            KXW=kxw,
+            AONE=aone,
+            DBG=int(cfg.get("DBG", 0)),
+            EVEN_Q=even_q,
+        ),
         key=call_key(P["q"], P["k"], P["v"], P["bias16"], mask_u8, out, extra=(rows, grid)),
-        num_warps=4, maxnreg=int(cfg["maxnreg"]))
-    INFO.clear(); INFO.update(P["info"])
+        num_warps=4,
+        maxnreg=int(cfg["maxnreg"]),
+    )
+    INFO.clear()
+    INFO.update(P["info"])
     if int(cfg.get("DBG", 0)) & 8:
         INFO["dbg"] = dbg
-    INFO["mask_mode"] = f"tensor-core injection (k13): masked logit level -2^{E_}, {kxw} k-slot(s)" if has_mask else "none"
+    INFO["mask_mode"] = (
+        f"tensor-core injection (k13): masked logit level -2^{E_}, {kxw} k-slot(s)" if has_mask else "none"
+    )
     if ck is not None:
-        INFO["kernel"] = dict(n_regs=getattr(ck, "n_regs", None), n_spills=getattr(ck, "n_spills", None),
-                              shared=getattr(getattr(ck, "metadata", None), "shared", None))
+        INFO["kernel"] = dict(
+            n_regs=getattr(ck, "n_regs", None),
+            n_spills=getattr(ck, "n_spills", None),
+            shared=getattr(getattr(ck, "metadata", None), "shared", None),
+        )
     return out
 
 
 def _gen_dirs():
-    """Where a generated kernel module is written, in order: ``_GEN_DIR`` (<this directory>/_gen — a writable install: unchanged); under a
-    read-only tree (a container image's file system, a shared read-only checkout) the kit's JIT root
-    ``<MODEL_OPT_JIT_ROOT>[/<MODEL_OPT_STACK_KEY>]/opt_core_gen/triattn_pkg/dispatch/kernels/_gen``, then ``<tempdir>/opt_core_gen-uid<uid>/triattn_pkg/dispatch/kernels/_gen``.  The generated
-    source is byte-identical wherever it lands (the Triton cache keys on the source text, not the path)."""
+    """Return candidate directories for generated kernel modules, in order of preference."""
     rel = os.path.join("triattn_pkg", "dispatch", "kernels", "_gen")
     dirs = [_GEN_DIR]
     root = os.environ.get("MODEL_OPT_JIT_ROOT")
@@ -576,15 +634,16 @@ def _gen_dirs():
         key = os.environ.get("MODEL_OPT_STACK_KEY")
         dirs.append(os.path.join(root, key, "opt_core_gen", rel) if key else os.path.join(root, "opt_core_gen", rel))
     import tempfile
+
     dirs.append(os.path.join(tempfile.gettempdir(), "opt_core_gen-uid%d" % os.getuid(), rel))
     return dirs
 
 
 def _gen_file(fname: str, src: str) -> str:
-    """The generated module's path: the first directory of ``_gen_dirs()`` that may hold generated source (``_gen_why_not``) and that holds
-    ``src`` under ``fname`` byte for byte when this returns.  A file already there is compared with ``src``: equal bytes are kept, anything
-    else is refused by name and replaced (atomically); a directory where it cannot be replaced is skipped as if absent.  The bytes on disk
-    are never imported -- ``kernel_for`` runs ``src`` itself (``_gen_exec``)."""
+    """Write `src` as `fname` in the first usable generated-source directory and return its path.
+
+    The file is never imported. `kernel_for` executes `src` directly.
+    """
     data = src.encode()
     err = None
     for d in _gen_dirs():
@@ -601,11 +660,15 @@ def _gen_file(fname: str, src: str) -> str:
                 tmp = path + f".tmp{os.getpid()}"
                 if os.path.lexists(tmp):
                     os.unlink(tmp)
-                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:   # O_EXCL: never through a link left at that name
+                # O_EXCL avoids writing through a link left at `tmp`.
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "wb") as f:
                     f.write(data)
                 os.replace(tmp, path)
                 if found is False:
-                    _gen_say(f"file {path}", "its bytes were not the generated source; replaced by the generated source (nothing to fix)")
+                    _gen_say(
+                        f"file {path}",
+                        "its bytes were not the generated source; replaced by the generated source (nothing to fix)",
+                    )
             return path
         except OSError as e:
             err = e
@@ -613,26 +676,35 @@ def _gen_file(fname: str, src: str) -> str:
             if found is True:
                 return path
             if found is False:
-                _gen_say(f"file {path}", f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
-                                         "skipped as if absent, the next location serves; to use this location delete that file")
+                _gen_say(
+                    f"file {path}",
+                    f"its bytes are not the generated source and it cannot be replaced ({e.strerror}); "
+                    "skipped as if absent, the next location serves; to use this location delete that file",
+                )
     raise err
 
 
 def _gen_why_not(d: str):
-    """Why directory ``d`` may not hold generated source, else None -- the cache directories' rule: group or others can write it, or its
-    owner is neither this user nor root (uid 0 accepts any owner: in a container the bound directories belong to the host user)."""
+    """Return the reason directory `d` cannot be used for generated source, or None.
+
+    As root, accept any owner, since container bind mounts belong to the host user.
+    """
     st = os.stat(d)
     if st.st_mode & 0o022:
         return f"group or others can write it (mode {st.st_mode & 0o7777:04o}; to use it: chmod go-w)"
     uid = os.getuid()
     if uid != 0 and st.st_uid not in (0, uid):
-        return f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it a directory of this user)"
+        return (
+            f"it belongs to uid {st.st_uid}, not to this user (uid {uid}) or root (to use it: make it "
+            "a directory of this user)"
+        )
     return None
 
 
 def _gen_found(path: str, data: bytes):
-    """What is at ``path``: None -- nothing; True -- a regular file (not a link) whose bytes are exactly ``data``; False -- anything else."""
+    """Return None if `path` is absent, True if it is a regular file holding `data`, else False."""
     import stat
+
     try:
         mode = os.lstat(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
@@ -652,7 +724,7 @@ _GEN_SAID = set()
 
 
 def _gen_say(what: str, why: str) -> None:
-    """One stderr line per refused directory or file, once per process."""
+    """Print a one-time stderr warning about a rejected directory or file."""
     if what not in _GEN_SAID:
         _GEN_SAID.add(what)
         sys.stderr.write(f"[opt_core] GENERATED-SOURCE refused {what}: {why}\n")
@@ -660,9 +732,11 @@ def _gen_say(what: str, why: str) -> None:
 
 
 def _gen_exec(mod, src: str, path: str) -> None:
-    """Run the generated source in ``mod``.  The code object is compiled from ``src`` -- the text this process generated -- with ``path`` as
-    its file name: neither the bytes at ``path`` nor a cached .pyc beside it are read.  The line cache is primed with ``src`` first, so
-    inspect.getsourcelines (how the Triton JIT reads a kernel's text) returns it without reading ``path`` either."""
+    """Execute `src` in `mod` under the file name `path`, without reading `path`.
+
+    The line cache is primed so the Triton JIT can read the kernel source.
+    """
     import linecache
+
     linecache.cache[path] = (len(src), None, src.splitlines(True), path)
     exec(compile(src, path, "exec", dont_inherit=True), mod.__dict__)

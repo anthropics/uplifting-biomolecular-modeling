@@ -1,48 +1,50 @@
-# 16_streaming_precompile.diff — L7 (0.7.7): the streaming precompile. The first length of the loop's order is prepared first and alone, the other lengths on the
-# -precompile N background threads once it is ready; each design waits only on its own length (af2ig_opt.precompile.Streaming); records as programs become ready and
-# the precompile_done record at exit. Applies after 15_tmpl_pointwise_sub.diff.
+# Makes -precompile compile the first input length by itself, then the others in the background.
+# Each design waits only for its own length.
+# Apply it after the lower-numbered patches.
 --- a/af2_initial_guess/predict_pdb.py
 +++ b/af2_initial_guess/predict_pdb.py
-@@ -168,10 +168,14 @@
- WRITER = None        # L16: the OutputWriter of this process (built before the loop)
+@@ -135,10 +135,14 @@
+ WRITER = None
  if args.prefetch > 0 or args.overlap_output > 0:
      from af2ig_opt import prefetch as PREFETCHLIB
-+PRECOMP = None       # L7 (0.7.7): the streaming precompile scheduler of this process (af2ig_opt.precompile.Streaming) — the loop waits on its own length only
- PROGLIB = None       # af2ig_opt.programs: the model program prepared ahead of its call (L7 -precompile) and kept across processes (L13 -program_cache)
- PROGRAMS = None      # L13: the serialized-program store (af2ig_opt.programs.Store)
++PRECOMP = None
+ PROGLIB = None
+ PROGRAMS = None
  if args.precompile > 0 or args.program_cache:
      from af2ig_opt import programs as PROGLIB
-+PRECOMPLIB = None    # af2ig_opt.precompile: the streaming scheduler (L7, 0.7.7)
++PRECOMPLIB = None
 +if args.precompile > 0:
 +    from af2ig_opt import precompile as PRECOMPLIB
  
  def _census_snapshot():
-     # the trace-time censuses of the kernel levers of this process (cumulative), read around a model trace (af2ig_opt.programs census_delta)
-@@ -411,6 +415,11 @@
-         # executable jit itself would run, so the same output bytes), one per input signature for the rest of the process; with
-         # -program_cache DIR loaded from / stored to DIR (af2ig_opt.programs.Store). Returns (callable, record-or-None for a signature
-         # already prepared in this process).
-+        if PRECOMP is not None and L in PRECOMP and threading.current_thread().name.split('_')[0] != 'precompile':   # 0.7.7: a design waits on ITS OWN length's background prepare only (never on the other lengths'); a failed prepare raises here = this design's named failure
+     # Return the trace-time kernel counters of the enabled optimizations.
+@@ -359,6 +363,13 @@
+         self.programs_lock = threading.Lock()
+ 
+     def model_program(self, model_args, L):
++        # Return (compiled program, timing record). The record is None if the program was already in memory.
++        # Wait only for this length's background compile.
++        if PRECOMP is not None and L in PRECOMP and threading.current_thread().name.split('_')[0] != 'precompile':
 +            _, waited = PRECOMP.wait(L)
-+            _precompile_emit()                                                          # records of the programs that became ready meanwhile (main thread)
++            _precompile_emit()
 +            if waited >= 0.5:
 +                print(f'precompile: waited {waited:.1f} s for length {L}')
          sig = PROGLIB.signature(model_args)
          with self.programs_lock:
              fn = self.programs.get(sig)
-@@ -884,29 +893,56 @@
+@@ -804,27 +815,51 @@
              print(f'precompile: skipping {pth}: {e!r}'); continue
          L = len(seq) if (len(chl) > 1 and not args.force_monomer) else chl[0]
          if L not in reps: reps[L] = pth
 -    todo = sorted(reps.items())
-+    todo = list(reps.items())                                        # 0.7.7: the LOOP's order (first appearance; U1 sorts the inputs by length), not sorted() — the first design's length is prepared first
++    todo = list(reps.items())  # Keep the input order so the first design's length compiles first.
      print(f'precompile: {len(todo)} distinct compiled lengths over {len(paths)} inputs: {[l for l, _ in todo]} with {num_threads} threads')
      prepared = []
 -    for L, pth in todo:
 +    def _featurize(L, pth):
          try:
              item = af2_runner.prepare_struct(pth)
-             af2_runner.prepared[pth] = item                          # kept for the loop: the input is featurized once
+             af2_runner.prepared[pth] = item  # Keep the inputs so each is featurized once.
 -            prepared.append((L, pth, item))
 +            prepared.append((L, pth, item)); return item
          except Exception as e:
@@ -53,8 +55,6 @@
 -        L, pth, (fh, feat, ig) = item
 +        L, (pth, (fh, feat, ig)) = item
          t = time.time()
-         # AOT: the program is traced, lowered and compiled (or loaded, -program_cache) WITHOUT running a forward — nothing is discarded and no
-         # activation memory is taken here; the loop runs the prepared executable
          _, rec = af2_runner.model_program((af2_runner.model_runner.params, jax.random.PRNGKey(0), feat, ig), L)
          af2_runner.seen_lengths.add(L)
 -        return L, time.time() - t, rec
@@ -63,15 +63,13 @@
 -            print(f"precompile: length {L} program ready in {dt:.1f} s ({(rec or {}).get('source', 'in memory')})")
 -            timers.emit('precompile_shape', L_compiled=L, dt=dt, source=(rec or {}).get('source', 'memory'))
 +        return rec
-+    # 0.7.7 — STREAMING: the first length of the loop's order is prepared first and ALONE, the others on the N threads once it is ready; the loop
-+    # starts now and each design waits only on its own length (AF2_runner.model_program). Records are emitted as programs become ready
-+    # (_precompile_emit, main thread) and the precompile_done record at exit (precompile_finish).
++    # Compile the first length alone, then the rest in the background. Each design waits only for its own length.
 +    global PRECOMP
-+    bg = PRECOMPLIB.background_threads(num_threads)                   # the background concurrency for the lengths after the first, sized to the host (min(N, (cpus-2)//4)); the first is always alone
++    bg = PRECOMPLIB.background_threads(num_threads)
 +    PRECOMP = PRECOMPLIB.Streaming(_compile, threads=bg)
 +    PRECOMP.t_enter = t0; PRECOMP.requested = num_threads; PRECOMP.host_cpus = PRECOMPLIB.host_cpus()
 +    started = False
-+    for L, pth in todo:                                              # 0.7.7: the FIRST length is featurized and its compile started before the other lengths are even featurized
++    for L, pth in todo:
 +        item = _featurize(L, pth)
 +        if item is None: continue
 +        if not started:
@@ -85,7 +83,6 @@
 +
 +_PRECOMP_EMIT_LOCK = threading.Lock()
 +def _precompile_emit():
-+    # the records of every program that became ready since the last call (same kinds as before 0.7.7: precompile_shape, program, the kernel censuses)
 +    if PRECOMP is None: return
 +    with _PRECOMP_EMIT_LOCK:
 +        for L, dt, rec, exc in PRECOMP.drain():
@@ -97,7 +94,7 @@
              if rec is not None:
                  timers.emit('program', tag=None, **rec)
              if FLASH_ATTN is not None:
-@@ -921,8 +957,16 @@
+@@ -839,8 +874,14 @@
                  timers.emit('pairstack', L_compiled=L, **PAIRSTACK.census())
              if SUBBATCH is not None:
                  timers.emit('subbatch', L_compiled=L, **SUBBATCH.record(L))
@@ -105,8 +102,6 @@
 -    print(f'precompile: done in {time.time() - t0:.1f} s')
 +
 +def precompile_finish():
-+    # at exit (or before the exit records): wait for the stragglers, emit their records and the precompile_done record (n_shapes, threads, dt = pass
-+    # start -> last program ready; dt_first = -> first program ready; streaming=1)
 +    if PRECOMP is None: return
 +    summ = PRECOMP.finish()
 +    _precompile_emit()
@@ -116,17 +111,17 @@
  
  if args.precompile > 0:
      precompile_shapes(list(struct_manager.iterate()), args.precompile)
-@@ -986,6 +1030,13 @@
+@@ -899,6 +940,13 @@
  for pdb in struct_manager.iterate():
      _run_one(pdb)
      n_done += 1
-+    if n_done == 1 and PRECOMP is not None:      # L7 (0.7.7): the first design is written (its outputs drained from the writer thread first) — only now may the other lengths' compiles start
++    if n_done == 1 and PRECOMP is not None:  # Let the other lengths compile once the first design is written.
 +        if WRITER is not None:
 +            WRITER.drain()
 +        PRECOMP.release()
 +        print(f'precompile: first design done {time.time() - T_PROC0:.1f} s after process start — background compiles released')
 +
-+precompile_finish()      # L7 (0.7.7): stragglers + the precompile_done record before the exit records
++precompile_finish()
  
  if WRITER is not None:
-     # L16: every queued output is written before the exit records; then the writer's census as the output_writer record and its LEVER line
+     # Flush queued outputs before writing the final timer records.

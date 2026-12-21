@@ -1,6 +1,5 @@
 {
  "schema": "triattn_xla/cells/v1",
- "doc": "Row selection per compute capability: `order` = preference among the rows that can serve a call (envelopes in `rows`); `measured` = the per-shape evidence behind the order (ms per call, same process, interleaved arms; see the notes shipped with the release). A call no row serves is refused by name with `fallback`.",
  "fallback": "stock: xla",
  "rows": {
   "triattn_native": {
@@ -117,26 +116,11 @@
    ],
    "rules": {
     "cuda_sm90a": {
-     "min_S": 384,
-     "why": "k2b_aot measured faster below S 384 on cc 9.0 (S 256: 0.21-0.26 vs 0.22-0.29 ms; S 448: 0.57 vs 0.51 ms)"
+     "min_S": 384
     },
     "triattn_native": {
-     "min_S": 500,
-     "why": "policy for this kernel family (fastest measured row wins; a TIE goes to the family's own generation-11 kernel): auto takes triattn_native from S 500 in every mask form on cc 9.0 (bf16, head_dim 32). Evidence: triattn_native WINS beyond noise at key-mask S >= 1280 (pad 3 %: x1.05-1.13 at 1280-3584, x1.04 at 4096; 8 %: x1.10-1.18; 14 %: x1.17-1.33, both jax lines) and at no-mask S 2048-2559 (-7.4 / -6.8 %); it TIES cuda_sm90a everywhere else from S 500 (no mask 512 +1.9/-0.2/+1.0 %, 768 -5.3/-2.8/-2.6 %, 1216 +0.8/+1.4/+1.7 %, 1536 -2.0..-7.1 %, 2560-4096 -0.7..-3.5 %; key padding 768 +9.5/-2.1/-2.6 %, 1024 -4.2/+3.9 %, 1216 -2.6/-2.4/+3.7 % -- jax 0.10.2 / 0.6.0 / 0.5.3 lines; a one-line +9.5 % against two lines at -2 % is a tie by the same >= 5 %-beyond-noise-on-both-lines standard a win needs); below S 500 triattn_native LOSES (+2..+19 % at S <= 448: its routed band starts at 512 and an adopting design program measured its own floor at 500 tokens by word) -> cuda_sm90a serves 384 <= S < 500 and k2b_aot below 384 (rules.cuda_sm90a). The lower edge 500 (not 512) is that program's measured floor (source: its former per-row floor table, native 500 / sm90a 384 / bridge from 384 tokens); the S 512 cells here tie.",
-     "history": {
-      "1.4.2-1.6.0": {
-       "min_S": 2048,
-       "max_S_excl": 2560,
-       "masked_min_S": 1280
-      },
-      "note": "before the tie policy auto took triattn_native only where it won beyond noise (no mask [2048, 2560); key mask >= 1280 since 1.6.0)"
-     },
-     "in_model": "an AlphaFold-3 JAX program on H100 (its pairformer, bf16, per program): triattn_native vs cuda_sm90a 0.00 / -0.05 / -0.58 / -2.24 % at S 448 / 832 / 1216 / 2048; per call -5.4 / -6.9 % at 2048, -1.3 / -3.2 % at 3072 (that program's own measurement)"
+     "min_S": 500
     }
-   },
-   "forms": {
-    "design_model_bf16_h4_d32_keymask": "an adopting design program's call form (bf16, 4 heads, head_dim 32, key padding, S = binder + target tokens): below 384 tokens the program keeps its own attention path (its gate, source: its former table); 384 <= S < 500 -> cuda_sm90a; S >= 500 -> triattn_native -- exactly what auto serves under the rules above, so the program binds auto and deletes its floor table",
-    "structure_model_bf16_h4_d32_pad": "the AF3-family pairformer form (bf16, 4 heads, head_dim 32, key padding to the bucket): auto = k2b_aot below 384, cuda_sm90a 384-499, triattn_native from 500"
    }
   },
   "8.0": {
@@ -145,7 +129,6 @@
     "cuda_80",
     "k2b_aot"
    ],
-   "rows_doc": "cuda_80 = the kernel family's sm_80 member (bf16, head_dim 16/32/64, any key mask); k2b_aot = the sm_80 Triton cubins (bf16 + fp32/TF32). auto takes cuda_80 where the cc 8.0 cells below show it >= 5 % faster than k2b_aot outside both arms' IQR boxes on BOTH jax reference lines (0.10.2 and 0.5.3, A100-SXM4-80GB), per (head_dim, mask form, S): rules.cuda_80; elsewhere k2b_aot keeps (parity = incumbent), cuda_80 selectable by word; fp32 calls: k2b_aot (cuda_80 is bf16 only, refused by name)",
    "rules": {
     "cuda_80": {
      "auto_head_dims": [
@@ -160,32 +143,23 @@
       "min_S": 400,
       "min_S_by_head_dim": {
        "16": 256
-      },
-      "why": "key-mask calls: D32 H4 wins from S 400 on both lines (x1.21/1.24 at 400, x1.48-1.70 at 800-2048 over k2b_aot); D16 H4 wins from S 256 (x1.21 / x1.22-1.32 at 256, x1.29-1.36 at 400, x1.66-1.86 at 800-1200); D32 S 256: parity (-3.1 / -2.2 % and +2.3 / -15.1 % with overlapping IQR boxes) -> k2b_aot"
+      }
      },
-     "why": "no-mask calls: D32 H4 wins from S 400 on both lines (x1.10-1.13 / x1.12 at 400 by the 5x9 confirm runs, x1.16-1.32 at 800-2048); D32 S 256 parity (x1.03-1.05 / x0.97-1.15, IQR boxes overlap) -> k2b_aot; D16 no-mask: S 400 wins on the 0.10.2 line (x1.10) but is parity on the 0.5.3 line (-13.1 % with overlapping boxes) -> auto from S 800 (x1.18 / x1.23), S 256 parity; head_dim 64: no JAX program uses it and no cell was measured -> by word only",
-     "measured_on": "A100-SXM4-80GB, jax 0.10.2 line and jax 0.5.3 line (forward per call, bf16, H 4, rows = S = N, layout BNHSD, arms xla fp32 / xla bf16 / the Pallas kernel / k2b_aot / cuda_80 in one process, 3 warm-ups, 3 interleaved rounds x 5; the S 256 / 400 cells re-timed at 4 warm-ups, 5 rounds x 9)"
+     "why": "not clearly faster than k2b_aot below this size"
     }
-   },
-   "lines": "line-independent: every cc 8.0 row launches the same shipped bytes on every jax line (cuda_80 = one CUDA library, k2b_aot = the same sm_80 cubins; only the launcher build differs per XLA-FFI header version, not the kernels), so the cells measured on the jax 0.10.2 and 0.5.3 lines (A100-SXM4-80GB) hold for the jax 0.6.0 line and any other line the launcher serves (measured_on: those two lines); the XLA / Pallas comparison arms are line-specific and were raced on both",
-   "forms": {
-    "structure_model_bf16_h4_d32_pad": "the AF3-family pairformer form on cc 8.0: auto = cuda_80 from S 400 (x1.21-1.70 over k2b_aot in the key-padding form at 400-2048, both lines), k2b_aot at 256 <= S < 400 (parity cell); an adopting structure program measured k2b_aot vs its fused Pallas attention core at +1.1 % per program at 448 / 832 / 1216 tokens (source: its in-program A/B) -- i.e. parity with the Pallas core -- so with cuda_80 x1.2-1.7 over k2b_aot at those sizes the bridge's auto is the faster core there; below 400 the program's Pallas core / k2b_aot are at parity",
-    "design_model_bf16_h4_d32_keymask": "the design form on cc 8.0: auto = cuda_80 from S 400, k2b_aot below (same cells); the jax 0.6.0 line inherits (see 'lines')"
    }
   },
   "8.6": {
    "arch": "sm_80",
    "order": [
     "k2b_aot"
-   ],
-   "rows_doc": "cuda_80 is built for sm_80 and measured on 8.0 only: refused by name here; k2b_aot's sm_80 cubins serve"
+   ]
   },
   "8.9": {
    "arch": "sm_80",
    "order": [
     "k2b_aot"
-   ],
-   "rows_doc": "cuda_80 is built for sm_80 and measured on 8.0 only: refused by name here; k2b_aot's sm_80 cubins serve"
+   ]
   }
  },
  "k2b": {
@@ -5710,8 +5684,7 @@
    "row": "triattn_native",
    "ms": 6.8093,
    "q1": 6.5136,
-   "q3": 6.8431,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 6.8431
   },
   {
    "cc": "9.0",
@@ -5727,8 +5700,7 @@
    "row": "cuda_sm90a",
    "ms": 7.0316,
    "q1": 6.8356,
-   "q3": 7.2051,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 7.2051
   },
   {
    "cc": "9.0",
@@ -5744,8 +5716,7 @@
    "row": "triattn_native",
    "ms": 6.7626,
    "q1": 6.6587,
-   "q3": 6.8729,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 6.8729
   },
   {
    "cc": "9.0",
@@ -5761,8 +5732,7 @@
    "row": "cuda_sm90a",
    "ms": 7.0965,
    "q1": 7.0545,
-   "q3": 7.2222,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 7.2222
   },
   {
    "cc": "9.0",
@@ -5778,8 +5748,7 @@
    "row": "triattn_native",
    "ms": 15.1997,
    "q1": 15.1002,
-   "q3": 15.5552,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 15.5552
   },
   {
    "cc": "9.0",
@@ -5795,8 +5764,7 @@
    "row": "cuda_sm90a",
    "ms": 16.3382,
    "q1": 16.1328,
-   "q3": 16.4282,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 16.4282
   },
   {
    "cc": "9.0",
@@ -5812,8 +5780,7 @@
    "row": "triattn_native",
    "ms": 15.432,
    "q1": 15.263,
-   "q3": 15.6268,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 15.6268
   },
   {
    "cc": "9.0",
@@ -5829,8 +5796,7 @@
    "row": "cuda_sm90a",
    "ms": 16.3954,
    "q1": 16.355,
-   "q3": 16.4945,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 16.4945
   },
   {
    "cc": "9.0",
@@ -5846,8 +5812,7 @@
    "row": "triattn_native",
    "ms": 30.8427,
    "q1": 29.5042,
-   "q3": 34.3978,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 34.3978
   },
   {
    "cc": "9.0",
@@ -5863,8 +5828,7 @@
    "row": "cuda_sm90a",
    "ms": 31.3869,
    "q1": 31.3224,
-   "q3": 31.7695,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 31.7695
   },
   {
    "cc": "9.0",
@@ -5880,8 +5844,7 @@
    "row": "triattn_native",
    "ms": 30.8867,
    "q1": 29.5837,
-   "q3": 34.2975,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 34.2975
   },
   {
    "cc": "9.0",
@@ -5897,8 +5860,7 @@
    "row": "cuda_sm90a",
    "ms": 31.1764,
    "q1": 31.1055,
-   "q3": 31.4103,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 31.4103
   },
   {
    "cc": "9.0",
@@ -5914,8 +5876,7 @@
    "row": "triattn_native",
    "ms": 53.4907,
    "q1": 53.2866,
-   "q3": 57.6108,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 57.6108
   },
   {
    "cc": "9.0",
@@ -5931,8 +5892,7 @@
    "row": "cuda_sm90a",
    "ms": 54.6643,
    "q1": 54.0807,
-   "q3": 59.3194,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 59.3194
   },
   {
    "cc": "9.0",
@@ -5948,8 +5908,7 @@
    "row": "triattn_native",
    "ms": 52.267,
    "q1": 51.6758,
-   "q3": 52.9437,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 52.9437
   },
   {
    "cc": "9.0",
@@ -5965,8 +5924,7 @@
    "row": "cuda_sm90a",
    "ms": 55.1029,
    "q1": 53.6271,
-   "q3": 60.3691,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 60.3691
   },
   {
    "cc": "9.0",
@@ -5982,8 +5940,7 @@
    "row": "triattn_native",
    "ms": 131.9263,
    "q1": 128.6533,
-   "q3": 143.2533,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 143.2533
   },
   {
    "cc": "9.0",
@@ -5999,8 +5956,7 @@
    "row": "cuda_sm90a",
    "ms": 129.175,
    "q1": 126.9987,
-   "q3": 139.5691,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 139.5691
   },
   {
    "cc": "9.0",
@@ -6016,8 +5972,7 @@
    "row": "triattn_native",
    "ms": 128.7371,
    "q1": 126.9406,
-   "q3": 140.1571,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 140.1571
   },
   {
    "cc": "9.0",
@@ -6033,8 +5988,7 @@
    "row": "cuda_sm90a",
    "ms": 129.396,
    "q1": 126.3675,
-   "q3": 136.516,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 136.516
   },
   {
    "cc": "9.0",
@@ -6050,8 +6004,7 @@
    "row": "triattn_native",
    "ms": 6.8546,
    "q1": 6.6888,
-   "q3": 6.9938,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 6.9938
   },
   {
    "cc": "9.0",
@@ -6067,8 +6020,7 @@
    "row": "cuda_sm90a",
    "ms": 7.2578,
    "q1": 7.2061,
-   "q3": 7.468,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 7.468
   },
   {
    "cc": "9.0",
@@ -6084,8 +6036,7 @@
    "row": "triattn_native",
    "ms": 7.1331,
    "q1": 6.9551,
-   "q3": 7.2287,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 7.2287
   },
   {
    "cc": "9.0",
@@ -6101,8 +6052,7 @@
    "row": "cuda_sm90a",
    "ms": 7.317,
    "q1": 7.2318,
-   "q3": 7.4859,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 7.4859
   },
   {
    "cc": "9.0",
@@ -6118,8 +6068,7 @@
    "row": "triattn_native",
    "ms": 15.7835,
    "q1": 15.51,
-   "q3": 15.8858,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 15.8858
   },
   {
    "cc": "9.0",
@@ -6135,8 +6084,7 @@
    "row": "cuda_sm90a",
    "ms": 16.7835,
    "q1": 16.4827,
-   "q3": 17.0989,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 17.0989
   },
   {
    "cc": "9.0",
@@ -6152,8 +6100,7 @@
    "row": "triattn_native",
    "ms": 15.9584,
    "q1": 15.7955,
-   "q3": 16.027,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 16.027
   },
   {
    "cc": "9.0",
@@ -6169,8 +6116,7 @@
    "row": "cuda_sm90a",
    "ms": 16.8921,
    "q1": 16.7204,
-   "q3": 17.3424,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 17.3424
   },
   {
    "cc": "9.0",
@@ -6186,8 +6132,7 @@
    "row": "triattn_native",
    "ms": 31.6807,
    "q1": 30.4035,
-   "q3": 35.7904,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 35.7904
   },
   {
    "cc": "9.0",
@@ -6203,8 +6148,7 @@
    "row": "cuda_sm90a",
    "ms": 32.8984,
    "q1": 32.5816,
-   "q3": 33.0506,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 33.0506
   },
   {
    "cc": "9.0",
@@ -6220,8 +6164,7 @@
    "row": "triattn_native",
    "ms": 31.4828,
    "q1": 30.6489,
-   "q3": 35.1873,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 35.1873
   },
   {
    "cc": "9.0",
@@ -6237,8 +6180,7 @@
    "row": "cuda_sm90a",
    "ms": 32.2835,
    "q1": 31.9386,
-   "q3": 32.6423,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 32.6423
   },
   {
    "cc": "9.0",
@@ -6254,8 +6196,7 @@
    "row": "triattn_native",
    "ms": 55.6406,
    "q1": 55.2054,
-   "q3": 58.8925,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 58.8925
   },
   {
    "cc": "9.0",
@@ -6271,8 +6212,7 @@
    "row": "cuda_sm90a",
    "ms": 56.6461,
    "q1": 55.9494,
-   "q3": 60.1796,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 60.1796
   },
   {
    "cc": "9.0",
@@ -6288,8 +6228,7 @@
    "row": "triattn_native",
    "ms": 54.8386,
    "q1": 54.4061,
-   "q3": 57.5265,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 57.5265
   },
   {
    "cc": "9.0",
@@ -6305,8 +6244,7 @@
    "row": "cuda_sm90a",
    "ms": 56.1448,
    "q1": 55.6174,
-   "q3": 60.3948,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 60.3948
   },
   {
    "cc": "9.0",
@@ -6322,8 +6260,7 @@
    "row": "triattn_native",
    "ms": 135.2632,
    "q1": 131.836,
-   "q3": 148.3756,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 148.3756
   },
   {
    "cc": "9.0",
@@ -6339,8 +6276,7 @@
    "row": "cuda_sm90a",
    "ms": 133.7894,
    "q1": 132.039,
-   "q3": 142.0092,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 142.0092
   },
   {
    "cc": "9.0",
@@ -6356,8 +6292,7 @@
    "row": "triattn_native",
    "ms": 134.1436,
    "q1": 131.4875,
-   "q3": 147.2553,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 147.2553
   },
   {
    "cc": "9.0",
@@ -6373,8 +6308,7 @@
    "row": "cuda_sm90a",
    "ms": 132.6687,
    "q1": 130.6267,
-   "q3": 139.8183,
-   "note": "1.4.2 band cells (2 arms, 4 interleaved rounds x 5)"
+   "q3": 139.8183
   },
   {
    "cc": "8.0",
@@ -6390,8 +6324,7 @@
    "row": "xla_ref",
    "ms": 1.8354,
    "q1": 1.756,
-   "q3": 1.9398,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.9398
   },
   {
    "cc": "8.0",
@@ -6407,8 +6340,7 @@
    "row": "xla_bf16",
    "ms": 1.5585,
    "q1": 1.467,
-   "q3": 1.6164,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.6164
   },
   {
    "cc": "8.0",
@@ -6424,8 +6356,7 @@
    "row": "fpf_pallas",
    "ms": 0.4734,
    "q1": 0.4106,
-   "q3": 0.6119,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.6119
   },
   {
    "cc": "8.0",
@@ -6441,8 +6372,7 @@
    "row": "k2b_aot",
    "ms": 0.4365,
    "q1": 0.3946,
-   "q3": 0.5314,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.5314
   },
   {
    "cc": "8.0",
@@ -6458,8 +6388,7 @@
    "row": "cuda_80",
    "ms": 0.4143,
    "q1": 0.387,
-   "q3": 0.5832,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.5832
   },
   {
    "cc": "8.0",
@@ -6475,8 +6404,7 @@
    "row": "xla_ref",
    "ms": 1.8265,
    "q1": 1.7354,
-   "q3": 1.8845,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.8845
   },
   {
    "cc": "8.0",
@@ -6492,8 +6420,7 @@
    "row": "xla_bf16",
    "ms": 1.6329,
    "q1": 1.4982,
-   "q3": 1.7233,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7233
   },
   {
    "cc": "8.0",
@@ -6509,8 +6436,7 @@
    "row": "fpf_pallas",
    "ms": 0.4295,
    "q1": 0.4099,
-   "q3": 0.4913,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4913
   },
   {
    "cc": "8.0",
@@ -6526,8 +6452,7 @@
    "row": "k2b_aot",
    "ms": 0.5111,
    "q1": 0.4956,
-   "q3": 0.6865,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.6865
   },
   {
    "cc": "8.0",
@@ -6543,8 +6468,7 @@
    "row": "cuda_80",
    "ms": 0.4951,
    "q1": 0.4401,
-   "q3": 0.529,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.529
   },
   {
    "cc": "8.0",
@@ -6560,8 +6484,7 @@
    "row": "xla_ref",
    "ms": 8.1981,
    "q1": 8.1405,
-   "q3": 8.2911,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 8.2911
   },
   {
    "cc": "8.0",
@@ -6577,8 +6500,7 @@
    "row": "xla_bf16",
    "ms": 6.0902,
    "q1": 5.7331,
-   "q3": 6.1789,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.1789
   },
   {
    "cc": "8.0",
@@ -6594,8 +6516,7 @@
    "row": "fpf_pallas",
    "ms": 1.0463,
    "q1": 1.0169,
-   "q3": 1.0673,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0673
   },
   {
    "cc": "8.0",
@@ -6611,8 +6532,7 @@
    "row": "k2b_aot",
    "ms": 0.9302,
    "q1": 0.8119,
-   "q3": 0.9604,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.9604
   },
   {
    "cc": "8.0",
@@ -6628,8 +6548,7 @@
    "row": "cuda_80",
    "ms": 0.822,
    "q1": 0.7416,
-   "q3": 0.8646,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.8646
   },
   {
    "cc": "8.0",
@@ -6645,8 +6564,7 @@
    "row": "xla_ref",
    "ms": 8.4092,
    "q1": 8.0092,
-   "q3": 8.6273,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 8.6273
   },
   {
    "cc": "8.0",
@@ -6662,8 +6580,7 @@
    "row": "xla_bf16",
    "ms": 6.3735,
    "q1": 5.9001,
-   "q3": 6.4801,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.4801
   },
   {
    "cc": "8.0",
@@ -6679,8 +6596,7 @@
    "row": "fpf_pallas",
    "ms": 1.0435,
    "q1": 0.9198,
-   "q3": 1.0629,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0629
   },
   {
    "cc": "8.0",
@@ -6696,8 +6612,7 @@
    "row": "k2b_aot",
    "ms": 1.1027,
    "q1": 0.9838,
-   "q3": 1.1396,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.1396
   },
   {
    "cc": "8.0",
@@ -6713,8 +6628,7 @@
    "row": "cuda_80",
    "ms": 0.8803,
    "q1": 0.7965,
-   "q3": 0.8982,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.8982
   },
   {
    "cc": "8.0",
@@ -6730,8 +6644,7 @@
    "row": "xla_ref",
    "ms": 40.7592,
    "q1": 40.6831,
-   "q3": 47.5727,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 47.5727
   },
   {
    "cc": "8.0",
@@ -6747,8 +6660,7 @@
    "row": "xla_bf16",
    "ms": 32.2319,
    "q1": 32.134,
-   "q3": 32.3189,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 32.3189
   },
   {
    "cc": "8.0",
@@ -6764,8 +6676,7 @@
    "row": "fpf_pallas",
    "ms": 4.4413,
    "q1": 4.3637,
-   "q3": 4.4968,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.4968
   },
   {
    "cc": "8.0",
@@ -6781,8 +6692,7 @@
    "row": "k2b_aot",
    "ms": 3.5894,
    "q1": 3.5556,
-   "q3": 3.6551,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.6551
   },
   {
    "cc": "8.0",
@@ -6798,8 +6708,7 @@
    "row": "cuda_80",
    "ms": 3.0914,
    "q1": 3.0007,
-   "q3": 3.1536,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.1536
   },
   {
    "cc": "8.0",
@@ -6815,8 +6724,7 @@
    "row": "xla_ref",
    "ms": 40.1287,
    "q1": 39.8838,
-   "q3": 44.5796,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 44.5796
   },
   {
    "cc": "8.0",
@@ -6832,8 +6740,7 @@
    "row": "xla_bf16",
    "ms": 31.956,
    "q1": 31.8019,
-   "q3": 32.2735,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 32.2735
   },
   {
    "cc": "8.0",
@@ -6849,8 +6756,7 @@
    "row": "fpf_pallas",
    "ms": 4.3596,
    "q1": 4.3089,
-   "q3": 4.4335,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.4335
   },
   {
    "cc": "8.0",
@@ -6866,8 +6772,7 @@
    "row": "k2b_aot",
    "ms": 4.6031,
    "q1": 4.4676,
-   "q3": 4.6348,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.6348
   },
   {
    "cc": "8.0",
@@ -6883,8 +6788,7 @@
    "row": "cuda_80",
    "ms": 3.0395,
    "q1": 3.0039,
-   "q3": 3.128,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.128
   },
   {
    "cc": "8.0",
@@ -6900,8 +6804,7 @@
    "row": "xla_ref",
    "ms": 135.4639,
    "q1": 135.1484,
-   "q3": 136.9633,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 136.9633
   },
   {
    "cc": "8.0",
@@ -6917,8 +6820,7 @@
    "row": "xla_bf16",
    "ms": 103.8601,
    "q1": 103.7902,
-   "q3": 104.0626,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 104.0626
   },
   {
    "cc": "8.0",
@@ -6934,8 +6836,7 @@
    "row": "fpf_pallas",
    "ms": 12.7565,
    "q1": 12.6532,
-   "q3": 12.8417,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.8417
   },
   {
    "cc": "8.0",
@@ -6951,8 +6852,7 @@
    "row": "k2b_aot",
    "ms": 10.2454,
    "q1": 10.1471,
-   "q3": 10.3645,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 10.3645
   },
   {
    "cc": "8.0",
@@ -6968,8 +6868,7 @@
    "row": "cuda_80",
    "ms": 7.9253,
    "q1": 7.8425,
-   "q3": 7.97,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.97
   },
   {
    "cc": "8.0",
@@ -6985,8 +6884,7 @@
    "row": "xla_ref",
    "ms": 137.7281,
    "q1": 136.6092,
-   "q3": 137.9942,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 137.9942
   },
   {
    "cc": "8.0",
@@ -7002,8 +6900,7 @@
    "row": "xla_bf16",
    "ms": 105.9622,
    "q1": 105.892,
-   "q3": 106.082,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 106.082
   },
   {
    "cc": "8.0",
@@ -7019,8 +6916,7 @@
    "row": "fpf_pallas",
    "ms": 12.8325,
    "q1": 12.5914,
-   "q3": 12.9258,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.9258
   },
   {
    "cc": "8.0",
@@ -7036,8 +6932,7 @@
    "row": "k2b_aot",
    "ms": 13.3149,
    "q1": 13.2469,
-   "q3": 13.5087,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 13.5087
   },
   {
    "cc": "8.0",
@@ -7053,8 +6948,7 @@
    "row": "cuda_80",
    "ms": 8.0467,
    "q1": 7.9789,
-   "q3": 8.1191,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 8.1191
   },
   {
    "cc": "8.0",
@@ -7070,8 +6964,7 @@
    "row": "fpf_pallas",
    "ms": 23.0334,
    "q1": 22.7713,
-   "q3": 25.9941,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 25.9941
   },
   {
    "cc": "8.0",
@@ -7087,8 +6980,7 @@
    "row": "k2b_aot",
    "ms": 19.9513,
    "q1": 19.8455,
-   "q3": 22.7538,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 22.7538
   },
   {
    "cc": "8.0",
@@ -7104,8 +6996,7 @@
    "row": "cuda_80",
    "ms": 15.439,
    "q1": 15.301,
-   "q3": 15.5589,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.5589
   },
   {
    "cc": "8.0",
@@ -7121,8 +7012,7 @@
    "row": "fpf_pallas",
    "ms": 22.7634,
    "q1": 22.6852,
-   "q3": 26.2171,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 26.2171
   },
   {
    "cc": "8.0",
@@ -7138,8 +7028,7 @@
    "row": "k2b_aot",
    "ms": 25.6551,
    "q1": 25.4281,
-   "q3": 28.0948,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 28.0948
   },
   {
    "cc": "8.0",
@@ -7155,8 +7044,7 @@
    "row": "cuda_80",
    "ms": 15.2744,
    "q1": 15.0037,
-   "q3": 15.3344,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.3344
   },
   {
    "cc": "8.0",
@@ -7172,8 +7060,7 @@
    "row": "fpf_pallas",
    "ms": 59.4592,
    "q1": 59.3431,
-   "q3": 61.9493,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 61.9493
   },
   {
    "cc": "8.0",
@@ -7189,8 +7076,7 @@
    "row": "k2b_aot",
    "ms": 46.2454,
    "q1": 45.8586,
-   "q3": 46.5517,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 46.5517
   },
   {
    "cc": "8.0",
@@ -7206,8 +7092,7 @@
    "row": "cuda_80",
    "ms": 35.0116,
    "q1": 34.9571,
-   "q3": 35.2765,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 35.2765
   },
   {
    "cc": "8.0",
@@ -7223,8 +7108,7 @@
    "row": "fpf_pallas",
    "ms": 59.5237,
    "q1": 59.1796,
-   "q3": 61.5542,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 61.5542
   },
   {
    "cc": "8.0",
@@ -7240,8 +7124,7 @@
    "row": "k2b_aot",
    "ms": 59.0425,
    "q1": 58.8221,
-   "q3": 59.6244,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 59.6244
   },
   {
    "cc": "8.0",
@@ -7257,8 +7140,7 @@
    "row": "cuda_80",
    "ms": 34.8456,
    "q1": 34.7112,
-   "q3": 34.9499,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 34.9499
   },
   {
    "cc": "8.0",
@@ -7274,8 +7156,7 @@
    "row": "xla_ref",
    "ms": 1.6769,
    "q1": 1.6258,
-   "q3": 1.7377,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7377
   },
   {
    "cc": "8.0",
@@ -7291,8 +7172,7 @@
    "row": "xla_bf16",
    "ms": 1.4143,
    "q1": 1.3626,
-   "q3": 1.444,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.444
   },
   {
    "cc": "8.0",
@@ -7308,8 +7188,7 @@
    "row": "fpf_pallas",
    "ms": 0.4296,
    "q1": 0.4149,
-   "q3": 0.4812,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4812
   },
   {
    "cc": "8.0",
@@ -7325,8 +7204,7 @@
    "row": "k2b_aot",
    "ms": 0.4922,
    "q1": 0.4804,
-   "q3": 0.5351,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.5351
   },
   {
    "cc": "8.0",
@@ -7342,8 +7220,7 @@
    "row": "cuda_80",
    "ms": 0.4079,
    "q1": 0.341,
-   "q3": 0.4316,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4316
   },
   {
    "cc": "8.0",
@@ -7359,8 +7236,7 @@
    "row": "xla_ref",
    "ms": 7.6879,
    "q1": 7.6487,
-   "q3": 7.7754,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.7754
   },
   {
    "cc": "8.0",
@@ -7376,8 +7252,7 @@
    "row": "xla_bf16",
    "ms": 6.1531,
    "q1": 5.7744,
-   "q3": 6.2765,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.2765
   },
   {
    "cc": "8.0",
@@ -7393,8 +7268,7 @@
    "row": "fpf_pallas",
    "ms": 1.0143,
    "q1": 0.9354,
-   "q3": 1.0658,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0658
   },
   {
    "cc": "8.0",
@@ -7410,8 +7284,7 @@
    "row": "k2b_aot",
    "ms": 1.1058,
    "q1": 1.0448,
-   "q3": 1.1568,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.1568
   },
   {
    "cc": "8.0",
@@ -7427,8 +7300,7 @@
    "row": "cuda_80",
    "ms": 0.8556,
    "q1": 0.8036,
-   "q3": 0.9137,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.9137
   },
   {
    "cc": "8.0",
@@ -7444,8 +7316,7 @@
    "row": "xla_ref",
    "ms": 35.0373,
    "q1": 34.9178,
-   "q3": 41.1905,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 41.1905
   },
   {
    "cc": "8.0",
@@ -7461,8 +7332,7 @@
    "row": "xla_bf16",
    "ms": 30.267,
    "q1": 30.1663,
-   "q3": 30.3765,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 30.3765
   },
   {
    "cc": "8.0",
@@ -7478,8 +7348,7 @@
    "row": "fpf_pallas",
    "ms": 3.6411,
    "q1": 3.6108,
-   "q3": 3.7834,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.7834
   },
   {
    "cc": "8.0",
@@ -7495,8 +7364,7 @@
    "row": "k2b_aot",
    "ms": 3.9988,
    "q1": 3.9406,
-   "q3": 4.1095,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.1095
   },
   {
    "cc": "8.0",
@@ -7512,8 +7380,7 @@
    "row": "cuda_80",
    "ms": 2.3985,
    "q1": 2.3446,
-   "q3": 2.4492,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4492
   },
   {
    "cc": "8.0",
@@ -7529,8 +7396,7 @@
    "row": "xla_ref",
    "ms": 116.579,
    "q1": 116.1277,
-   "q3": 116.9266,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 116.9266
   },
   {
    "cc": "8.0",
@@ -7546,8 +7412,7 @@
    "row": "xla_bf16",
    "ms": 102.2936,
    "q1": 101.8791,
-   "q3": 102.4151,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 102.4151
   },
   {
    "cc": "8.0",
@@ -7563,8 +7428,7 @@
    "row": "fpf_pallas",
    "ms": 10.4771,
    "q1": 10.3569,
-   "q3": 10.5247,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 10.5247
   },
   {
    "cc": "8.0",
@@ -7580,8 +7444,7 @@
    "row": "k2b_aot",
    "ms": 11.4219,
    "q1": 11.186,
-   "q3": 11.764,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 11.764
   },
   {
    "cc": "8.0",
@@ -7597,8 +7460,7 @@
    "row": "cuda_80",
    "ms": 6.1487,
    "q1": 6.0916,
-   "q3": 6.3217,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.3217
   },
   {
    "cc": "8.0",
@@ -7614,8 +7476,7 @@
    "row": "xla_ref",
    "ms": 7.2415,
    "q1": 7.1583,
-   "q3": 7.3022,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.3022
   },
   {
    "cc": "8.0",
@@ -7631,8 +7492,7 @@
    "row": "xla_bf16",
    "ms": 5.7644,
    "q1": 5.7059,
-   "q3": 5.784,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.784
   },
   {
    "cc": "8.0",
@@ -7648,8 +7508,7 @@
    "row": "fpf_pallas",
    "ms": 0.9683,
    "q1": 0.9598,
-   "q3": 1.0097,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0097
   },
   {
    "cc": "8.0",
@@ -7665,8 +7524,7 @@
    "row": "k2b_aot",
    "ms": 0.8158,
    "q1": 0.7835,
-   "q3": 0.8433,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.8433
   },
   {
    "cc": "8.0",
@@ -7682,8 +7540,7 @@
    "row": "cuda_80",
    "ms": 0.745,
    "q1": 0.7178,
-   "q3": 0.7717,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.7717
   },
   {
    "cc": "8.0",
@@ -7699,8 +7556,7 @@
    "row": "xla_ref",
    "ms": 35.5943,
    "q1": 35.2497,
-   "q3": 41.4093,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 41.4093
   },
   {
    "cc": "8.0",
@@ -7716,8 +7572,7 @@
    "row": "xla_bf16",
    "ms": 30.6572,
    "q1": 30.59,
-   "q3": 30.7194,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 30.7194
   },
   {
    "cc": "8.0",
@@ -7733,8 +7588,7 @@
    "row": "fpf_pallas",
    "ms": 3.7184,
    "q1": 3.6635,
-   "q3": 3.806,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.806
   },
   {
    "cc": "8.0",
@@ -7750,8 +7604,7 @@
    "row": "k2b_aot",
    "ms": 2.7609,
    "q1": 2.7493,
-   "q3": 2.8234,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.8234
   },
   {
    "cc": "8.0",
@@ -7767,8 +7620,7 @@
    "row": "cuda_80",
    "ms": 2.3314,
    "q1": 2.2829,
-   "q3": 2.3904,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.3904
   },
   {
    "cc": "8.0",
@@ -7784,8 +7636,7 @@
    "row": "fpf_pallas",
    "ms": 0.4463,
    "q1": 0.4222,
-   "q3": 0.495,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.495
   },
   {
    "cc": "8.0",
@@ -7801,8 +7652,7 @@
    "row": "k2b_aot",
    "ms": 0.4429,
    "q1": 0.3981,
-   "q3": 0.5033,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.5033
   },
   {
    "cc": "8.0",
@@ -7818,8 +7668,7 @@
    "row": "cuda_80",
    "ms": 0.4284,
    "q1": 0.3814,
-   "q3": 0.4599,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4599
   },
   {
    "cc": "8.0",
@@ -7835,8 +7684,7 @@
    "row": "fpf_pallas",
    "ms": 0.4573,
    "q1": 0.4272,
-   "q3": 0.4892,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4892
   },
   {
    "cc": "8.0",
@@ -7852,8 +7700,7 @@
    "row": "k2b_aot",
    "ms": 0.5302,
    "q1": 0.4839,
-   "q3": 0.6063,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.6063
   },
   {
    "cc": "8.0",
@@ -7869,8 +7716,7 @@
    "row": "cuda_80",
    "ms": 0.5186,
    "q1": 0.4769,
-   "q3": 0.6027,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.6027
   },
   {
    "cc": "8.0",
@@ -7886,8 +7732,7 @@
    "row": "fpf_pallas",
    "ms": 1.1147,
    "q1": 1.078,
-   "q3": 1.1687,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.1687
   },
   {
    "cc": "8.0",
@@ -7903,8 +7748,7 @@
    "row": "k2b_aot",
    "ms": 1.0089,
    "q1": 0.96,
-   "q3": 1.0866,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.0866
   },
   {
    "cc": "8.0",
@@ -7920,8 +7764,7 @@
    "row": "cuda_80",
    "ms": 0.9177,
    "q1": 0.8685,
-   "q3": 0.9563,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.9563
   },
   {
    "cc": "8.0",
@@ -7937,8 +7780,7 @@
    "row": "fpf_pallas",
    "ms": 1.0552,
    "q1": 1.0187,
-   "q3": 1.1192,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.1192
   },
   {
    "cc": "8.0",
@@ -7954,8 +7796,7 @@
    "row": "k2b_aot",
    "ms": 1.1718,
    "q1": 1.1376,
-   "q3": 1.2405,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.2405
   },
   {
    "cc": "8.0",
@@ -7971,8 +7812,7 @@
    "row": "cuda_80",
    "ms": 0.9703,
    "q1": 0.9233,
-   "q3": 1.0358,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.0358
   },
   {
    "cc": "8.0",
@@ -7988,8 +7828,7 @@
    "row": "xla_ref",
    "ms": 2.3625,
    "q1": 2.2707,
-   "q3": 2.4376,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4376
   },
   {
    "cc": "8.0",
@@ -8005,8 +7844,7 @@
    "row": "xla_bf16",
    "ms": 1.2357,
    "q1": 1.2113,
-   "q3": 1.2562,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.2562
   },
   {
    "cc": "8.0",
@@ -8022,8 +7860,7 @@
    "row": "fpf_pallas",
    "ms": 0.3885,
    "q1": 0.3612,
-   "q3": 0.4123,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4123
   },
   {
    "cc": "8.0",
@@ -8039,8 +7876,7 @@
    "row": "k2b_aot",
    "ms": 0.3325,
    "q1": 0.3123,
-   "q3": 0.3742,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.3742
   },
   {
    "cc": "8.0",
@@ -8056,8 +7892,7 @@
    "row": "cuda_80",
    "ms": 0.3424,
    "q1": 0.3104,
-   "q3": 0.3518,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.3518
   },
   {
    "cc": "8.0",
@@ -8073,8 +7908,7 @@
    "row": "xla_ref",
    "ms": 3.064,
    "q1": 2.904,
-   "q3": 3.5999,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.5999
   },
   {
    "cc": "8.0",
@@ -8090,8 +7924,7 @@
    "row": "xla_bf16",
    "ms": 2.3646,
    "q1": 1.5926,
-   "q3": 3.5056,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.5056
   },
   {
    "cc": "8.0",
@@ -8107,8 +7940,7 @@
    "row": "fpf_pallas",
    "ms": 0.6175,
    "q1": 0.4847,
-   "q3": 0.8974,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.8974
   },
   {
    "cc": "8.0",
@@ -8124,8 +7956,7 @@
    "row": "k2b_aot",
    "ms": 0.6611,
    "q1": 0.4652,
-   "q3": 1.3486,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.3486
   },
   {
    "cc": "8.0",
@@ -8141,8 +7972,7 @@
    "row": "cuda_80",
    "ms": 0.6766,
    "q1": 0.558,
-   "q3": 0.7909,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.7909
   },
   {
    "cc": "8.0",
@@ -8158,8 +7988,7 @@
    "row": "xla_ref",
    "ms": 12.0053,
    "q1": 11.0911,
-   "q3": 13.959,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 13.959
   },
   {
    "cc": "8.0",
@@ -8175,8 +8004,7 @@
    "row": "xla_bf16",
    "ms": 5.858,
    "q1": 5.4547,
-   "q3": 7.0698,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.0698
   },
   {
    "cc": "8.0",
@@ -8192,8 +8020,7 @@
    "row": "fpf_pallas",
    "ms": 1.7759,
    "q1": 1.481,
-   "q3": 2.6824,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.6824
   },
   {
    "cc": "8.0",
@@ -8209,8 +8036,7 @@
    "row": "k2b_aot",
    "ms": 1.9581,
    "q1": 1.2679,
-   "q3": 3.6812,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.6812
   },
   {
    "cc": "8.0",
@@ -8226,8 +8052,7 @@
    "row": "cuda_80",
    "ms": 1.2025,
    "q1": 0.9488,
-   "q3": 1.6633,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.6633
   },
   {
    "cc": "8.0",
@@ -8243,8 +8068,7 @@
    "row": "xla_ref",
    "ms": 10.9011,
    "q1": 10.7804,
-   "q3": 12.689,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.689
   },
   {
    "cc": "8.0",
@@ -8260,8 +8084,7 @@
    "row": "xla_bf16",
    "ms": 5.4889,
    "q1": 5.406,
-   "q3": 5.5472,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.5472
   },
   {
    "cc": "8.0",
@@ -8277,8 +8100,7 @@
    "row": "fpf_pallas",
    "ms": 1.2956,
    "q1": 1.2755,
-   "q3": 1.4282,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.4282
   },
   {
    "cc": "8.0",
@@ -8294,8 +8116,7 @@
    "row": "k2b_aot",
    "ms": 1.1828,
    "q1": 1.0466,
-   "q3": 1.2792,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.2792
   },
   {
    "cc": "8.0",
@@ -8311,8 +8132,7 @@
    "row": "cuda_80",
    "ms": 1.0229,
    "q1": 0.934,
-   "q3": 1.0791,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0791
   },
   {
    "cc": "8.0",
@@ -8328,8 +8148,7 @@
    "row": "xla_ref",
    "ms": 57.935,
    "q1": 57.8332,
-   "q3": 66.8086,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 66.8086
   },
   {
    "cc": "8.0",
@@ -8345,8 +8164,7 @@
    "row": "xla_bf16",
    "ms": 26.0629,
    "q1": 26.0087,
-   "q3": 26.1411,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 26.1411
   },
   {
    "cc": "8.0",
@@ -8362,8 +8180,7 @@
    "row": "fpf_pallas",
    "ms": 5.6408,
    "q1": 5.5912,
-   "q3": 5.6811,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.6811
   },
   {
    "cc": "8.0",
@@ -8379,8 +8196,7 @@
    "row": "k2b_aot",
    "ms": 3.6073,
    "q1": 3.5681,
-   "q3": 3.688,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.688
   },
   {
    "cc": "8.0",
@@ -8396,8 +8212,7 @@
    "row": "cuda_80",
    "ms": 2.9375,
    "q1": 2.8807,
-   "q3": 2.9686,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.9686
   },
   {
    "cc": "8.0",
@@ -8413,8 +8228,7 @@
    "row": "xla_ref",
    "ms": 58.2461,
    "q1": 58.1445,
-   "q3": 64.5759,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 64.5759
   },
   {
    "cc": "8.0",
@@ -8430,8 +8244,7 @@
    "row": "xla_bf16",
    "ms": 26.5132,
    "q1": 26.3167,
-   "q3": 26.8266,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 26.8266
   },
   {
    "cc": "8.0",
@@ -8447,8 +8260,7 @@
    "row": "fpf_pallas",
    "ms": 5.8111,
    "q1": 5.7465,
-   "q3": 6.1681,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.1681
   },
   {
    "cc": "8.0",
@@ -8464,8 +8276,7 @@
    "row": "k2b_aot",
    "ms": 4.6756,
    "q1": 4.6315,
-   "q3": 4.8629,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.8629
   },
   {
    "cc": "8.0",
@@ -8481,8 +8292,7 @@
    "row": "cuda_80",
    "ms": 3.1525,
    "q1": 3.1064,
-   "q3": 3.32,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 3.32
   },
   {
    "cc": "8.0",
@@ -8498,8 +8308,7 @@
    "row": "xla_ref",
    "ms": 173.3279,
    "q1": 173.1956,
-   "q3": 173.6133,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 173.6133
   },
   {
    "cc": "8.0",
@@ -8515,8 +8324,7 @@
    "row": "xla_bf16",
    "ms": 76.5339,
    "q1": 76.4284,
-   "q3": 76.6247,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 76.6247
   },
   {
    "cc": "8.0",
@@ -8532,8 +8340,7 @@
    "row": "fpf_pallas",
    "ms": 16.4432,
    "q1": 16.3217,
-   "q3": 16.7159,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.7159
   },
   {
    "cc": "8.0",
@@ -8549,8 +8356,7 @@
    "row": "k2b_aot",
    "ms": 10.0884,
    "q1": 9.9991,
-   "q3": 10.1543,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 10.1543
   },
   {
    "cc": "8.0",
@@ -8566,8 +8372,7 @@
    "row": "cuda_80",
    "ms": 7.9256,
    "q1": 7.9067,
-   "q3": 8.0937,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 8.0937
   },
   {
    "cc": "8.0",
@@ -8583,8 +8388,7 @@
    "row": "xla_ref",
    "ms": 174.7008,
    "q1": 174.5846,
-   "q3": 175.0262,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 175.0262
   },
   {
    "cc": "8.0",
@@ -8600,8 +8404,7 @@
    "row": "xla_bf16",
    "ms": 77.2322,
    "q1": 77.2003,
-   "q3": 77.4142,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 77.4142
   },
   {
    "cc": "8.0",
@@ -8617,8 +8420,7 @@
    "row": "fpf_pallas",
    "ms": 16.592,
    "q1": 16.4425,
-   "q3": 16.7357,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.7357
   },
   {
    "cc": "8.0",
@@ -8634,8 +8436,7 @@
    "row": "k2b_aot",
    "ms": 13.1181,
    "q1": 12.9304,
-   "q3": 13.357,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 13.357
   },
   {
    "cc": "8.0",
@@ -8651,8 +8452,7 @@
    "row": "cuda_80",
    "ms": 7.846,
    "q1": 7.7076,
-   "q3": 7.9899,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.9899
   },
   {
    "cc": "8.0",
@@ -8668,8 +8468,7 @@
    "row": "fpf_pallas",
    "ms": 29.1212,
    "q1": 28.6688,
-   "q3": 33.9523,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 33.9523
   },
   {
    "cc": "8.0",
@@ -8685,8 +8484,7 @@
    "row": "k2b_aot",
    "ms": 19.7424,
    "q1": 19.4739,
-   "q3": 22.8543,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 22.8543
   },
   {
    "cc": "8.0",
@@ -8702,8 +8500,7 @@
    "row": "cuda_80",
    "ms": 15.4363,
    "q1": 15.3336,
-   "q3": 15.4639,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.4639
   },
   {
    "cc": "8.0",
@@ -8719,8 +8516,7 @@
    "row": "fpf_pallas",
    "ms": 28.7332,
    "q1": 28.6241,
-   "q3": 34.1609,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 34.1609
   },
   {
    "cc": "8.0",
@@ -8736,8 +8532,7 @@
    "row": "k2b_aot",
    "ms": 25.3466,
    "q1": 25.2782,
-   "q3": 29.6772,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 29.6772
   },
   {
    "cc": "8.0",
@@ -8753,8 +8548,7 @@
    "row": "cuda_80",
    "ms": 15.1558,
    "q1": 15.0791,
-   "q3": 15.2006,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.2006
   },
   {
    "cc": "8.0",
@@ -8770,8 +8564,7 @@
    "row": "fpf_pallas",
    "ms": 82.6102,
    "q1": 82.1981,
-   "q3": 82.7438,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 82.7438
   },
   {
    "cc": "8.0",
@@ -8787,8 +8580,7 @@
    "row": "k2b_aot",
    "ms": 45.7633,
    "q1": 45.3851,
-   "q3": 45.954,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 45.954
   },
   {
    "cc": "8.0",
@@ -8804,8 +8596,7 @@
    "row": "cuda_80",
    "ms": 34.9418,
    "q1": 34.7007,
-   "q3": 35.1573,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 35.1573
   },
   {
    "cc": "8.0",
@@ -8821,8 +8612,7 @@
    "row": "fpf_pallas",
    "ms": 82.4546,
    "q1": 81.9945,
-   "q3": 82.6906,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 82.6906
   },
   {
    "cc": "8.0",
@@ -8838,8 +8628,7 @@
    "row": "k2b_aot",
    "ms": 58.6866,
    "q1": 58.5987,
-   "q3": 58.7171,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 58.7171
   },
   {
    "cc": "8.0",
@@ -8855,8 +8644,7 @@
    "row": "cuda_80",
    "ms": 34.49,
    "q1": 34.3823,
-   "q3": 34.5608,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 34.5608
   },
   {
    "cc": "8.0",
@@ -8872,8 +8660,7 @@
    "row": "xla_ref",
    "ms": 1.6774,
    "q1": 1.6496,
-   "q3": 1.7458,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7458
   },
   {
    "cc": "8.0",
@@ -8889,8 +8676,7 @@
    "row": "xla_bf16",
    "ms": 1.6724,
    "q1": 1.6255,
-   "q3": 1.7419,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7419
   },
   {
    "cc": "8.0",
@@ -8906,8 +8692,7 @@
    "row": "fpf_pallas",
    "ms": 0.3792,
    "q1": 0.348,
-   "q3": 0.4764,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4764
   },
   {
    "cc": "8.0",
@@ -8923,8 +8708,7 @@
    "row": "k2b_aot",
    "ms": 0.3846,
    "q1": 0.3547,
-   "q3": 0.476,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.476
   },
   {
    "cc": "8.0",
@@ -8940,8 +8724,7 @@
    "row": "cuda_80",
    "ms": 0.3152,
    "q1": 0.3016,
-   "q3": 0.3368,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.3368
   },
   {
    "cc": "8.0",
@@ -8957,8 +8740,7 @@
    "row": "xla_ref",
    "ms": 6.8812,
    "q1": 6.8326,
-   "q3": 7.9259,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.9259
   },
   {
    "cc": "8.0",
@@ -8974,8 +8756,7 @@
    "row": "xla_bf16",
    "ms": 7.0466,
    "q1": 6.5226,
-   "q3": 7.3733,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.3733
   },
   {
    "cc": "8.0",
@@ -8991,8 +8772,7 @@
    "row": "fpf_pallas",
    "ms": 1.1038,
    "q1": 0.9551,
-   "q3": 1.1364,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.1364
   },
   {
    "cc": "8.0",
@@ -9008,8 +8788,7 @@
    "row": "k2b_aot",
    "ms": 1.0208,
    "q1": 0.9566,
-   "q3": 1.0519,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.0519
   },
   {
    "cc": "8.0",
@@ -9025,8 +8804,7 @@
    "row": "cuda_80",
    "ms": 0.7502,
    "q1": 0.6748,
-   "q3": 0.7646,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.7646
   },
   {
    "cc": "8.0",
@@ -9042,8 +8820,7 @@
    "row": "xla_ref",
    "ms": 37.1625,
    "q1": 36.9966,
-   "q3": 37.4324,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 37.4324
   },
   {
    "cc": "8.0",
@@ -9059,8 +8836,7 @@
    "row": "xla_bf16",
    "ms": 35.6165,
    "q1": 35.5316,
-   "q3": 35.7541,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 35.7541
   },
   {
    "cc": "8.0",
@@ -9076,8 +8852,7 @@
    "row": "fpf_pallas",
    "ms": 4.6874,
    "q1": 4.6208,
-   "q3": 4.7382,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.7382
   },
   {
    "cc": "8.0",
@@ -9093,8 +8868,7 @@
    "row": "k2b_aot",
    "ms": 3.9848,
    "q1": 3.9498,
-   "q3": 4.0443,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.0443
   },
   {
    "cc": "8.0",
@@ -9110,8 +8884,7 @@
    "row": "cuda_80",
    "ms": 2.3953,
    "q1": 2.3366,
-   "q3": 2.4874,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4874
   },
   {
    "cc": "8.0",
@@ -9127,8 +8900,7 @@
    "row": "xla_ref",
    "ms": 111.313,
    "q1": 111.0851,
-   "q3": 112.686,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 112.686
   },
   {
    "cc": "8.0",
@@ -9144,8 +8916,7 @@
    "row": "xla_bf16",
    "ms": 106.3003,
    "q1": 106.0014,
-   "q3": 106.5305,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 106.5305
   },
   {
    "cc": "8.0",
@@ -9161,8 +8932,7 @@
    "row": "fpf_pallas",
    "ms": 13.853,
    "q1": 13.7849,
-   "q3": 14.1173,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.1173
   },
   {
    "cc": "8.0",
@@ -9178,8 +8948,7 @@
    "row": "k2b_aot",
    "ms": 11.4003,
    "q1": 11.3515,
-   "q3": 11.4939,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 11.4939
   },
   {
    "cc": "8.0",
@@ -9195,8 +8964,7 @@
    "row": "cuda_80",
    "ms": 6.4384,
    "q1": 6.3309,
-   "q3": 7.0115,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.0115
   },
   {
    "cc": "8.0",
@@ -9212,8 +8980,7 @@
    "row": "xla_ref",
    "ms": 6.8575,
    "q1": 6.7402,
-   "q3": 7.7445,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.7445
   },
   {
    "cc": "8.0",
@@ -9229,8 +8996,7 @@
    "row": "xla_bf16",
    "ms": 6.9848,
    "q1": 6.3802,
-   "q3": 7.0512,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.0512
   },
   {
    "cc": "8.0",
@@ -9246,8 +9012,7 @@
    "row": "fpf_pallas",
    "ms": 1.2931,
    "q1": 1.16,
-   "q3": 1.3485,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.3485
   },
   {
    "cc": "8.0",
@@ -9263,8 +9028,7 @@
    "row": "k2b_aot",
    "ms": 0.8945,
    "q1": 0.8086,
-   "q3": 0.9617,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.9617
   },
   {
    "cc": "8.0",
@@ -9280,8 +9044,7 @@
    "row": "cuda_80",
    "ms": 0.7775,
    "q1": 0.72,
-   "q3": 0.8356,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.8356
   },
   {
    "cc": "8.0",
@@ -9297,8 +9060,7 @@
    "row": "xla_ref",
    "ms": 37.1032,
    "q1": 37.0216,
-   "q3": 38.853,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 38.853
   },
   {
    "cc": "8.0",
@@ -9314,8 +9076,7 @@
    "row": "xla_bf16",
    "ms": 35.51,
    "q1": 35.3778,
-   "q3": 35.5993,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 35.5993
   },
   {
    "cc": "8.0",
@@ -9331,8 +9092,7 @@
    "row": "fpf_pallas",
    "ms": 4.8324,
    "q1": 4.7625,
-   "q3": 4.9685,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 4.9685
   },
   {
    "cc": "8.0",
@@ -9348,8 +9108,7 @@
    "row": "k2b_aot",
    "ms": 2.9022,
    "q1": 2.8669,
-   "q3": 2.9449,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.9449
   },
   {
    "cc": "8.0",
@@ -9365,8 +9124,7 @@
    "row": "cuda_80",
    "ms": 2.3655,
    "q1": 2.3197,
-   "q3": 2.4499,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4499
   },
   {
    "cc": "8.0",
@@ -9382,8 +9140,7 @@
    "row": "xla_ref",
    "ms": 1.7088,
    "q1": 1.6733,
-   "q3": 1.7399,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7399
   },
   {
    "cc": "8.0",
@@ -9399,8 +9156,7 @@
    "row": "xla_bf16",
    "ms": 1.6848,
    "q1": 1.648,
-   "q3": 1.7392,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.7392
   },
   {
    "cc": "8.0",
@@ -9416,8 +9172,7 @@
    "row": "fpf_pallas",
    "ms": 0.404,
    "q1": 0.3488,
-   "q3": 0.4184,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.4184
   },
   {
    "cc": "8.0",
@@ -9433,8 +9188,7 @@
    "row": "k2b_aot",
    "ms": 0.3093,
    "q1": 0.275,
-   "q3": 0.3644,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.3644
   },
   {
    "cc": "8.0",
@@ -9450,8 +9204,7 @@
    "row": "cuda_80",
    "ms": 0.2635,
    "q1": 0.2501,
-   "q3": 0.2772,
-   "note": "1.6.0 cc 8.0 cells (A100-SXM4-80GB; 5 arms, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 0.2772
   },
   {
    "cc": "8.0",
@@ -9467,8 +9220,7 @@
    "row": "fpf_pallas",
    "ms": 0.4181,
    "q1": 0.3834,
-   "q3": 0.4748,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4748
   },
   {
    "cc": "8.0",
@@ -9484,8 +9236,7 @@
    "row": "k2b_aot",
    "ms": 0.3851,
    "q1": 0.3279,
-   "q3": 0.4389,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4389
   },
   {
    "cc": "8.0",
@@ -9501,8 +9252,7 @@
    "row": "cuda_80",
    "ms": 0.3363,
    "q1": 0.303,
-   "q3": 0.3788,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.3788
   },
   {
    "cc": "8.0",
@@ -9518,8 +9268,7 @@
    "row": "fpf_pallas",
    "ms": 0.4136,
    "q1": 0.3835,
-   "q3": 0.4396,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4396
   },
   {
    "cc": "8.0",
@@ -9535,8 +9284,7 @@
    "row": "k2b_aot",
    "ms": 0.4189,
    "q1": 0.3829,
-   "q3": 0.4601,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4601
   },
   {
    "cc": "8.0",
@@ -9552,8 +9300,7 @@
    "row": "cuda_80",
    "ms": 0.3555,
    "q1": 0.3308,
-   "q3": 0.3863,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.3863
   },
   {
    "cc": "8.0",
@@ -9569,8 +9316,7 @@
    "row": "fpf_pallas",
    "ms": 1.3035,
    "q1": 1.2788,
-   "q3": 1.3546,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.3546
   },
   {
    "cc": "8.0",
@@ -9586,8 +9332,7 @@
    "row": "k2b_aot",
    "ms": 0.9208,
    "q1": 0.8954,
-   "q3": 0.953,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.953
   },
   {
    "cc": "8.0",
@@ -9603,8 +9348,7 @@
    "row": "cuda_80",
    "ms": 0.8195,
    "q1": 0.7987,
-   "q3": 0.8384,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.8384
   },
   {
    "cc": "8.0",
@@ -9620,8 +9364,7 @@
    "row": "fpf_pallas",
    "ms": 1.2117,
    "q1": 1.1908,
-   "q3": 1.2343,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.2343
   },
   {
    "cc": "8.0",
@@ -9637,8 +9380,7 @@
    "row": "k2b_aot",
    "ms": 1.0956,
    "q1": 1.0687,
-   "q3": 1.1587,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 1.1587
   },
   {
    "cc": "8.0",
@@ -9654,8 +9396,7 @@
    "row": "cuda_80",
    "ms": 0.8829,
    "q1": 0.8456,
-   "q3": 0.9399,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.9399
   },
   {
    "cc": "8.0",
@@ -9671,8 +9412,7 @@
    "row": "fpf_pallas",
    "ms": 0.4034,
    "q1": 0.3867,
-   "q3": 0.4225,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4225
   },
   {
    "cc": "8.0",
@@ -9688,8 +9428,7 @@
    "row": "k2b_aot",
    "ms": 0.3935,
    "q1": 0.3588,
-   "q3": 0.4261,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4261
   },
   {
    "cc": "8.0",
@@ -9705,8 +9444,7 @@
    "row": "cuda_80",
    "ms": 0.2983,
    "q1": 0.2685,
-   "q3": 0.3255,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.3255
   },
   {
    "cc": "8.0",
@@ -9722,8 +9460,7 @@
    "row": "fpf_pallas",
    "ms": 0.3792,
    "q1": 0.3543,
-   "q3": 0.4434,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.4434
   },
   {
    "cc": "8.0",
@@ -9739,8 +9476,7 @@
    "row": "k2b_aot",
    "ms": 0.3203,
    "q1": 0.2957,
-   "q3": 0.3482,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.3482
   },
   {
    "cc": "8.0",
@@ -9756,8 +9492,7 @@
    "row": "cuda_80",
    "ms": 0.2943,
    "q1": 0.2615,
-   "q3": 0.3448,
-   "note": "1.6.0 cc 8.0 confirm cells (A100-SXM4-80GB; 3 arms, 4 warm-ups, 5 interleaved rounds x 9)"
+   "q3": 0.3448
   },
   {
    "cc": "9.0",
@@ -9773,8 +9508,7 @@
    "row": "cuda_sm90a",
    "ms": 2.4509,
    "q1": 2.4227,
-   "q3": 2.4964,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4964
   },
   {
    "cc": "9.0",
@@ -9790,8 +9524,7 @@
    "row": "triattn_native[gen10]",
    "ms": 2.3142,
    "q1": 2.3031,
-   "q3": 2.3745,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.3745
   },
   {
    "cc": "9.0",
@@ -9807,8 +9540,7 @@
    "row": "cuda_sm90a",
    "ms": 7.3427,
    "q1": 7.1938,
-   "q3": 7.4474,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.4474
   },
   {
    "cc": "9.0",
@@ -9824,8 +9556,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.9567,
    "q1": 6.6738,
-   "q3": 6.995,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.995
   },
   {
    "cc": "9.0",
@@ -9841,8 +9572,7 @@
    "row": "cuda_sm90a",
    "ms": 16.5563,
    "q1": 16.3133,
-   "q3": 16.6846,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.6846
   },
   {
    "cc": "9.0",
@@ -9858,8 +9588,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.5309,
    "q1": 15.3597,
-   "q3": 15.664,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.664
   },
   {
    "cc": "9.0",
@@ -9875,8 +9604,7 @@
    "row": "cuda_sm90a",
    "ms": 54.4529,
    "q1": 54.0209,
-   "q3": 61.171,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 61.171
   },
   {
    "cc": "9.0",
@@ -9892,8 +9620,7 @@
    "row": "triattn_native[gen10]",
    "ms": 52.6943,
    "q1": 52.3039,
-   "q3": 53.2897,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 53.2897
   },
   {
    "cc": "9.0",
@@ -9909,8 +9636,7 @@
    "row": "cuda_sm90a",
    "ms": 7.0977,
    "q1": 6.8527,
-   "q3": 7.2423,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2423
   },
   {
    "cc": "9.0",
@@ -9926,8 +9652,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.8376,
    "q1": 6.6979,
-   "q3": 6.8685,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.8685
   },
   {
    "cc": "9.0",
@@ -9943,8 +9668,7 @@
    "row": "cuda_sm90a",
    "ms": 16.3315,
    "q1": 15.3936,
-   "q3": 16.4239,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.4239
   },
   {
    "cc": "9.0",
@@ -9960,8 +9684,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.4166,
    "q1": 15.2544,
-   "q3": 15.6481,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.6481
   },
   {
    "cc": "9.0",
@@ -9977,8 +9700,7 @@
    "row": "cuda_sm90a",
    "ms": 2.5104,
    "q1": 2.4486,
-   "q3": 2.5602,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.5602
   },
   {
    "cc": "9.0",
@@ -9994,8 +9716,7 @@
    "row": "triattn_native[gen10]",
    "ms": 2.3708,
    "q1": 2.3419,
-   "q3": 2.391,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.391
   },
   {
    "cc": "9.0",
@@ -10011,8 +9732,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1745,
    "q1": 7.0549,
-   "q3": 7.2582,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2582
   },
   {
    "cc": "9.0",
@@ -10028,8 +9748,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.8579,
    "q1": 6.7541,
-   "q3": 6.9771,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.9771
   },
   {
    "cc": "9.0",
@@ -10045,8 +9764,7 @@
    "row": "cuda_sm90a",
    "ms": 16.598,
    "q1": 16.345,
-   "q3": 16.7208,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.7208
   },
   {
    "cc": "9.0",
@@ -10062,8 +9780,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.9553,
    "q1": 15.5704,
-   "q3": 16.0188,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.0188
   },
   {
    "cc": "9.0",
@@ -10079,8 +9796,7 @@
    "row": "cuda_sm90a",
    "ms": 55.217,
    "q1": 53.0631,
-   "q3": 59.4581,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 59.4581
   },
   {
    "cc": "9.0",
@@ -10096,8 +9812,7 @@
    "row": "triattn_native[gen10]",
    "ms": 52.7034,
    "q1": 52.0057,
-   "q3": 53.4333,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 53.4333
   },
   {
    "cc": "9.0",
@@ -10113,8 +9828,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1492,
    "q1": 6.7696,
-   "q3": 7.316,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.316
   },
   {
    "cc": "9.0",
@@ -10130,8 +9844,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.9192,
    "q1": 6.8838,
-   "q3": 6.9914,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.9914
   },
   {
    "cc": "9.0",
@@ -10147,8 +9860,7 @@
    "row": "cuda_sm90a",
    "ms": 16.5678,
    "q1": 16.2033,
-   "q3": 16.7118,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.7118
   },
   {
    "cc": "9.0",
@@ -10164,8 +9876,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.4814,
    "q1": 15.3142,
-   "q3": 15.5802,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.5802
   },
   {
    "cc": "9.0",
@@ -10181,8 +9892,7 @@
    "row": "cuda_sm90a",
    "ms": 2.2749,
    "q1": 2.2329,
-   "q3": 2.412,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.412
   },
   {
    "cc": "9.0",
@@ -10198,8 +9908,7 @@
    "row": "triattn_native[gen10]",
    "ms": 2.1691,
    "q1": 2.1145,
-   "q3": 2.2083,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.2083
   },
   {
    "cc": "9.0",
@@ -10215,8 +9924,7 @@
    "row": "cuda_sm90a",
    "ms": 6.6462,
    "q1": 6.4666,
-   "q3": 6.7335,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.7335
   },
   {
    "cc": "9.0",
@@ -10232,8 +9940,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.4173,
    "q1": 6.3651,
-   "q3": 6.4601,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.4601
   },
   {
    "cc": "9.0",
@@ -10249,8 +9956,7 @@
    "row": "cuda_sm90a",
    "ms": 14.8522,
    "q1": 14.687,
-   "q3": 14.9856,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.9856
   },
   {
    "cc": "9.0",
@@ -10266,8 +9972,7 @@
    "row": "triattn_native[gen10]",
    "ms": 13.8081,
    "q1": 13.6762,
-   "q3": 14.0246,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.0246
   },
   {
    "cc": "9.0",
@@ -10283,8 +9988,7 @@
    "row": "cuda_sm90a",
    "ms": 52.7365,
    "q1": 50.7355,
-   "q3": 56.0478,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 56.0478
   },
   {
    "cc": "9.0",
@@ -10300,8 +10004,7 @@
    "row": "triattn_native[gen10]",
    "ms": 46.8326,
    "q1": 46.2439,
-   "q3": 47.4362,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 47.4362
   },
   {
    "cc": "9.0",
@@ -10317,8 +10020,7 @@
    "row": "cuda_sm90a",
    "ms": 7.164,
    "q1": 6.8019,
-   "q3": 7.1902,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.1902
   },
   {
    "cc": "9.0",
@@ -10334,8 +10036,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.8228,
    "q1": 6.7662,
-   "q3": 6.9185,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.9185
   },
   {
    "cc": "9.0",
@@ -10351,8 +10052,7 @@
    "row": "cuda_sm90a",
    "ms": 16.4152,
    "q1": 15.9868,
-   "q3": 16.6552,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.6552
   },
   {
    "cc": "9.0",
@@ -10368,8 +10068,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.401,
    "q1": 15.2281,
-   "q3": 15.5415,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.5415
   },
   {
    "cc": "9.0",
@@ -10385,8 +10084,7 @@
    "row": "cuda_sm90a",
    "ms": 2.3322,
    "q1": 2.2976,
-   "q3": 2.3684,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.3684
   },
   {
    "cc": "9.0",
@@ -10402,8 +10100,7 @@
    "row": "triattn_native[gen10]",
    "ms": 2.2412,
    "q1": 2.2063,
-   "q3": 2.2773,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.2773
   },
   {
    "cc": "9.0",
@@ -10419,8 +10116,7 @@
    "row": "cuda_sm90a",
    "ms": 6.6758,
    "q1": 6.4874,
-   "q3": 6.7487,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.7487
   },
   {
    "cc": "9.0",
@@ -10436,8 +10132,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.3074,
    "q1": 6.2764,
-   "q3": 6.5313,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.5313
   },
   {
    "cc": "9.0",
@@ -10453,8 +10148,7 @@
    "row": "cuda_sm90a",
    "ms": 14.9955,
    "q1": 14.7539,
-   "q3": 15.2493,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.2493
   },
   {
    "cc": "9.0",
@@ -10470,8 +10164,7 @@
    "row": "triattn_native[gen10]",
    "ms": 13.9725,
    "q1": 13.7625,
-   "q3": 14.1568,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.1568
   },
   {
    "cc": "9.0",
@@ -10487,8 +10180,7 @@
    "row": "cuda_sm90a",
    "ms": 52.0851,
    "q1": 50.3496,
-   "q3": 55.9652,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 55.9652
   },
   {
    "cc": "9.0",
@@ -10504,8 +10196,7 @@
    "row": "triattn_native[gen10]",
    "ms": 46.4605,
    "q1": 45.8893,
-   "q3": 47.1753,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 47.1753
   },
   {
    "cc": "9.0",
@@ -10521,8 +10212,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1849,
    "q1": 6.8562,
-   "q3": 7.2621,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2621
   },
   {
    "cc": "9.0",
@@ -10538,8 +10228,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.8919,
    "q1": 6.8342,
-   "q3": 6.9851,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.9851
   },
   {
    "cc": "9.0",
@@ -10555,8 +10244,7 @@
    "row": "cuda_sm90a",
    "ms": 16.371,
    "q1": 15.6245,
-   "q3": 16.5146,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.5146
   },
   {
    "cc": "9.0",
@@ -10572,8 +10260,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.4933,
    "q1": 15.3399,
-   "q3": 15.5569,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.5569
   },
   {
    "cc": "9.0",
@@ -10589,8 +10276,7 @@
    "row": "cuda_sm90a",
    "ms": 2.494,
    "q1": 2.47,
-   "q3": 2.5393,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.5393
   },
   {
    "cc": "9.0",
@@ -10606,8 +10292,7 @@
    "row": "triattn_native",
    "ms": 2.3695,
    "q1": 2.3373,
-   "q3": 2.3859,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.3859
   },
   {
    "cc": "9.0",
@@ -10623,8 +10308,7 @@
    "row": "cuda_sm90a",
    "ms": 7.2932,
    "q1": 7.1723,
-   "q3": 7.3205,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.3205
   },
   {
    "cc": "9.0",
@@ -10640,8 +10324,7 @@
    "row": "triattn_native",
    "ms": 6.6224,
    "q1": 6.558,
-   "q3": 6.6818,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.6818
   },
   {
    "cc": "9.0",
@@ -10657,8 +10340,7 @@
    "row": "cuda_sm90a",
    "ms": 16.4692,
    "q1": 15.794,
-   "q3": 16.6185,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.6185
   },
   {
    "cc": "9.0",
@@ -10674,8 +10356,7 @@
    "row": "triattn_native",
    "ms": 15.137,
    "q1": 15.047,
-   "q3": 15.3188,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.3188
   },
   {
    "cc": "9.0",
@@ -10691,8 +10372,7 @@
    "row": "cuda_sm90a",
    "ms": 55.5895,
    "q1": 53.9691,
-   "q3": 60.8313,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 60.8313
   },
   {
    "cc": "9.0",
@@ -10708,8 +10388,7 @@
    "row": "triattn_native",
    "ms": 49.3838,
    "q1": 48.9639,
-   "q3": 50.1398,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 50.1398
   },
   {
    "cc": "9.0",
@@ -10725,8 +10404,7 @@
    "row": "cuda_sm90a",
    "ms": 7.0263,
    "q1": 6.8766,
-   "q3": 7.2105,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2105
   },
   {
    "cc": "9.0",
@@ -10742,8 +10420,7 @@
    "row": "triattn_native",
    "ms": 6.8824,
    "q1": 6.6537,
-   "q3": 6.9064,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.9064
   },
   {
    "cc": "9.0",
@@ -10759,8 +10436,7 @@
    "row": "cuda_sm90a",
    "ms": 16.3111,
    "q1": 15.3543,
-   "q3": 16.5797,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.5797
   },
   {
    "cc": "9.0",
@@ -10776,8 +10452,7 @@
    "row": "triattn_native",
    "ms": 15.4123,
    "q1": 15.1599,
-   "q3": 15.472,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.472
   },
   {
    "cc": "9.0",
@@ -10793,8 +10468,7 @@
    "row": "cuda_sm90a",
    "ms": 2.5109,
    "q1": 2.4866,
-   "q3": 2.5393,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.5393
   },
   {
    "cc": "9.0",
@@ -10810,8 +10484,7 @@
    "row": "triattn_native",
    "ms": 2.4987,
    "q1": 2.4217,
-   "q3": 2.6294,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.6294
   },
   {
    "cc": "9.0",
@@ -10827,8 +10500,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1392,
    "q1": 7.0347,
-   "q3": 7.3066,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.3066
   },
   {
    "cc": "9.0",
@@ -10844,8 +10516,7 @@
    "row": "triattn_native",
    "ms": 6.8101,
    "q1": 6.7351,
-   "q3": 6.8679,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.8679
   },
   {
    "cc": "9.0",
@@ -10861,8 +10532,7 @@
    "row": "cuda_sm90a",
    "ms": 16.5585,
    "q1": 16.4561,
-   "q3": 16.8158,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.8158
   },
   {
    "cc": "9.0",
@@ -10878,8 +10548,7 @@
    "row": "triattn_native",
    "ms": 15.1243,
    "q1": 15.0549,
-   "q3": 15.2309,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.2309
   },
   {
    "cc": "9.0",
@@ -10895,8 +10564,7 @@
    "row": "cuda_sm90a",
    "ms": 55.4099,
    "q1": 54.0366,
-   "q3": 59.881,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 59.881
   },
   {
    "cc": "9.0",
@@ -10912,8 +10580,7 @@
    "row": "triattn_native",
    "ms": 49.7029,
    "q1": 49.3182,
-   "q3": 50.0548,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 50.0548
   },
   {
    "cc": "9.0",
@@ -10929,8 +10596,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1573,
    "q1": 6.8725,
-   "q3": 7.1909,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.1909
   },
   {
    "cc": "9.0",
@@ -10946,8 +10612,7 @@
    "row": "triattn_native",
    "ms": 6.7691,
    "q1": 6.694,
-   "q3": 6.886,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.886
   },
   {
    "cc": "9.0",
@@ -10963,8 +10628,7 @@
    "row": "cuda_sm90a",
    "ms": 16.2465,
    "q1": 16.0596,
-   "q3": 16.4318,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.4318
   },
   {
    "cc": "9.0",
@@ -10980,8 +10644,7 @@
    "row": "triattn_native",
    "ms": 15.6892,
    "q1": 15.54,
-   "q3": 15.9095,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.9095
   },
   {
    "cc": "9.0",
@@ -10997,8 +10660,7 @@
    "row": "cuda_sm90a",
    "ms": 2.318,
    "q1": 2.2743,
-   "q3": 2.3459,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.3459
   },
   {
    "cc": "9.0",
@@ -11014,8 +10676,7 @@
    "row": "triattn_native",
    "ms": 1.9669,
    "q1": 1.8897,
-   "q3": 1.988,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 1.988
   },
   {
    "cc": "9.0",
@@ -11031,8 +10692,7 @@
    "row": "cuda_sm90a",
    "ms": 6.6156,
    "q1": 6.5677,
-   "q3": 6.6629,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.6629
   },
   {
    "cc": "9.0",
@@ -11048,8 +10708,7 @@
    "row": "triattn_native",
    "ms": 5.6425,
    "q1": 5.5116,
-   "q3": 5.7396,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.7396
   },
   {
    "cc": "9.0",
@@ -11065,8 +10724,7 @@
    "row": "cuda_sm90a",
    "ms": 15.073,
    "q1": 14.8395,
-   "q3": 15.2365,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.2365
   },
   {
    "cc": "9.0",
@@ -11082,8 +10740,7 @@
    "row": "triattn_native",
    "ms": 12.2025,
    "q1": 12.1486,
-   "q3": 12.3568,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.3568
   },
   {
    "cc": "9.0",
@@ -11099,8 +10756,7 @@
    "row": "cuda_sm90a",
    "ms": 51.6516,
    "q1": 50.9075,
-   "q3": 57.0163,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 57.0163
   },
   {
    "cc": "9.0",
@@ -11116,8 +10772,7 @@
    "row": "triattn_native",
    "ms": 38.843,
    "q1": 38.7893,
-   "q3": 38.9141,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 38.9141
   },
   {
    "cc": "9.0",
@@ -11133,8 +10788,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1769,
    "q1": 7.0034,
-   "q3": 7.2531,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2531
   },
   {
    "cc": "9.0",
@@ -11150,8 +10804,7 @@
    "row": "triattn_native",
    "ms": 6.7104,
    "q1": 6.6874,
-   "q3": 6.8703,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.8703
   },
   {
    "cc": "9.0",
@@ -11167,8 +10820,7 @@
    "row": "cuda_sm90a",
    "ms": 16.3584,
    "q1": 16.1258,
-   "q3": 16.5433,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.5433
   },
   {
    "cc": "9.0",
@@ -11184,8 +10836,7 @@
    "row": "triattn_native",
    "ms": 15.678,
    "q1": 15.3158,
-   "q3": 15.9495,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.9495
   },
   {
    "cc": "9.0",
@@ -11201,8 +10852,7 @@
    "row": "cuda_sm90a",
    "ms": 2.3199,
    "q1": 2.2821,
-   "q3": 2.4014,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.4014
   },
   {
    "cc": "9.0",
@@ -11218,8 +10868,7 @@
    "row": "triattn_native",
    "ms": 1.9912,
    "q1": 1.942,
-   "q3": 2.0309,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 2.0309
   },
   {
    "cc": "9.0",
@@ -11235,8 +10884,7 @@
    "row": "cuda_sm90a",
    "ms": 6.539,
    "q1": 6.4491,
-   "q3": 6.6704,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.6704
   },
   {
    "cc": "9.0",
@@ -11252,8 +10900,7 @@
    "row": "triattn_native",
    "ms": 5.59,
    "q1": 5.5434,
-   "q3": 5.6488,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.6488
   },
   {
    "cc": "9.0",
@@ -11269,8 +10916,7 @@
    "row": "cuda_sm90a",
    "ms": 14.7765,
    "q1": 14.5346,
-   "q3": 14.9554,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.9554
   },
   {
    "cc": "9.0",
@@ -11286,8 +10932,7 @@
    "row": "triattn_native",
    "ms": 12.1235,
    "q1": 12.0073,
-   "q3": 12.3331,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.3331
   },
   {
    "cc": "9.0",
@@ -11303,8 +10948,7 @@
    "row": "cuda_sm90a",
    "ms": 52.1886,
    "q1": 51.149,
-   "q3": 55.5863,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 55.5863
   },
   {
    "cc": "9.0",
@@ -11320,8 +10964,7 @@
    "row": "triattn_native",
    "ms": 39.109,
    "q1": 38.6979,
-   "q3": 39.2323,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 39.2323
   },
   {
    "cc": "9.0",
@@ -11337,8 +10980,7 @@
    "row": "cuda_sm90a",
    "ms": 7.1524,
    "q1": 6.9486,
-   "q3": 7.2712,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 7.2712
   },
   {
    "cc": "9.0",
@@ -11354,8 +10996,7 @@
    "row": "triattn_native",
    "ms": 6.6427,
    "q1": 6.5596,
-   "q3": 6.7964,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.7964
   },
   {
    "cc": "9.0",
@@ -11371,8 +11012,7 @@
    "row": "cuda_sm90a",
    "ms": 16.4324,
    "q1": 15.5867,
-   "q3": 18.9479,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 18.9479
   },
   {
    "cc": "9.0",
@@ -11388,8 +11028,7 @@
    "row": "triattn_native",
    "ms": 15.6691,
    "q1": 14.7383,
-   "q3": 15.9577,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.9577
   },
   {
    "cc": "9.0",
@@ -11405,8 +11044,7 @@
    "row": "cuda_sm90a",
    "ms": 6.6498,
    "q1": 6.4881,
-   "q3": 6.7068,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.7068
   },
   {
    "cc": "9.0",
@@ -11422,8 +11060,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.3056,
    "q1": 6.1537,
-   "q3": 6.4448,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.4448
   },
   {
    "cc": "9.0",
@@ -11439,8 +11076,7 @@
    "row": "cuda_sm90a",
    "ms": 15.0422,
    "q1": 14.2248,
-   "q3": 15.1575,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.1575
   },
   {
    "cc": "9.0",
@@ -11456,8 +11092,7 @@
    "row": "triattn_native[gen10]",
    "ms": 14.0496,
    "q1": 14.0141,
-   "q3": 14.2865,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.2865
   },
   {
    "cc": "9.0",
@@ -11473,8 +11108,7 @@
    "row": "cuda_sm90a",
    "ms": 52.3687,
    "q1": 51.1822,
-   "q3": 57.6317,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 57.6317
   },
   {
    "cc": "9.0",
@@ -11490,8 +11124,7 @@
    "row": "triattn_native[gen10]",
    "ms": 46.6216,
    "q1": 46.3418,
-   "q3": 46.8651,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 46.8651
   },
   {
    "cc": "9.0",
@@ -11507,8 +11140,7 @@
    "row": "cuda_sm90a",
    "ms": 16.6016,
    "q1": 16.5485,
-   "q3": 16.8187,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.8187
   },
   {
    "cc": "9.0",
@@ -11524,8 +11156,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.7995,
    "q1": 15.592,
-   "q3": 15.8951,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.8951
   },
   {
    "cc": "9.0",
@@ -11541,8 +11172,7 @@
    "row": "cuda_sm90a",
    "ms": 6.5991,
    "q1": 6.5095,
-   "q3": 6.7206,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.7206
   },
   {
    "cc": "9.0",
@@ -11558,8 +11188,7 @@
    "row": "triattn_native[gen10]",
    "ms": 6.3947,
    "q1": 6.3545,
-   "q3": 6.4895,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.4895
   },
   {
    "cc": "9.0",
@@ -11575,8 +11204,7 @@
    "row": "cuda_sm90a",
    "ms": 15.1118,
    "q1": 14.7499,
-   "q3": 15.1927,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.1927
   },
   {
    "cc": "9.0",
@@ -11592,8 +11220,7 @@
    "row": "triattn_native[gen10]",
    "ms": 14.0143,
    "q1": 13.8945,
-   "q3": 14.1901,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 14.1901
   },
   {
    "cc": "9.0",
@@ -11609,8 +11236,7 @@
    "row": "cuda_sm90a",
    "ms": 52.8762,
    "q1": 51.1988,
-   "q3": 57.0817,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 57.0817
   },
   {
    "cc": "9.0",
@@ -11626,8 +11252,7 @@
    "row": "triattn_native[gen10]",
    "ms": 46.5966,
    "q1": 46.4989,
-   "q3": 47.0961,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 47.0961
   },
   {
    "cc": "9.0",
@@ -11643,8 +11268,7 @@
    "row": "cuda_sm90a",
    "ms": 16.7802,
    "q1": 16.4924,
-   "q3": 16.918,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.918
   },
   {
    "cc": "9.0",
@@ -11660,8 +11284,7 @@
    "row": "triattn_native[gen10]",
    "ms": 15.8432,
    "q1": 15.7077,
-   "q3": 16.0784,
-   "note": "1.6.0 H100 masked-band cells (generation-10 M1 library (A/B reference, loaded by TRIATTN_XLA_M1_LIB); 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.0784
   },
   {
    "cc": "9.0",
@@ -11677,8 +11300,7 @@
    "row": "cuda_sm90a",
    "ms": 6.5202,
    "q1": 6.3717,
-   "q3": 6.5571,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.5571
   },
   {
    "cc": "9.0",
@@ -11694,8 +11316,7 @@
    "row": "triattn_native",
    "ms": 5.5911,
    "q1": 5.5516,
-   "q3": 5.6973,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.6973
   },
   {
    "cc": "9.0",
@@ -11711,8 +11332,7 @@
    "row": "cuda_sm90a",
    "ms": 15.0736,
    "q1": 14.5332,
-   "q3": 15.1381,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.1381
   },
   {
    "cc": "9.0",
@@ -11728,8 +11348,7 @@
    "row": "triattn_native",
    "ms": 12.2734,
    "q1": 12.1443,
-   "q3": 12.304,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.304
   },
   {
    "cc": "9.0",
@@ -11745,8 +11364,7 @@
    "row": "cuda_sm90a",
    "ms": 52.2856,
    "q1": 50.9568,
-   "q3": 57.7686,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 57.7686
   },
   {
    "cc": "9.0",
@@ -11762,8 +11380,7 @@
    "row": "triattn_native",
    "ms": 39.4504,
    "q1": 39.2676,
-   "q3": 39.5953,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 39.5953
   },
   {
    "cc": "9.0",
@@ -11779,8 +11396,7 @@
    "row": "cuda_sm90a",
    "ms": 16.7131,
    "q1": 16.5406,
-   "q3": 16.855,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.855
   },
   {
    "cc": "9.0",
@@ -11796,8 +11412,7 @@
    "row": "triattn_native",
    "ms": 15.8495,
    "q1": 15.7121,
-   "q3": 16.0113,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.0113
   },
   {
    "cc": "9.0",
@@ -11813,8 +11428,7 @@
    "row": "cuda_sm90a",
    "ms": 6.7463,
    "q1": 6.5214,
-   "q3": 6.773,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 6.773
   },
   {
    "cc": "9.0",
@@ -11830,8 +11444,7 @@
    "row": "triattn_native",
    "ms": 5.7831,
    "q1": 5.5568,
-   "q3": 5.8105,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 5.8105
   },
   {
    "cc": "9.0",
@@ -11847,8 +11460,7 @@
    "row": "cuda_sm90a",
    "ms": 15.1548,
    "q1": 14.519,
-   "q3": 15.23,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.23
   },
   {
    "cc": "9.0",
@@ -11864,8 +11476,7 @@
    "row": "triattn_native",
    "ms": 12.2828,
    "q1": 12.2513,
-   "q3": 12.4837,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 12.4837
   },
   {
    "cc": "9.0",
@@ -11881,8 +11492,7 @@
    "row": "cuda_sm90a",
    "ms": 52.1849,
    "q1": 50.9661,
-   "q3": 57.2223,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 57.2223
   },
   {
    "cc": "9.0",
@@ -11898,8 +11508,7 @@
    "row": "triattn_native",
    "ms": 39.4967,
    "q1": 39.4172,
-   "q3": 39.8578,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 39.8578
   },
   {
    "cc": "9.0",
@@ -11915,8 +11524,7 @@
    "row": "cuda_sm90a",
    "ms": 16.5417,
    "q1": 16.4365,
-   "q3": 16.6139,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 16.6139
   },
   {
    "cc": "9.0",
@@ -11932,8 +11540,7 @@
    "row": "triattn_native",
    "ms": 15.7349,
    "q1": 15.5691,
-   "q3": 15.7656,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 3 interleaved rounds x 5)"
+   "q3": 15.7656
   },
   {
    "cc": "9.0",
@@ -11949,8 +11556,7 @@
    "row": "cuda_sm90a",
    "ms": 2.418,
    "q1": 2.397,
-   "q3": 2.4529,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 2.4529
   },
   {
    "cc": "9.0",
@@ -11966,8 +11572,7 @@
    "row": "triattn_native",
    "ms": 2.2778,
    "q1": 2.264,
-   "q3": 2.3247,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 2.3247
   },
   {
    "cc": "9.0",
@@ -11983,8 +11588,7 @@
    "row": "cuda_sm90a",
    "ms": 7.2103,
    "q1": 7.0991,
-   "q3": 7.4456,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 7.4456
   },
   {
    "cc": "9.0",
@@ -12000,8 +11604,7 @@
    "row": "triattn_native",
    "ms": 6.7859,
    "q1": 6.7104,
-   "q3": 6.896,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 6.896
   },
   {
    "cc": "9.0",
@@ -12017,8 +11620,7 @@
    "row": "cuda_sm90a",
    "ms": 16.6823,
    "q1": 16.5953,
-   "q3": 16.8565,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 16.8565
   },
   {
    "cc": "9.0",
@@ -12034,8 +11636,7 @@
    "row": "triattn_native",
    "ms": 15.295,
    "q1": 15.2797,
-   "q3": 15.4422,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 15.4422
   },
   {
    "cc": "9.0",
@@ -12051,8 +11652,7 @@
    "row": "cuda_sm90a",
    "ms": 56.7526,
    "q1": 54.9747,
-   "q3": 62.3121,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 62.3121
   },
   {
    "cc": "9.0",
@@ -12068,8 +11668,7 @@
    "row": "triattn_native",
    "ms": 50.3651,
    "q1": 50.0689,
-   "q3": 51.0324,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 51.0324
   },
   {
    "cc": "9.0",
@@ -12085,8 +11684,7 @@
    "row": "cuda_sm90a",
    "ms": 2.3193,
    "q1": 2.3009,
-   "q3": 2.4329,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 2.4329
   },
   {
    "cc": "9.0",
@@ -12102,8 +11700,7 @@
    "row": "triattn_native",
    "ms": 2.2158,
    "q1": 2.1987,
-   "q3": 2.2341,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 2.2341
   },
   {
    "cc": "9.0",
@@ -12119,8 +11716,7 @@
    "row": "cuda_sm90a",
    "ms": 7.2044,
    "q1": 7.1103,
-   "q3": 7.2863,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 7.2863
   },
   {
    "cc": "9.0",
@@ -12136,8 +11732,7 @@
    "row": "triattn_native",
    "ms": 6.7258,
    "q1": 6.6943,
-   "q3": 6.837,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 6.837
   },
   {
    "cc": "9.0",
@@ -12153,8 +11748,7 @@
    "row": "cuda_sm90a",
    "ms": 4.3055,
    "q1": 4.2567,
-   "q3": 4.4976,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 4.4976
   },
   {
    "cc": "9.0",
@@ -12170,8 +11764,7 @@
    "row": "triattn_native",
    "ms": 4.0876,
    "q1": 3.9249,
-   "q3": 4.1838,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 4.1838
   },
   {
    "cc": "9.0",
@@ -12187,8 +11780,7 @@
    "row": "cuda_sm90a",
    "ms": 32.085,
    "q1": 31.7617,
-   "q3": 32.3214,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 32.3214
   },
   {
    "cc": "9.0",
@@ -12204,8 +11796,7 @@
    "row": "triattn_native",
    "ms": 30.2721,
    "q1": 29.4136,
-   "q3": 34.2691,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 34.2691
   },
   {
    "cc": "9.0",
@@ -12221,8 +11812,7 @@
    "row": "cuda_sm90a",
    "ms": 89.214,
    "q1": 88.048,
-   "q3": 94.8749,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 94.8749
   },
   {
    "cc": "9.0",
@@ -12238,8 +11828,7 @@
    "row": "triattn_native",
    "ms": 80.7026,
    "q1": 79.7115,
-   "q3": 89.4662,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 89.4662
   },
   {
    "cc": "9.0",
@@ -12255,8 +11844,7 @@
    "row": "cuda_sm90a",
    "ms": 133.8306,
    "q1": 131.0159,
-   "q3": 140.8337,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 140.8337
   },
   {
    "cc": "9.0",
@@ -12272,8 +11860,7 @@
    "row": "triattn_native",
    "ms": 128.5705,
    "q1": 125.6825,
-   "q3": 134.2767,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 134.2767
   },
   {
    "cc": "9.0",
@@ -12289,8 +11876,7 @@
    "row": "cuda_sm90a",
    "ms": 2.2198,
    "q1": 2.2018,
-   "q3": 2.2447,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 2.2447
   },
   {
    "cc": "9.0",
@@ -12306,8 +11892,7 @@
    "row": "triattn_native",
    "ms": 1.8959,
    "q1": 1.8715,
-   "q3": 1.9225,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 1.9225
   },
   {
    "cc": "9.0",
@@ -12323,8 +11908,7 @@
    "row": "cuda_sm90a",
    "ms": 4.0519,
    "q1": 3.9803,
-   "q3": 4.1108,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 4.1108
   },
   {
    "cc": "9.0",
@@ -12340,8 +11924,7 @@
    "row": "triattn_native",
    "ms": 3.3952,
    "q1": 3.3183,
-   "q3": 3.4533,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 4 interleaved rounds x 5)"
+   "q3": 3.4533
   },
   {
    "cc": "9.0",
@@ -12357,8 +11940,7 @@
    "row": "cuda_sm90a",
    "ms": 31.7767,
    "q1": 31.7092,
-   "q3": 32.1733,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 32.1733
   },
   {
    "cc": "9.0",
@@ -12374,8 +11956,7 @@
    "row": "triattn_native",
    "ms": 29.3457,
    "q1": 29.1027,
-   "q3": 32.1921,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 32.1921
   },
   {
    "cc": "9.0",
@@ -12391,8 +11972,7 @@
    "row": "cuda_sm90a",
    "ms": 89.9872,
    "q1": 87.6665,
-   "q3": 94.8869,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 94.8869
   },
   {
    "cc": "9.0",
@@ -12408,8 +11988,7 @@
    "row": "triattn_native",
    "ms": 82.6182,
    "q1": 79.5752,
-   "q3": 86.7941,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 86.7941
   },
   {
    "cc": "9.0",
@@ -12425,8 +12004,7 @@
    "row": "cuda_sm90a",
    "ms": 134.0119,
    "q1": 130.8637,
-   "q3": 137.7395,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 137.7395
   },
   {
    "cc": "9.0",
@@ -12442,8 +12020,7 @@
    "row": "triattn_native",
    "ms": 128.5479,
    "q1": 125.7985,
-   "q3": 133.2629,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 133.2629
   },
   {
    "cc": "9.0",
@@ -12459,8 +12036,7 @@
    "row": "cuda_sm90a",
    "ms": 4.3465,
    "q1": 4.2484,
-   "q3": 4.3963,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 4.3963
   },
   {
    "cc": "9.0",
@@ -12476,8 +12052,7 @@
    "row": "triattn_native",
    "ms": 4.0836,
    "q1": 4.0407,
-   "q3": 4.111,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 4.111
   },
   {
    "cc": "9.0",
@@ -12493,8 +12068,7 @@
    "row": "cuda_sm90a",
    "ms": 2.4017,
    "q1": 2.3777,
-   "q3": 2.4535,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 2.4535
   },
   {
    "cc": "9.0",
@@ -12510,8 +12084,7 @@
    "row": "triattn_native",
    "ms": 2.2719,
    "q1": 2.2533,
-   "q3": 2.2927,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 2.2927
   },
   {
    "cc": "9.0",
@@ -12527,8 +12100,7 @@
    "row": "cuda_sm90a",
    "ms": 30.4061,
    "q1": 30.159,
-   "q3": 31.2113,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 31.2113
   },
   {
    "cc": "9.0",
@@ -12544,8 +12116,7 @@
    "row": "triattn_native",
    "ms": 26.5113,
    "q1": 26.4528,
-   "q3": 27.4112,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 27.4112
   },
   {
    "cc": "9.0",
@@ -12561,8 +12132,7 @@
    "row": "cuda_sm90a",
    "ms": 86.3995,
    "q1": 85.221,
-   "q3": 88.9457,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 88.9457
   },
   {
    "cc": "9.0",
@@ -12578,8 +12148,7 @@
    "row": "triattn_native",
    "ms": 73.3739,
    "q1": 70.9682,
-   "q3": 76.6543,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 76.6543
   },
   {
    "cc": "9.0",
@@ -12595,8 +12164,7 @@
    "row": "cuda_sm90a",
    "ms": 129.3914,
    "q1": 125.9988,
-   "q3": 133.4424,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 133.4424
   },
   {
    "cc": "9.0",
@@ -12612,8 +12180,7 @@
    "row": "triattn_native",
    "ms": 112.4679,
    "q1": 111.0559,
-   "q3": 115.7285,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 115.7285
   },
   {
    "cc": "9.0",
@@ -12629,8 +12196,7 @@
    "row": "cuda_sm90a",
    "ms": 4.2241,
    "q1": 4.127,
-   "q3": 4.2997,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 4.2997
   },
   {
    "cc": "9.0",
@@ -12646,8 +12212,7 @@
    "row": "triattn_native",
    "ms": 3.857,
    "q1": 3.8165,
-   "q3": 3.9095,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 3.9095
   },
   {
    "cc": "9.0",
@@ -12663,8 +12228,7 @@
    "row": "cuda_sm90a",
    "ms": 2.2857,
    "q1": 2.261,
-   "q3": 2.3301,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 2.3301
   },
   {
    "cc": "9.0",
@@ -12680,13 +12244,11 @@
    "row": "triattn_native",
    "ms": 2.1778,
    "q1": 2.1306,
-   "q3": 2.2091,
-   "note": "1.6.0 H100 masked-band cells (generation-11 M1 library; 2 arms triattn_native / cuda_sm90a, 3 warm-ups, 6 interleaved rounds x 5)"
+   "q3": 2.2091
   }
  ],
- "measured_doc": "ms per call, same process, each arm jitted once, >= 3 warm-ups, 3 interleaved rounds x 5 timed calls with block_until_ready; bf16 rows: c_z -> H 4 x D; pad = 3 % padding keys masked, padded rows fully masked; N_run = N padded to the Pallas kernel multiple where the program pads. Row `fpf_pallas` = kernels/fpf_pallas flash_attention_bshd with fpf_pallas_serve tiles (the JAX Pallas kernel this package is measured against). | 1.4.0 rows: forward per call, H100, rows = S = N, H 4, bf16, mask none/pad, arms triattn_native / cuda_sm90a / k2b_aot / the Pallas kernel / xla bf16 in one process, 3 warm-ups, 3 interleaved rounds x 5 calls, median. | 1.6.0 rows: cc 8.0 cells on A100-SXM4-80GB under the jax 0.10.2 and 0.5.3 lines (arms xla fp32 'highest' / xla bf16 / the Pallas kernel / k2b_aot sm_80 cubins / cuda_80, bf16, H 4, head_dim 32 (c_z 128) and 16 (c 64), rows = S = N, mask none | pad = 3 % padded keys with padded rows fully masked, q1/q3 = quartiles of the timed calls); H100 masked-band cells: triattn_native vs cuda_sm90a with the generation-11 M1 library at key padding 3 / 8 / 14 % (mask 'pad N %'), rows tagged triattn_native[gen10] = the generation-10 library run in a separate process on the same box (the padded-site gain A/B)",
+ "measured_doc": "Milliseconds per call, timed on earlier versions of this package.",
  "vjp": {
-  "doc": "the differentiable row (vjp=<word>): forward = k2bl cubins (K2B forward + per-row log-sum-exp; out bit-identical to k2b_aot), backward = by_cc[<cc>][<dtype>] order of backwards (attbwd = kernels/pallas_triatt attbwd_dkdv; flash / flash_xla = kernels/pallas_attn af2_flash_pallas backward with d(bias) summed in-kernel / per-row partials reduced by XLA), first that imports on the running jax; residual memory out + lse = B*N*H*SQ*(D*itemsize + 4) bytes; partial-sum memory: attbwd ceil(N/G)*H*SQ*SKp*itemsize (G = knobs.attbwd.k2.G), flash H*SQ*SK*4, flash_xla N*H*SQ*SK*itemsize; flash_xla is refused (by name) when its partials exceed knobs.flash.dbias_xla_max_bytes, so `auto` in fp32 takes flash_xla below ~N 320 (H 4) and flash above",
   "by_cc": {
    "9.0": {
     "bf16": [
@@ -12818,7 +12380,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 0.4671,
     "ms_iqr": 0.0382,
     "n_timed": 10
@@ -12835,7 +12397,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 0.5622,
     "ms_iqr": 0.0523,
     "n_timed": 10
@@ -12954,7 +12516,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.2608,
     "ms_iqr": 0.0571,
     "n_timed": 10
@@ -12971,7 +12533,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 3.5734,
     "ms_iqr": 0.0646,
     "n_timed": 10
@@ -13090,7 +12652,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 7.3404,
     "ms_iqr": 0.1416,
     "n_timed": 10
@@ -13107,7 +12669,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 12.0017,
     "ms_iqr": 0.1897,
     "n_timed": 10
@@ -13226,7 +12788,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 1.0515,
     "ms_iqr": 0.0178,
     "n_timed": 10
@@ -13243,7 +12805,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 0.932,
     "ms_iqr": 0.0221,
     "n_timed": 10
@@ -13362,7 +12924,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 7.4811,
     "ms_iqr": 0.1297,
     "n_timed": 10
@@ -13379,7 +12941,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 6.7987,
     "ms_iqr": 0.0916,
     "n_timed": 10
@@ -13498,7 +13060,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 28.9835,
     "ms_iqr": 0.4502,
     "n_timed": 10
@@ -13515,7 +13077,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 26.6231,
     "ms_iqr": 0.0661,
     "n_timed": 10
@@ -13617,7 +13179,7 @@
     "N": 500,
     "S": 500,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.4726,
     "ms_iqr": 0.0273,
     "n_timed": 10
@@ -13634,7 +13196,7 @@
     "N": 500,
     "S": 500,
     "mask": "pad",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 3.5615,
     "ms_iqr": 0.0452,
     "n_timed": 10
@@ -13719,7 +13281,7 @@
     "N": 800,
     "S": 800,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 8.3226,
     "ms_iqr": 0.1007,
     "n_timed": 10
@@ -13736,7 +13298,7 @@
     "N": 800,
     "S": 800,
     "mask": "pad",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 11.9729,
     "ms_iqr": 0.2059,
     "n_timed": 10
@@ -13838,7 +13400,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 0.459,
     "ms_iqr": 0.0399,
     "n_timed": 10
@@ -13855,7 +13417,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 0.5874,
     "ms_iqr": 0.0479,
     "n_timed": 10
@@ -13974,7 +13536,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.1667,
     "ms_iqr": 0.0536,
     "n_timed": 10
@@ -13991,7 +13553,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 3.297,
     "ms_iqr": 0.0546,
     "n_timed": 10
@@ -14110,7 +13672,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 6.9906,
     "ms_iqr": 0.3371,
     "n_timed": 10
@@ -14127,7 +13689,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 10.1821,
     "ms_iqr": 0.1637,
     "n_timed": 10
@@ -14246,7 +13808,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 1.2072,
     "ms_iqr": 0.0374,
     "n_timed": 10
@@ -14263,7 +13825,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 1.0205,
     "ms_iqr": 0.1517,
     "n_timed": 10
@@ -14382,7 +13944,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 9.0123,
     "ms_iqr": 0.3794,
     "n_timed": 10
@@ -14399,7 +13961,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 6.1694,
     "ms_iqr": 0.3979,
     "n_timed": 10
@@ -14518,7 +14080,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 35.1398,
     "ms_iqr": 0.5279,
     "n_timed": 10
@@ -14535,7 +14097,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 21.5714,
     "ms_iqr": 0.4687,
     "n_timed": 10
@@ -14620,7 +14182,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 6.0844,
     "ms_iqr": 0.3288,
     "n_timed": 10
@@ -14671,7 +14233,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 22.0567,
     "ms_iqr": 0.7202,
     "n_timed": 10
@@ -14756,7 +14318,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 0.8365,
     "ms_iqr": 0.0993,
     "n_timed": 10
@@ -14773,7 +14335,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 1.0769,
     "ms_iqr": 0.0098,
     "n_timed": 10
@@ -14892,7 +14454,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 4.2856,
     "ms_iqr": 0.0572,
     "n_timed": 10
@@ -14909,7 +14471,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 6.657,
     "ms_iqr": 0.0732,
     "n_timed": 10
@@ -15011,7 +14573,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 16.0262,
     "ms_iqr": 0.0375,
     "n_timed": 10
@@ -15028,7 +14590,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 21.1791,
     "ms_iqr": 0.0801,
     "n_timed": 10
@@ -15130,7 +14692,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 1.8202,
     "ms_iqr": 0.2599,
     "n_timed": 10
@@ -15147,7 +14709,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 2.0708,
     "ms_iqr": 0.0748,
     "n_timed": 10
@@ -15266,7 +14828,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 13.3042,
     "ms_iqr": 0.0582,
     "n_timed": 10
@@ -15283,7 +14845,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 15.4427,
     "ms_iqr": 0.1151,
     "n_timed": 10
@@ -15385,7 +14947,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 49.7137,
     "ms_iqr": 0.0795,
     "n_timed": 10
@@ -15402,7 +14964,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 47.0532,
     "ms_iqr": 0.0847,
     "n_timed": 10
@@ -15504,7 +15066,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 1.3563,
     "ms_iqr": 0.0596,
     "n_timed": 10
@@ -15521,7 +15083,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 1.3559,
     "ms_iqr": 0.1048,
     "n_timed": 10
@@ -15640,7 +15202,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 8.0301,
     "ms_iqr": 0.3359,
     "n_timed": 10
@@ -15657,7 +15219,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 9.5752,
     "ms_iqr": 0.2763,
     "n_timed": 10
@@ -15759,7 +15321,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 28.5327,
     "ms_iqr": 0.2651,
     "n_timed": 10
@@ -15776,7 +15338,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 31.574,
     "ms_iqr": 0.1234,
     "n_timed": 10
@@ -15878,7 +15440,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 5.5942,
     "ms_iqr": 5.3572,
     "n_timed": 10
@@ -15895,7 +15457,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 4.116,
     "ms_iqr": 1.7873,
     "n_timed": 10
@@ -16014,7 +15576,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 24.5383,
     "ms_iqr": 0.1897,
     "n_timed": 10
@@ -16031,7 +15593,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 26.0155,
     "ms_iqr": 0.1907,
     "n_timed": 10
@@ -16133,7 +15695,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 99.1657,
     "ms_iqr": 0.0901,
     "n_timed": 10
@@ -16202,7 +15764,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 0.6646,
     "ms_iqr": 0.1012,
     "n_timed": 15,
@@ -16220,7 +15782,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 0.846,
     "ms_iqr": 0.1459,
     "n_timed": 15,
@@ -16310,7 +15872,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.4719,
     "ms_iqr": 0.1249,
     "n_timed": 15,
@@ -16328,7 +15890,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 3.6067,
     "ms_iqr": 0.1257,
     "n_timed": 15,
@@ -16418,7 +15980,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 7.2525,
     "ms_iqr": 0.1639,
     "n_timed": 15,
@@ -16436,7 +15998,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 10.4351,
     "ms_iqr": 0.1929,
     "n_timed": 15,
@@ -16508,7 +16070,7 @@
     "N": 500,
     "S": 500,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.7687,
     "ms_iqr": 0.0991,
     "n_timed": 15,
@@ -16580,7 +16142,7 @@
     "N": 800,
     "S": 800,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 7.8564,
     "ms_iqr": 0.3173,
     "n_timed": 15,
@@ -16670,7 +16232,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 6.3222,
     "ms_iqr": 0.101,
     "n_timed": 15,
@@ -16742,7 +16304,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 22.008,
     "ms_iqr": 0.4052,
     "n_timed": 15,
@@ -16814,7 +16376,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 0.5075,
     "ms_iqr": 0.0775,
     "n_timed": 15,
@@ -16832,7 +16394,7 @@
     "N": 200,
     "S": 200,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 0.6269,
     "ms_iqr": 0.0516,
     "n_timed": 15,
@@ -16922,7 +16484,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.3749,
     "ms_iqr": 0.1466,
     "n_timed": 15,
@@ -16940,7 +16502,7 @@
     "N": 500,
     "S": 500,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 3.7003,
     "ms_iqr": 0.0394,
     "n_timed": 15,
@@ -17030,7 +16592,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 7.4081,
     "ms_iqr": 0.1466,
     "n_timed": 15,
@@ -17048,7 +16610,7 @@
     "N": 800,
     "S": 800,
     "mask": "none",
-    "row": "pallas_attn fwd+bwd (F1, hallucination-kit knobs)",
+    "row": "pallas_attn (custom settings)",
     "ms": 12.2031,
     "ms_iqr": 0.4405,
     "n_timed": 15,
@@ -17120,7 +16682,7 @@
     "N": 500,
     "S": 500,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 2.5776,
     "ms_iqr": 0.1108,
     "n_timed": 15,
@@ -17192,7 +16754,7 @@
     "N": 800,
     "S": 800,
     "mask": "pad",
-    "row": "pallas_triatt op (kit fwd+bwd Pallas)",
+    "row": "pallas_triatt",
     "ms": 8.371,
     "ms_iqr": 0.1907,
     "n_timed": 15,
@@ -17253,8 +16815,7 @@
     "package": "1.2.0"
    }
   ],
-  "measured_doc": "fwd+bwd of loss = sum(o*w) per call (jit(value_and_grad)), rows = S = N, 4 heads, head_dim 32, one shared pair bias [H,S,S] in the activation dtype, mask none | pad (3 % of keys + one fully-masked row); same process, 2 warm-ups, 2 interleaved rounds x 5 timed, block_until_ready per call; comparison rows: the kit Pallas triatt op (kernels/pallas_triatt make_attention), kernels/pallas_attn fwd+bwd with the hallucination kit's knobs, XLA at the dtype, XLA fp32 highest",
-  "by_cc_doc": "bf16: attbwd first on every card (fwd+bwd -3..-11 % vs the kit Pallas triatt op at N 500/800, cc 9.0 and 8.0, jax 0.6.0 and 0.10.2). fp32: cc 9.0 flash_xla below the partials cap then flash (attbwd is slower there: 26-32 vs 21-25 ms at N 800); cc 8.x flash first: attbwd is 2.5 % faster under jax 0.10.2 at N 800 but its fp32 tiles exceed the sm_80 shared-memory limit under the jax 0.6.0 line's Triton (173,056 > 166,912 B at N 800), flash runs on both. cc 8.6 / 8.9 inherit 8.0's order unmeasured.",
+  "by_cc_doc": "8.6 and 8.9 use the order for 8.0, and were not measured. In fp32, attbwd can run out of shared memory on 8.x with jax 0.6.0.",
   "fwd_by_cc": {
    "9.0": [
     "cuda_lse",
@@ -17270,7 +16831,6 @@
     "k2bl"
    ]
   },
-  "fwd_doc": "cc 9.0: cuda_lse first -- fwd+bwd (bwd attbwd) vs the k2bl forward, bf16, rows = S = N, H 4: N 200 / 500 / 800 = -2.3..-4.0 % / -3.4..-5.9 % / -2.0..-5.0 % (jax 0.6.0 and 0.10.2, mask none and pad); min_S 128 = the kernel's query tile (below it unmeasured; k2bl serves); TRIATTN_XLA_VJP_FWD=<name> forces one"
- },
- "by_cc_doc": "1.4.1: `order` lists the rows impl='auto' tries (first that serves wins, subject to `rules`); `by_word_only` lists rows present in the package that auto never takes on this card (selectable by impl=<row>). A row enters `order` ahead of an incumbent only where the same-process cells show it >= 5 % faster outside the two arms' IQR overlap in the form the engines call; parity keeps the incumbent. | 1.4.2: a rule may carry `max_S_excl` (auto steps past the row from that S up) besides `min_S`; `in_model` quotes an adopting program's own end-to-end numbers beside the per-call cells."
+  "fwd_doc": "Sizes below cuda_lse's min_S were not timed."
+ }
 }

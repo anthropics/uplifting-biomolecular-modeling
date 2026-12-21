@@ -3,9 +3,10 @@
  "kernel_version": "7",
  "module_name": "dit_attn_exact_v7_sm90",
  "so": "dit_attn_exact.so",
- "so_sha256": "405933ef29262dd15ec073c1c28e93d091381017eaaf6e40b46f115238ddee2e",
+ "so_sha256": "156a06051dccb07c8da4897343a7fed3eeb0398b5ecee4320a4c8a617a623719",
+ "edited_after_build": "The .so's required libstdc++ version was changed from GLIBCXX_3.4.32 to GLIBCXX_3.4.21, so it loads on Ubuntu 22.04. Its code is unchanged.",
  "source_sha256": {
-  "dit_attn_exact.cu": "27af200d33676ad05fa1615bf1b3aa18b28a5c0dd211ed6ea60636c98ab8bc7c"
+  "dit_attn_exact.cu": "8460b6cbd2864c126a922cc35dd32d6160230e7f0abbef6ed81bf3c004bd25a2"
  },
  "torch": "2.7.1+cu126",
  "cuda": "12.6",

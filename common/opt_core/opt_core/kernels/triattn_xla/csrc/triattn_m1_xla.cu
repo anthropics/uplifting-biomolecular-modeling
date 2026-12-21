@@ -1,9 +1,8 @@
-// libtriattn_m1_xla.so: the "M1" sm_90a triangle-attention forward of kernels/triattn/triattn_native (package generation 11, cuda_b kernel directory) for the
-// XLA-FFI launcher.  The kernel header (triattn_m1_sm90.cuh + fa3_utils.h) is compiled UNMODIFIED from the carried payload directory; this
-// translation unit restates that kernel's torch host code (csrc/m1/launch_m1.cuh: TMA descriptors + launch; csrc/m1/m1_binding.cu: bias / key-mask
-// staging kernels, the hot -> SAFE pass pair, the fully-masked-row epilogue) over raw device pointers, explicit strides and the caller's
-// stream instead of torch tensors -- same kernels, same launch geometry, same staging arithmetic, so the output bytes are the torch launch's.
-// Instantiations: Traits<0> (the routed hot kernel, flags 0: no cluster launch) and Traits<1024> (its SAFE fix-list partner).
+// Runs the sm_90a M1 triangle-attention forward kernel for the XLA FFI launcher.
+//
+// This code mirrors the PyTorch binding in m1_binding.cu and launch_m1.cuh, but takes raw device
+// pointers, explicit strides and the caller's stream. Keep the XLA and PyTorch versions in sync so
+// their outputs match byte for byte.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,14 +11,12 @@
 #include <cstring>
 #include <algorithm>
 
-#include "triattn_m1_sm90.cuh"          // carried: kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/m1/ (includes ../fa3_utils.h)
+#include "triattn_m1_sm90.cuh"
 #include "triattn_m1_abi.h"
 
 #define TXLA_EXPORT __attribute__((visibility("default")))
 
-// The CUTLASS headers pull in <iostream>; a GCC >= 13 host compiler then imports std::ios_base_library_init (GLIBCXX_3.4.32) and, at -O3,
-// std::__throw_bad_array_new_length (GLIBCXX_3.4.29) from libstdc++.  Both are defined here (internal: the version script exports only the C
-// entry points) so the library asks libstdc++ for nothing newer than the sm_90a kernel library beside it does (GLIBCXX_3.4.21).
+// Define these libstdc++ symbols here so the library needs nothing newer than GLIBCXX_3.4.21.
 #include <ios>
 #include <cstdlib>
 namespace std {
@@ -30,8 +27,9 @@ void __throw_bad_array_new_length() { std::abort(); }
 namespace triattn_m1 {
 
 struct XArgs {
-    void const* q; void const* k; void const* v; int64_t sq[4], sk[4], sv[4];   // [B,N,H,S,32] bf16, element strides of (B,N,H,S)
-    float const* bias_staged;                                    // [B*H, nq, W4, 4096] fp32 (stage_bias)
+    // q, k and v are bf16 [B, N, H, S, 32]. Strides for B, N, H and S are in elements.
+    void const* q; void const* k; void const* v; int64_t sq[4], sk[4], sv[4];
+    float const* bias_staged;  // Output of stage_bias_m1_kernel.
     float scale;
     void* out; int64_t so[4];
     int B, N, H, S;
@@ -44,7 +42,6 @@ static char g_err[512];
 #define XCHECK(cond, ...) do { if (!(cond)) { std::snprintf(g_err, sizeof(g_err), __VA_ARGS__); return false; } } while (0)
 #define XCUDA(call) do { cudaError_t e_ = (call); if (e_ != cudaSuccess) { std::snprintf(g_err, sizeof(g_err), "%s: %s", #call, cudaGetErrorString(e_)); return false; } } while (0)
 
-// csrc/m1/launch_m1.cuh::launch_m1<T> restated over XArgs (same descriptors, Params, grid, shared memory; flags 0 / 1024 never launch clustered)
 template <class T>
 bool launch_m1x(XArgs const& a, cudaStream_t stream) {
     using namespace cute;
@@ -75,7 +72,7 @@ bool launch_m1x(XArgs const& a, cudaStream_t stream) {
         S, N, H, n_qtiles, n_ktiles, a.scale, nullptr, int(int64_t(S) >> 40), a.fix, a.fix_total, a.force_fix, a.maskw, a.rowkind, a.kcend, a.kcstart, n_kcol, a.rowkc0, a.rowkc1};
 
     int smem = sizeof(typename T::SharedStorage);
-    static bool configured[64] = {};                             // per instantiation, per device
+    static bool configured[64] = {};  // Per instantiation, indexed by device.
     int dev = 0; XCUDA(cudaGetDevice(&dev));
     if (dev >= 0 && dev < 64 && !configured[dev]) {
         XCUDA(cudaFuncSetAttribute((void const*)triattn_m1_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -91,7 +88,6 @@ bool launch_m1x(XArgs const& a, cudaStream_t stream) {
     return true;
 }
 
-// ---- staging kernels: csrc/m1/m1_binding.cu, device code verbatim ------------------------------------------------------------------
 __device__ __forceinline__ float to_f32(float x) { return x; }
 __device__ __forceinline__ float to_f32(__nv_bfloat16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ float to_f32(__half x) { return __half2float(x); }
@@ -179,7 +175,7 @@ __global__ void uniform_rows_kernel(__nv_bfloat16 const* __restrict__ v, int64_t
     for (int q = g; q < S; q += 4) { orow[int64_t(q) * os_ + d] = mv; }
 }
 
-// ---- the call: stage_mask (mask) -> stage_bias -> hot (Traits<0>) -> SAFE (Traits<1024>) -> uniform rows (mask); m1_binding.cu::fwd + triattn_m1.py
+// Stage mask and bias, run the main and fallback passes, then fill fully masked rows.
 static bool run(TriattnM1Call* c) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(c->stream);
     int const B = c->B, N = c->N, H = c->H, S = c->S;
@@ -200,7 +196,7 @@ static bool run(TriattnM1Call* c) {
         XCUDA(cudaGetLastError());
     }
     XCUDA(cudaMemsetAsync(c->fix_total, 0, sizeof(int) * 2, stream));
-    {   // stage_bias_m1: bias [B,H,S,S] -> [B*H, nq, W4, 4096] fp32 = bias / scale in fragment order (fix[0] zeroed here)
+    {  // Stage `bias / scale` as fp32 in fragment order. The kernel also zeroes fix[0].
         dim3 grid(W4, nq, B * H), block(256);
         float const inv_scale = float(1.0 / double(c->scale));
         int64_t const sb = int64_t(H) * S * S, sh = int64_t(S) * S, sq = S, sk = 1;
@@ -222,12 +218,13 @@ static bool run(TriattnM1Call* c) {
     a.kcend = c->has_mask ? reinterpret_cast<int const*>(c->kcend) : nullptr; a.kcstart = c->has_mask ? reinterpret_cast<int const*>(c->kcstart) : nullptr;
     a.rowkc0 = c->has_mask ? reinterpret_cast<int const*>(c->rowkc0) : nullptr; a.rowkc1 = c->has_mask ? reinterpret_cast<int const*>(c->rowkc1) : nullptr;
     a.force_fix = 0;
-    for (int i = 0; i < 4; ++i) {                                // the torch host code's _tma_ok: unit d stride (by construction), other strides multiples of 8 elements, 16-byte aligned bases
+    for (int i = 0; i < 4; ++i) {
         XCHECK(a.sq[i] % 8 == 0 && a.sk[i] % 8 == 0 && a.sv[i] % 8 == 0, "q/k/v strides must be multiples of 8 elements (TMA)");
     }
     XCHECK((reinterpret_cast<uintptr_t>(a.q) | reinterpret_cast<uintptr_t>(a.k) | reinterpret_cast<uintptr_t>(a.v)) % 16 == 0, "q/k/v must be 16-byte aligned (TMA)");
-    if (!launch_m1x<Traits<0>>(a, stream)) return false;         // hot pass
-    if (!launch_m1x<Traits<1024>>(a, stream)) return false;      // SAFE pass over the fix list the hot pass wrote
+    if (!launch_m1x<Traits<0>>(a, stream)) return false;
+    // The fallback pass handles the entries that the main pass listed in `fix`.
+    if (!launch_m1x<Traits<1024>>(a, stream)) return false;
     if (c->has_mask) {
         uniform_rows_kernel<<<dim3(N, B * H), 128, 0, stream>>>(
             reinterpret_cast<__nv_bfloat16 const*>(c->v), a.sv[0], a.sv[1], a.sv[2], a.sv[3],

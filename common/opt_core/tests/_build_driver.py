@@ -1,5 +1,8 @@
-"""Build hooks the way pip's in-process hook runner calls them: a script, the kit directory (backend-path) first on sys.path,
-the hooks called from the kit directory. Usage: python _build_driver.py <kit dir> <wheel dir>."""
+"""Call a kit's build hooks the way pip's in-process hook runner does.
+
+Usage: python _build_driver.py <kit dir> <wheel dir>
+"""
+
 import os
 import sys
 

@@ -1,4 +1,5 @@
-"""opt_core.seq.hostenv: the core count witnesses agree with the OS, the pool rule is the stated expression, the override is recorded."""
+"""Tests for CPU core detection and thread pool sizing in hostenv."""
+
 import os
 
 from opt_core.seq import hostenv
@@ -32,8 +33,14 @@ def test_pool_rule_floor_margin_cap():
 def test_override_recorded_never_silent():
     r = hostenv.pool_size(margin=2, floor=2, override_env="KIT_WRITER_THREADS", environ={"KIT_WRITER_THREADS": "7"})
     assert r["threads"] == 7 and r["override"] is True and r["form"] == "KIT_WRITER_THREADS=7"
-    bad = hostenv.pool_size(margin=2, floor=2, override_env="KIT_WRITER_THREADS", environ={"KIT_WRITER_THREADS": "many"})
-    assert bad["override"] is False and "not an integer" in bad["override_error"] and bad["threads"] == hostenv.pool_size(margin=2, floor=2, environ={})["threads"]
+    bad = hostenv.pool_size(
+        margin=2, floor=2, override_env="KIT_WRITER_THREADS", environ={"KIT_WRITER_THREADS": "many"}
+    )
+    assert (
+        bad["override"] is False
+        and "not an integer" in bad["override_error"]
+        and bad["threads"] == hostenv.pool_size(margin=2, floor=2, environ={})["threads"]
+    )
     unset = hostenv.pool_size(margin=2, floor=2, override_env="KIT_WRITER_THREADS", environ={})
     assert unset["override"] is False and unset["override_error"] is None
 
@@ -51,7 +58,8 @@ def test_line_fields_feed_report_kv():
 
 def test_pool_size_has_no_default_margin_or_floor():
     import pytest
+
     with pytest.raises(TypeError):
-        hostenv.pool_size()                      # the kit passes its tested margin / floor; there is no default
+        hostenv.pool_size()
     with pytest.raises(TypeError):
-        hostenv.pool_size(2, 2)                  # keyword-only
+        hostenv.pool_size(2, 2)  # Arguments are keyword-only.

@@ -1,5 +1,5 @@
-"""opt_core.precision.policy reader when torch (>= 2.9) refuses the allow_tf32-style TF32 getters because the per-backend ``fp32_precision``
-setting was used in the process: the values come from ``fp32_precision``; the setters still set (no real torch needed)."""
+"""Test precision policy when torch rejects allow_tf32 getters after fp32_precision is set."""
+
 from __future__ import annotations
 
 import types
@@ -30,9 +30,12 @@ def _torch(mm="tf32", conv="ieee"):
 
     def refuse():
         raise RuntimeError("mixed allow_tf32 and fp32_precision APIs")
+
     t.get_float32_matmul_precision = refuse
-    t.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(matmul=_Refusing(mm)),
-                                       cudnn=_Refusing(conv, benchmark=False, deterministic=False, conv=types.SimpleNamespace(fp32_precision=conv)))
+    t.backends = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(matmul=_Refusing(mm)),
+        cudnn=_Refusing(conv, benchmark=False, deterministic=False, conv=types.SimpleNamespace(fp32_precision=conv)),
+    )
     t.are_deterministic_algorithms_enabled = lambda: False
     t.is_deterministic_algorithms_warn_only_enabled = lambda: False
     t.is_autocast_enabled = lambda device_type=None: False
@@ -45,7 +48,12 @@ def test_reader_falls_back_to_fp32_precision():
     assert (sig["matmul"], sig["matmul_tf32"], sig["cudnn_tf32"]) == ("high", True, False)
     sig = dict(policy.torch_reader(_torch("ieee", "tf32")))
     assert (sig["matmul"], sig["matmul_tf32"], sig["cudnn_tf32"]) == ("highest", False, True)
-    assert policy.live(_torch("tf32", "tf32")) == {"matmul": "high", "cudnn_tf32": True, "matmul_tf32": True, "cudnn_benchmark": False}
+    assert policy.live(_torch("tf32", "tf32")) == {
+        "matmul": "high",
+        "cudnn_tf32": True,
+        "matmul_tf32": True,
+        "cudnn_benchmark": False,
+    }
 
 
 def test_restore_sets_through_the_allow_tf32_setters():

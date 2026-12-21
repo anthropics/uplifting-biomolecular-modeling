@@ -1,7 +1,5 @@
-// tx_ptx.h — device-side PTX wrappers for the trimul_tx kernels (sm_90a): mbarrier, TMA bulk-tensor loads, ldmatrix/stmatrix,
-// wgmma (bf16 -> fp32, A from registers, B from a shared-memory descriptor), setmaxnreg, named barriers; plus the host-side
-// tensor-map encoder (driver entry point fetched at run time: no -lcuda).  No CUTLASS dependency.
-// mbarrier / TMA / tensor-map encoder wrappers in the style of the earlier hand-written sm_90 kernels in this code base.
+// Device-side PTX wrappers for the sm_90a trimul_tx kernels, and a host-side TMA tensor-map encoder
+// that needs no -lcuda.
 #pragma once
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -14,7 +12,6 @@ namespace tx {
 
 TX_DEVI uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
-// ---------------------------------------------------------------- ldmatrix / stmatrix / vector memory ------------------------------------------------
 TX_DEVI void ldsm_x4(uint32_t* r, uint32_t addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 }
@@ -35,9 +32,7 @@ TX_DEVI void stg128(void* p, uint4 v) {
   asm volatile("st.global.v4.b32 [%0], {%1,%2,%3,%4};\n" :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 TX_DEVI void stg32(void* p, uint32_t v) { asm volatile("st.global.b32 [%0], %1;\n" :: "l"(p), "r"(v) : "memory"); }
-TX_DEVI float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
-TX_DEVI float rcpf(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x)); return y; }
-// bf16x2 <-> f32 (low half = first / even element in memory order)
+// Low half is the first element in memory order.
 TX_DEVI uint32_t pack_bf16(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 TX_DEVI float bf16lo(uint32_t v) { return __uint_as_float(v << 16); }
 TX_DEVI uint32_t pack_f16(float lo, float hi) { uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;\n" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
@@ -45,7 +40,6 @@ TX_DEVI float f16lo(uint32_t v) { float f; asm("{\n .reg .f16 h;\n mov.b32 {h, _
 TX_DEVI float f16hi(uint32_t v) { float f; asm("{\n .reg .f16 h;\n mov.b32 {_, h}, %1;\n cvt.f32.f16 %0, h;\n}\n" : "=f"(f) : "r"(v)); return f; }
 TX_DEVI float bf16hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 
-// ---------------------------------------------------------------- mbarrier ----------------------------------------------------------------
 TX_DEVI void mbar_init(uint64_t* bar, uint32_t count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(smem_u32(bar)), "r"(count) : "memory");
 }
@@ -65,7 +59,6 @@ TX_DEVI bool mbar_try_wait(uint64_t* bar, uint32_t phase) {
 }
 TX_DEVI void mbar_wait(uint64_t* bar, uint32_t phase) { while (!mbar_try_wait(bar, phase)) { } }
 
-// ---------------------------------------------------------------- TMA loads ----------------------------------------------------------------
 TX_DEVI void tma_load_2d(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];\n"
                :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1) : "memory");
@@ -77,13 +70,12 @@ TX_DEVI void tma_load_3d(void* dst, const CUtensorMap* map, uint64_t* bar, int c
 TX_DEVI void tma_prefetch_desc(const CUtensorMap* map) { asm volatile("prefetch.tensormap [%0];\n" :: "l"(map) : "memory"); }
 
 
-// ---------------------------------------------------------------- clusters ----------------------------------------------------------------
 TX_DEVI uint32_t cluster_ctarank() { uint32_t r; asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r)); return r; }
 TX_DEVI void cluster_sync() {
   asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
   asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
 }
-// shared::cluster address of the same smem offset in CTA `rank` of this cluster
+// Map a shared-memory address to the same offset in cluster CTA `rank`.
 TX_DEVI uint32_t mapa_shared(uint32_t saddr, uint32_t rank) {
   uint32_t r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(r) : "r"(saddr), "r"(rank)); return r;
 }
@@ -93,21 +85,18 @@ TX_DEVI void mbar_arrive_cluster(uint32_t cluster_addr) {
 TX_DEVI void mbar_arrive_expect_tx_cluster(uint32_t cluster_addr, uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;\n" :: "r"(cluster_addr), "r"(bytes) : "memory");
 }
-// TMA 2D load multicast to every CTA in cta_mask (same smem offset and same mbarrier offset in each destination CTA)
+// Multicast a 2D TMA load to each CTA in `cta_mask`, at the same smem and mbarrier offsets.
 TX_DEVI void tma_load_2d_mc(void* dst, const CUtensorMap* map, uint64_t* bar, int c0, int c1, uint16_t cta_mask) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster [%0], [%1, {%3, %4}], [%2], %5;\n"
                :: "r"(smem_u32(dst)), "l"(map), "r"(smem_u32(bar)), "r"(c0), "r"(c1), "h"(cta_mask) : "memory");
 }
-// ---------------------------------------------------------------- warpgroup / registers ----------------------------------------------------------------
 template <int N> TX_DEVI void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N)); }
 template <int N> TX_DEVI void setmaxnreg_dec() { asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(N)); }
-// bar.sync is the .aligned barrier form: every thread of a warp must reach it convergently.  Lane-dependent branches right before a barrier (edge-tile
-// store predicates, ragged element stores, a guarded global load) can leave a warp diverged under independent thread scheduling, so reconverge first.
+// bar.sync needs a converged warp, so reconverge after lane-dependent branches.
 TX_DEVI void named_bar_sync(int id, int nthreads) { __syncwarp(); asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory"); }
 
-// ---------------------------------------------------------------- wgmma ----------------------------------------------------------------
-// Shared-memory matrix descriptor (PTX ISA, "matrix descriptor"): start address >> 4 in bits [0,14), leading-dim byte offset >> 4 in [16,30),
-// stride-dim byte offset >> 4 in [32,46), base offset [49,52) = 0, swizzle mode in [62,64): 0 none, 1 128B, 2 64B, 3 32B.
+// Build a wgmma shared-memory descriptor (PTX ISA, "matrix descriptor"). `layout` is the swizzle
+// mode: 0=none, 1=128B, 2=64B, 3=32B.
 TX_DEVI uint64_t smem_desc(uint32_t saddr, uint32_t lbo_bytes, uint32_t sbo_bytes, uint32_t layout) {
   uint64_t d = 0;
   d |= (uint64_t)((saddr >> 4) & 0x3fffu);
@@ -119,7 +108,8 @@ TX_DEVI uint64_t smem_desc(uint32_t saddr, uint32_t lbo_bytes, uint32_t sbo_byte
 TX_DEVI void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 TX_DEVI void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 template <int N> TX_DEVI void wgmma_wait() { asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory"); }
-// keep the compiler from moving accumulator / operand register uses across the asynchronous MMA (CUTLASS warpgroup_fence_operand)
+// These register fences keep the compiler from moving accumulator / operand register uses across
+// the asynchronous MMA (CUTLASS warpgroup_fence_operand).
 TX_DEVI void fence_reg(float& r) { asm volatile("" : "+f"(r) :: "memory"); }
 TX_DEVI void fence_reg(uint32_t& r) { asm volatile("" : "+r"(r) :: "memory"); }
 template <int N> TX_DEVI void fence_regs(float (&a)[N]) {
@@ -131,7 +121,7 @@ template <int N> TX_DEVI void fence_regs(uint32_t (&a)[N]) {
   for (int i = 0; i < N; ++i) fence_reg(a[i]);
 }
 
-// D[64x64 f32] = A[64x16 bf16, registers] * B[16x64 bf16 via smem desc, K-major (tnspB = 0)] + (scale_d ? D : 0)
+// D[64x64 f32] = A[64x16 bf16, registers] * B[16x64 bf16, smem desc, K-major] + (scale_d ? D : 0)
 TX_DEVI void wgmma_m64n64k16_rs(float (&d)[32], const uint32_t (&a)[4], uint64_t desc_b, int scale_d) {
   asm volatile(
     "{\n"
@@ -150,7 +140,7 @@ TX_DEVI void wgmma_m64n64k16_rs(float (&d)[32], const uint32_t (&a)[4], uint64_t
 }
 
 
-// same, with the descriptor given as (lo, hi) 32-bit halves plus an immediate byte offset added to the start address (offset >> 4 into lo)
+// Like wgmma_m64n64k16_rs, with the B descriptor as 32-bit halves plus a constant byte offset.
 template <int OFF_BYTES>
 TX_DEVI void wgmma_m64n64k16_rs_off(float (&d)[32], const uint32_t (&a)[4], uint32_t desc_lo, uint32_t desc_hi, int scale_d) {
   asm volatile(
@@ -175,7 +165,6 @@ TX_DEVI void wgmma_m64n64k16_rs_off(float (&d)[32], const uint32_t (&a)[4], uint
 
 }  // namespace tx
 
-// ---------------------------------------------------------------- host: tensor maps ----------------------------------------------------------------
 #include <stdexcept>
 #include <string>
 namespace tx {
@@ -192,7 +181,9 @@ inline EncodeTiledFn encode_fn() {
   }
   return fn;
 }
-// rank-R tiled map; dims/boxes fastest-first; strides in BYTES for dims 1..R-1 (dim 0 contiguous); OOB reads fill zeros
+// Encode a tiled TMA tensor map.
+//
+// Dimensions are listed innermost first, and `strides_bytes` omits the innermost one.
 inline CUtensorMap make_map(CUtensorMapDataType dt, int rank, void* base, const uint64_t* dims, const uint64_t* strides_bytes,
                            const uint32_t* box, CUtensorMapSwizzle swz, CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_L2_128B) {
   CUtensorMap m; cuuint32_t estr[5] = {1, 1, 1, 1, 1};

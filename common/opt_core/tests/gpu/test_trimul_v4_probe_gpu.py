@@ -1,12 +1,8 @@
-"""GPU tests of fpf_trimul_v4's warm numerics probe and its named lever states (run on a CUDA box with Triton:
-`python -m pytest common/opt_core/tests/gpu/test_trimul_v4_probe_gpu.py -q -s`; skipped by name elsewhere). Each test runs in a FRESH interpreter
-(the loader decides once per process):
-(1) the certified key of this box: the first served call of a shape class runs the probe ONCE — err vs fp64 at most 1.25 x (rms) / 2.5 x (max)
-    the bf16-autocast statement's — prints its line, records COUNTS['probe'], and the FIRST CALL line carries `cell=<row key>`;
-(2) a table without this capability's rows: the SAFE cell is ENGAGED and NAMED (`safe settings served (no_cell:<cc>|<mm>, …)`,
-    `cell=safe(uncertified <cc>|<mm>)`) and the probe passes on it;
-(3) a launch cell that cannot build: the SAFE cell serves by name; the SAFE cell unable to build too: `cell=none:<why>`, the lever off for the
-    process, `generic` raising `none:<why>` with .cannot_run — the caller's mode refuses by name (no stock route)."""
+"""GPU tests for the fpf_trimul_v4 numerics probe and its fallback to safe kernel settings.
+
+Each test runs in a fresh interpreter because the kernel config is chosen once per process.
+"""
+
 import json
 import os
 import subprocess
@@ -24,7 +20,8 @@ except ImportError:
     pytest.skip("needs Triton", allow_module_level=True)
 
 CORE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PRELUDE = textwrap.dedent("""
+PRELUDE = textwrap.dedent(
+    """
     import json, os, sys, torch
     sys.path.insert(0, %r)
     from opt_core.kernels.fpf_trimul_v4 import generic as G, cells as CELLS, table as T, kernels as K
@@ -39,12 +36,20 @@ PRELUDE = textwrap.dedent("""
         raw = {k: v.to(dev) for k, v in raw.items()}
         z = r(N, N, C).to(dev, torch.float32 if f32 else torch.bfloat16)
         return G.trimul(z, None, direction="outgoing", weights=G.pack_weights(**raw))
-""" % CORE)
+"""
+    % CORE
+)
 
 
 def _run(body, env=None):
     code = PRELUDE + textwrap.dedent(body)
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=900, env={**os.environ, **(env or {})})
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        env={**os.environ, "OPT_CORE_VERDICT_DIR": "0", **(env or {})},
+    )
     assert out.returncode == 0, out.stderr[-4000:]
     return json.loads(out.stdout.strip().splitlines()[-1]), out.stderr
 
@@ -56,40 +61,65 @@ def test_certified_key_probe_passes_once_and_first_call_names_the_cell():
         print(json.dumps({"probe": G.COUNTS["probe"], "served": G.COUNTS["generic_served"], "unsupported": G.COUNTS["unsupported"], "key": info["key"],
                           "served_by": info["served_by"], "word": CELLS.cell_word(out.device), "finite": bool(torch.isfinite(out.float()).all())}))
     """)
-    assert res["served"] == 4 and res["unsupported"] == {} and res["finite"] and res["served_by"] in ("core", "kit-table")
+    assert (
+        res["served"] == 4 and res["unsupported"] == {} and res["finite"] and res["served_by"] in ("core", "kit-table")
+    )
     probes = {k: v for k, v in res["probe"].items() if k != "deferred"}
-    assert len(probes) == 3, probes                                                  # (128,128,nobias,bf16), (128,128,bias,bf16), (256,256,nobias,bf16): once each
+    assert len(probes) == 3, probes  # One probe per distinct (C, D, has_bias, dtype) configuration.
     for k, v in probes.items():
         assert v["ok"] and v["ratio_rms"] <= 1.25 and v["ratio_max"] <= 2.5, (k, v)
     assert res["word"] == "cell=%s" % res["key"] + ("" if res["served_by"] == "core" else ":" + res["served_by"])
-    assert err.count("[fpf_trimul_v4.generic] warm probe (") == 3 and err.count("-> served") == 3
-    assert "FIRST CALL served:" in err and res["word"] in err and err.count("[fpf_trimul_v4] cell on cuda") == 1
+    assert (
+        err.count("[fpf_trimul_v4.generic] warm probe (") == 3 and err.count("): served") + err.count("), enabled") == 3
+    )
+    assert (
+        "FIRST CALL:" in err and res["word"] in err and err.count("[fpf_trimul_v4] kernel configuration for cuda") == 1
+    )
 
 
 def test_a_capability_without_rows_engages_the_safe_cell_by_name(tmp_path):
     cc = "%d.%d" % torch.cuda.get_device_capability(0)
     from opt_core.kernels.fpf_trimul_v4 import table as T
     from opt_core.kernels import safe_settings as SAFE
+
     if SAFE.safe_row("pair_fused:trimul", cc) is None:
-        pytest.skip("no SAFE cell for cc %s: that capability is refused by name (no-cell), covered by the CPU tests" % cc)
+        pytest.skip(
+            "no SAFE configuration for cc %s: this capability is not supported (no-cell) and is "
+            "covered by the CPU tests" % cc
+        )
     table = {k: v for k, v in T.load_table().items() if not k.startswith(cc + "|")}
-    p = tmp_path / "table.json"; p.write_text(json.dumps(table))
-    res, err = _run("""
+    p = tmp_path / "table.json"
+    p.write_text(json.dumps(table))
+    res, err = _run(
+        """
         CELLS.TABLE_PATH = %r
         out = call()
         info = list(CELLS.INFO.values())[0]
         print(json.dumps({"probe": G.COUNTS["probe"], "served": G.COUNTS["generic_served"], "word": CELLS.cell_word(out.device), "net": CELLS.NET.word(),
                           "served_by": info["served_by"], "finite": bool(torch.isfinite(out.float()).all())}))
-    """ % str(p))
+    """
+        % str(p)
+    )
     mm = res["net"].split("|")[-1]
-    assert res["served"] == 1 and res["served_by"] == "safe" and res["net"] == "safe:no_cell:%s|%s" % (cc, mm) and res["word"] == "cell=safe(uncertified %s|%s)" % (cc, mm)
+    assert (
+        res["served"] == 1
+        and res["served_by"] == "safe"
+        and res["net"] == "safe:no_cell:%s|%s" % (cc, mm)
+        and res["word"] == "cell=safe(uncertified %s|%s)" % (cc, mm)
+    )
     assert all(v["ok"] for k, v in res["probe"].items() if k != "deferred") and res["finite"]
-    assert err.count("[opt_core/pair_fused:trimul] safe settings served (no_cell:%s|%s, cc %s, triton %s)" % (cc, mm, cc, mm)) == 1
+    assert (
+        err.count(
+            "[opt_core/pair_fused:trimul] falling back to safe settings (no_cell:%s|%s, cc %s, triton %s)"
+            % (cc, mm, cc, mm)
+        )
+        == 1
+    )
 
 
 def test_a_cell_that_cannot_build_serves_safe_then_the_lever_goes_off_by_name():
     res, err = _run("""
-        UNBUILDABLE = {"BM": 1024, "BN": 512, "num_warps": 64, "num_stages": 9}          # no GPU has the registers / shared memory / threads for this tile: a triton BUILD failure
+        UNBUILDABLE = {"BM": 1024, "BN": 512, "num_warps": 64, "num_stages": 9}  # Too large to build on any GPU.
         CELLS._CFG_OVERRIDE = None
         orig = T.load_table()
         bad = dict(orig); cc = "%d.%d" % torch.cuda.get_device_capability(0)
@@ -98,9 +128,9 @@ def test_a_cell_that_cannot_build_serves_safe_then_the_lever_goes_off_by_name():
                 bad[k] = dict(orig[k], k1=dict(UNBUILDABLE), k3=dict(UNBUILDABLE), overrides={})
         import tempfile
         p = os.path.join(tempfile.mkdtemp(), "table.json"); open(p, "w").write(json.dumps(bad)); CELLS.TABLE_PATH = p
-        out = call()                                                                     # the tuned cell fails to build -> the SAFE cell serves, named
+        out = call()  # The tuned config fails to build, so the safe one is used.
         rec = {"after_build_failure": {"word": CELLS.cell_word(out.device), "net": CELLS.NET.word(), "served": G.COUNTS["generic_served"], "finite": bool(torch.isfinite(out.float()).all())}}
-        CELLS.safe_cfg = lambda cc: {"k1": dict(UNBUILDABLE), "k3": dict(UNBUILDABLE), "overrides": {}}   # now the SAFE cell cannot build either (a fresh shape class forces a build)
+        CELLS.safe_cfg = lambda cc: {"k1": dict(UNBUILDABLE), "k3": dict(UNBUILDABLE), "overrides": {}}  # Make the safe config fail to build too.
         CELLS._CELL_CACHE.clear(); CELLS.NET.reset(); G._PROBES.clear()
         try:
             call(C=256, D=256)
@@ -110,8 +140,20 @@ def test_a_cell_that_cannot_build_serves_safe_then_the_lever_goes_off_by_name():
         print(json.dumps(rec))
     """)
     a = res["after_build_failure"]
-    assert a["served"] == 1 and a["finite"] and a["net"].startswith("safe:build_failed:") and a["word"] == "cell=safe(%s)" % a["net"][len("safe:"):]
-    assert err.count("[opt_core/pair_fused:trimul] safe settings served (build_failed:") == 2, err[-3000:]   # once per net engagement: scenario 1, and scenario 2 (net reset) before its SAFE cell fails too
+    assert (
+        a["served"] == 1
+        and a["finite"]
+        and a["net"].startswith("safe:build_failed:")
+        and a["word"] == "cell=safe(%s)" % a["net"][len("safe:") :]
+    )
+    # Expect one fallback message from each of the two calls.
+    assert err.count("[opt_core/pair_fused:trimul] falling back to safe settings (build_failed:") == 2, err[-3000:]
     b = res["lever_off"]
-    assert b != "NOT RAISED" and b["reason"] == "none" and b["cannot_run"] and b["off_word"].startswith("none:") and b["word"] == "cell=" + b["off_word"]
+    assert (
+        b != "NOT RAISED"
+        and b["reason"] == "none"
+        and b["cannot_run"]
+        and b["off_word"].startswith("none:")
+        and b["word"] == "cell=" + b["off_word"]
+    )
     assert b["supported"] == [False, b["off_word"]] and err.count("[fpf_trimul_v4] cell=none: ") == 1, err[-3000:]

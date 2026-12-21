@@ -1,5 +1,5 @@
-"""opt_core.seq.numerics: the environment half without torch; the torch half (a façade over opt_core.precision.policy) against a
-stand-in torch module (no GPU, no real torch)."""
+"""Tests for opt_core.seq.numerics against a fake torch module, without a GPU."""
+
 import sys
 import types
 
@@ -11,7 +11,7 @@ from opt_core.seq import numerics
 
 
 class _Matmul:
-    """cuda.matmul stand-in: ``allow_tf32`` coupled to the process matmul precision word, as in torch."""
+    """Fake `cuda.matmul` whose `allow_tf32` tracks the float32 matmul precision, as in torch."""
 
     def __init__(self, state):
         object.__setattr__(self, "_s", state)
@@ -53,10 +53,20 @@ class _Cudnn:
         return types.SimpleNamespace(fp32_precision="tf32" if self._s["cudnn_tf32"] else "ieee")
 
 
-def fake_torch(*, precision="highest", cudnn_tf32=True, cuda_available=False, cuda_initialised=False, refuse_old_api=False):
-    """A stand-in exposing exactly the surface policy/recipe read and set (no GPU, no real torch)."""
-    s = {"precision": precision, "fp32_precision_mm": "ieee" if precision == "highest" else "tf32", "cudnn_tf32": cudnn_tf32,
-         "refuse_old_api": refuse_old_api, "det": False, "warn_only": False, "seed": None, "seed_all": None}
+def fake_torch(
+    *, precision="highest", cudnn_tf32=True, cuda_available=False, cuda_initialised=False, refuse_old_api=False
+):
+    """Return a fake torch module for the precision and determinism settings."""
+    s = {
+        "precision": precision,
+        "fp32_precision_mm": "ieee" if precision == "highest" else "tf32",
+        "cudnn_tf32": cudnn_tf32,
+        "refuse_old_api": refuse_old_api,
+        "det": False,
+        "warn_only": False,
+        "seed": None,
+        "seed_all": None,
+    }
     t = types.ModuleType("torch")
     t._state = s
     t.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(matmul=_Matmul(s)), cudnn=_Cudnn(s))
@@ -69,6 +79,7 @@ def fake_torch(*, precision="highest", cudnn_tf32=True, cuda_available=False, cu
     def set_precision(p):
         s["precision"] = p
         s["fp32_precision_mm"] = "ieee" if p == "highest" else "tf32"
+
     t.get_float32_matmul_precision = get_precision
     t.set_float32_matmul_precision = set_precision
     t.are_deterministic_algorithms_enabled = lambda: s["det"]
@@ -77,17 +88,22 @@ def fake_torch(*, precision="highest", cudnn_tf32=True, cuda_available=False, cu
     def use_det(mode, warn_only=False):
         s["det"] = bool(mode)
         s["warn_only"] = bool(warn_only)
+
     t.use_deterministic_algorithms = use_det
     t.is_autocast_enabled = lambda device_type=None: False
     t.get_autocast_dtype = lambda device_type: "torch.float16"
 
     def manual_seed(v):
         s["seed"] = v
+
     t.manual_seed = manual_seed
 
     def seed_all(v):
         s["seed_all"] = v
-    t.cuda = types.SimpleNamespace(is_available=lambda: cuda_available, is_initialized=lambda: cuda_initialised, manual_seed_all=seed_all)
+
+    t.cuda = types.SimpleNamespace(
+        is_available=lambda: cuda_available, is_initialized=lambda: cuda_initialised, manual_seed_all=seed_all
+    )
     return t
 
 
@@ -99,6 +115,7 @@ def torch_in_modules():
         t = fake_torch(**kw)
         sys.modules["torch"] = t
         return t
+
     yield install
     if saved is None:
         sys.modules.pop("torch", None)
@@ -115,11 +132,18 @@ def test_override_env_presence_any_value():
 
 def test_refusal_sentence_and_gate():
     s = numerics.tf32_override_refusal(["NVIDIA_TF32_OVERRIDE"])
-    assert s.startswith("TF32 override variables set in the environment ['NVIDIA_TF32_OVERRIDE']: refused") and s.endswith("unset them")
+    assert s.startswith(
+        "TF32 override variables are set in the environment ['NVIDIA_TF32_OVERRIDE'], which is "
+        "not supported in this mode"
+    ) and s.endswith("Unset them")
     g = numerics.tf32_override_gate({})
     assert isinstance(g, Gate) and g.ok and g.name == "tf32_override_env"
     g = numerics.tf32_override_gate({"TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "0"}, name="env")
-    assert not g.ok and g.name == "env" and g.reason == numerics.tf32_override_refusal(["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"])
+    assert (
+        not g.ok
+        and g.name == "env"
+        and g.reason == numerics.tf32_override_refusal(["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"])
+    )
     assert g.details["hits"] == ["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"]
 
 
@@ -135,14 +159,20 @@ def test_env_half_does_not_import_torch():
 
 
 def test_classify_words_in_order():
-    prod = dict(matmul_allow_tf32=False, cudnn_allow_tf32=True, cudnn_benchmark=False, cudnn_deterministic=False,
-                deterministic_algorithms=False, float32_matmul_precision="highest")
+    prod = dict(
+        matmul_allow_tf32=False,
+        cudnn_allow_tf32=True,
+        cudnn_benchmark=False,
+        cudnn_deterministic=False,
+        deterministic_algorithms=False,
+        float32_matmul_precision="highest",
+    )
     assert numerics.classify(prod) == "prod"
-    assert numerics.classify(dict(prod, deterministic_algorithms=True, matmul_allow_tf32=True)) == "det"          # det wins
+    assert numerics.classify(dict(prod, deterministic_algorithms=True, matmul_allow_tf32=True)) == "det"
     assert numerics.classify(dict(prod, cudnn_deterministic=True)) == "det"
-    assert numerics.classify(dict(prod, matmul_allow_tf32=True, cudnn_benchmark=True)) == "tf32-matmul"           # before timing run
+    assert numerics.classify(dict(prod, matmul_allow_tf32=True, cudnn_benchmark=True)) == "tf32-matmul"
     assert numerics.classify(dict(prod, float32_matmul_precision="high")) == "tf32-matmul"
-    assert numerics.classify(dict(prod, cudnn_benchmark=True, cudnn_allow_tf32=False)) == "prod+benchmark"          # before fp32-conv
+    assert numerics.classify(dict(prod, cudnn_benchmark=True, cudnn_allow_tf32=False)) == "prod+benchmark"
     assert numerics.classify(dict(prod, cudnn_allow_tf32=False)) == "fp32-conv"
     assert set(numerics.CLASSES) == {"det", "tf32-matmul", "prod+benchmark", "fp32-conv", "prod"}
     assert numerics.line_fields(prod) == {"numerics": "prod"} and numerics.line_fields(None) == {"numerics": "unread"}
@@ -150,12 +180,13 @@ def test_classify_words_in_order():
 
 def test_readback_is_the_policy_signature_projected(torch_in_modules):
     from opt_core.precision import policy
+
     t = torch_in_modules(precision="high", cudnn_tf32=True)
     t.backends.cudnn.benchmark = True
     rb = numerics.readback({"CUBLAS_WORKSPACE_CONFIG": ":4096:8"})
     assert tuple(rb) == numerics.READBACK_KEYS
     sig = dict(policy.numerics_signature(t))
-    for field, key in numerics.SIGNATURE_TO_READBACK.items():                     # one producer: every shared fact equals policy's
+    for field, key in numerics.SIGNATURE_TO_READBACK.items():
         assert rb[key] == (str(sig[field]) if key == "float32_matmul_precision" else bool(sig[field]))
     assert rb["matmul_allow_tf32"] is True and rb["cudnn_benchmark"] is True and rb["cudnn_deterministic"] is False
     assert rb["float32_matmul_precision"] == "high" and rb["autocast_gpu_dtype"] == "torch.float16"
@@ -168,19 +199,31 @@ def test_scoped_tf32_sets_only_the_named_switches_and_restores_on_every_exit(tor
     t = torch_in_modules(precision="highest", cudnn_tf32=False)
     with numerics.scoped_tf32(matmul=True, cudnn=True) as found:
         assert found == {"matmul_allow_tf32": False, "cudnn_allow_tf32": False}
-        assert t.backends.cuda.matmul.allow_tf32 is True and t.backends.cudnn.allow_tf32 is True and t.get_float32_matmul_precision() == "high"
-    assert t.backends.cuda.matmul.allow_tf32 is False and t.backends.cudnn.allow_tf32 is False and t.get_float32_matmul_precision() == "highest"
-    with numerics.scoped_tf32(matmul=True) as found:                            # cudnn unnamed: never written
-        assert found == {"matmul_allow_tf32": False} and t.backends.cuda.matmul.allow_tf32 is True and t.backends.cudnn.allow_tf32 is False
+        assert (
+            t.backends.cuda.matmul.allow_tf32 is True
+            and t.backends.cudnn.allow_tf32 is True
+            and t.get_float32_matmul_precision() == "high"
+        )
+    assert (
+        t.backends.cuda.matmul.allow_tf32 is False
+        and t.backends.cudnn.allow_tf32 is False
+        and t.get_float32_matmul_precision() == "highest"
+    )
+    with numerics.scoped_tf32(matmul=True) as found:
+        assert (
+            found == {"matmul_allow_tf32": False}
+            and t.backends.cuda.matmul.allow_tf32 is True
+            and t.backends.cudnn.allow_tf32 is False
+        )
     assert t.backends.cuda.matmul.allow_tf32 is False
-    with numerics.scoped_tf32() as found:                                       # nothing named: nothing touched
+    with numerics.scoped_tf32() as found:
         assert found == {}
     with pytest.raises(KeyError):
         with numerics.scoped_tf32(matmul=True, cudnn=False):
             assert t.backends.cuda.matmul.allow_tf32 is True and t.backends.cudnn.allow_tf32 is False
             raise KeyError("inside")
     assert t.backends.cuda.matmul.allow_tf32 is False and t.backends.cudnn.allow_tf32 is False
-    t.set_float32_matmul_precision("medium")                                    # a coarser precision found is put back as found
+    t.set_float32_matmul_precision("medium")  # Check that a prior `medium` precision is restored on exit.
     with numerics.scoped_tf32(matmul=True):
         assert t.get_float32_matmul_precision() == "high"
     assert t.get_float32_matmul_precision() == "medium"
@@ -200,7 +243,7 @@ def test_assert_unchanged_names_what_moved():
 
 def test_torch_unavailable_is_the_precision_refusal(monkeypatch):
     assert numerics.TorchUnavailable is FrameworkMissing
-    monkeypatch.setitem(sys.modules, "torch", None)          # an import of torch now raises ImportError
+    monkeypatch.setitem(sys.modules, "torch", None)  # Make `import torch` raise ImportError.
     with pytest.raises(numerics.TorchUnavailable) as e:
         numerics.readback()
     assert e.value.record()["event"] == "framework_missing"

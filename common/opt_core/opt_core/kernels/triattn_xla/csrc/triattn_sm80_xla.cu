@@ -1,9 +1,7 @@
-// libtriattn_sm80_xla.so: the sm_80 triangle-attention forward of kernels/triattn/triattn_native (package generation 11, kernel directory
-// cuda_80: csrc/triattn_sm80.cuh device code, csrc/launch_sm80.cuh launch template, csrc/inst_sm80.h + inst_d16/32/64.cu instantiations --
-// all compiled UNMODIFIED; their digests are recorded beside the binary) behind a plain C entry point (triattn_sm80_abi.h) for the
-// XLA-FFI launcher.  This file restates the host side of the package's torch binding (csrc/sm80_binding.cu: stage_bias, stage_mask, fwd)
-// over raw device pointers, caller-provided scratch buffers and the caller's stream: no torch, no allocation, no module state (the fix
-// buffer and the mask census the binding keeps per device are per-call scratch here; their census fields are therefore per call).
+// C entry point for the sm_80 triangle-attention forward kernel, for the XLA FFI launcher.
+//
+// Works on raw device pointers, caller-provided scratch buffers and the caller's stream, and
+// allocates no memory. The host logic mirrors the torch binding in sm80_binding.cu.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,15 +10,14 @@
 #include <cstring>
 #include <algorithm>
 
-#include "launch_sm80.cuh"          // carried: kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_80/csrc/ (includes triattn_sm80.cuh)
+#include "launch_sm80.cuh"
 #include "inst_sm80.h"
 #include "triattn_sm80_abi.h"
 
 #define TXLA_EXPORT __attribute__((visibility("default")))
 
-// A GCC >= 13 host compiler may import std::ios_base_library_init (GLIBCXX_3.4.32) / std::__throw_bad_array_new_length (GLIBCXX_3.4.29)
-// from libstdc++ at -O3; both are defined here (internal: the version script exports only the C entry points) so the library asks libstdc++
-// for nothing newer than the launcher beside it does (GLIBCXX_3.4.21).
+// GCC 13 and later may import these libstdc++ symbols at -O3. Defining them here avoids requiring
+// anything newer than GLIBCXX_3.4.21.
 #include <ios>
 #include <cstdlib>
 namespace std {
@@ -56,8 +53,9 @@ int fail(TriattnSm80Call* c, int rc, const char* what, cudaError_t e = cudaSucce
   return rc;
 }
 
-// == sm80_binding.cu stage_bias: bias4 [B,H,S,S] (contiguous here) fp32 | bf16 -> fp32 [B,H,S128,S64] = bias / scale in accumulator-fragment order,
-// -inf on keys >= S and on keys no row attends (keyany or none).
+// Stage bias [B,H,S,S] as fp32 bias / scale, padded to [B,H,S128,S64] in fragment order.
+//
+// Keys >= S and keys masked in every row get -inf.
 cudaError_t stage_bias(const TriattnSm80Call* c, const uint8_t* keyany, cudaStream_t st) {
   const int B = c->B, H = c->H, S = c->S, S64 = (S + 63) / 64 * 64, S128 = (S + 127) / 128 * 128;
   const long long n = (long long)B * H * S128 * S64;
@@ -73,8 +71,7 @@ cudaError_t stage_bias(const TriattnSm80Call* c, const uint8_t* keyany, cudaStre
   return cudaGetLastError();
 }
 
-// == sm80_binding.cu stage_mask: mask [B,N,S] uint8 (contiguous) -> keyany [B,S64] uint8, rows [B*N,4] int32, maskw [B*N*nkt*2] int32;
-// census int32[4] and rgflag int32[B*YG] are zeroed here (per call).
+// Pack the uint8 mask [B,N,S] into per-key, per-row and bitmask buffers.
 cudaError_t stage_mask(const TriattnSm80Call* c, int R, cudaStream_t st) {
   const int B = c->B, N = c->N, S = c->S, S64 = (S + 63) / 64 * 64, nkt = (S + BN - 1) / BN;
   const int YG = (N + R - 1) / R;
@@ -109,7 +106,6 @@ int fwd_impl(TriattnSm80Call* c) {
   }
   if ((reinterpret_cast<uintptr_t>(c->q) | reinterpret_cast<uintptr_t>(c->k) | reinterpret_cast<uintptr_t>(c->v)) % 16) return fail(c, 4, "q/k/v must be 16-byte aligned");
   cudaStream_t st = reinterpret_cast<cudaStream_t>(c->stream);
-  // geometry (== sm80_binding.cu fwd): small-S tiles when S <= small_max, or S <= small_max_rows for densely strided rows
   const bool dense_rows = c->sq[3] <= 512 && c->sk[3] <= 512 && c->sv[3] <= 512;
   const bool small = (in.small_max > 0 && S <= in.small_max) || (dense_rows && in.small_max_rows > 0 && S <= in.small_max_rows);
   const GeoInfo& g = small ? in.small : in.big;
@@ -117,7 +113,7 @@ int fwd_impl(TriattnSm80Call* c) {
   const long long nct = cta_tiles(g, B, N, H, S);
   if (c->fix_elems < FIX_LIST + 3 * nct) { std::snprintf(c->err, sizeof(c->err), "fix buffer: %lld int32 < %lld needed", (long long)c->fix_elems, (long long)(FIX_LIST + 3 * nct)); return 4; }
   cudaError_t e;
-  if ((e = cudaMemsetAsync(c->fix, 0, FIX_LIST * sizeof(int), st)) != cudaSuccess) return fail(c, 5, "memset(fix header)", e);   // per-call census (the binding keeps it per device)
+  if ((e = cudaMemsetAsync(c->fix, 0, FIX_LIST * sizeof(int), st)) != cudaSuccess) return fail(c, 5, "memset(fix header)", e);
   const uint8_t* keyany = nullptr;
   if (c->has_mask) {
     if ((e = stage_mask(c, g.R, st)) != cudaSuccess) return fail(c, 5, "stage_mask", e);
@@ -135,7 +131,7 @@ int fwd_impl(TriattnSm80Call* c) {
   a.lse = c->want_lse ? reinterpret_cast<float*>(c->lse) : nullptr;
   a.fix = reinterpret_cast<int*>(c->fix);
   a.B = B; a.N = N; a.H = H; a.S_q = S; a.S_kv = S;
-  a.qb = 0;                                                        // default q-tile block of the CTA order
+  a.qb = 0;
   a.c1 = (float)((double)c->scale * 1.4426950408889634);
   a.dbg = 0;
   const int variant = c->want_lse ? 2 : (c->has_mask ? 1 : 0);

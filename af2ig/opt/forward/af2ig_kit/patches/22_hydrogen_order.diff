@@ -1,0 +1,40 @@
+# Patch: 22_hydrogen_order.diff
+# Hydrogens are kept where they give the residues' order.
+# Licence: MIT, same as upstream dl_binder_design
+#
+--- a/af2_initial_guess/predict_pdb.py
++++ b/af2_initial_guess/predict_pdb.py
+@@ -217,10 +217,16 @@
+         yield from residue
+ 
+ 
++@functools.lru_cache(None)
++def warn_once(text):
++    print(f"WARNING: {text}", file=sys.stderr)
++
++
+ def atom_records(fn):
+     """Yield (residue key, line) for ATOM records and modified residues within chains."""
+     joined = lambda a, b: a and b and a[-1][21] == b[0][21] and int(b[0][22:26]) - int(a[-1][22:26]) in (0, 1)
+     apart = lambda a, b: sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) > 2 ** 2
++    jumps = lambda lines: sum(a[0] != b[0] or int(b[1:]) - int(a[1:]) != 1 for a, b in itertools.pairwise(dict.fromkeys(l[21:26] for l in lines if l[22:26].strip(' -').isdigit())))
+     with open(fn) as fh:
+         models = fh.read().split("\nEND")
+     for model in ["\n".join(models)] if are_target_copies(models) else models:
+@@ -244,9 +250,13 @@
+         if chains and chains[0] in chains[1:]:
+             raise Exception(f"{fn}: the binder's chain ID ({chains[0]}) appears again after another chain. Keep the binder's residues together, and use different IDs for the other chains")
+         atoms, uses = collections.defaultdict(dict), collections.Counter()
+-        # Skip hydrogens, which may be out of order. If any line has an insertion code, keep them,
+-        # since they can give the true order.
+-        for l in lines if any(l[26:27].strip() for l in lines) else (l for l in lines if l[12:16].lstrip(' 123')[:1] != 'H'):
++        # Skip hydrogens, which may be out of order. Keep them if any line has an insertion code, or if
++        # the residue numbers jump much less with them, since they can then give the true order.
++        heavy = [l for l in lines if l[12:16].lstrip(' 123')[:1] != 'H']
++        coded = any(l[26:27].strip() for l in lines)
++        if displaced := not coded and 0 < len(heavy) < len(lines) and heavy[0][21] == lines[0][21] and (n := jumps(heavy)) > 2 and n - jumps(lines) >= 2:
++            warn_once(f"the heavy atoms in {fn} seem out of order, so residues follow the hydrogens' order. Check the predicted sequence.")
++        for l in lines if coded or displaced else heavy:
+             key, name = (l[21], l[22:27]), l[12:16].strip()
+             # Start a new residue when a residue number is reused.
+             if name in ('N', 'CA') and atoms[key].keys() >= {'N', 'CA', 'C'} and apart(l, atoms[key][name]):

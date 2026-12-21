@@ -1,52 +1,31 @@
-"""Lever `ln` — every `common_modules.LayerNorm` call of the design model (AlphaFold-Multimer's LayerNorm over the channel axis: 8 pair-sized
-and 3 MSA-sized calls per Evoformer block, the extra-MSA and template stacks, recycling norms, structure module, heads) served by ONE Pallas/Triton
-row kernel forward and ONE backward (activation gradient d_x only — the design step differentiates w.r.t. the sequence, never the weights;
-d_scale / d_offset are plain-JAX reductions that XLA dead-code-eliminates when nobody asks for them, and are right when somebody does).
+"""Pallas kernels for common_modules.LayerNorm in ColabDesign's AlphaFold.
 
-Why: XLA lowers each LayerNorm of a [N, N, C] pair activation as a row-statistics kernel (an `input_transpose_fusion` / `input_reduce_fusion`
-computing mean and rsqrt(var+eps) per row, ~190 us at N=500 for a 64 MB read = ~1/7 of an H100's bandwidth, measured) plus the normalisation
-folded into a consumer fusion; the backward is two more row reductions of the same class. This kernel reads the rows once, keeps the statistics in
-registers and writes the normalised rows once (fwd), and reads x, dy once / writes dx once (bwd): the op at HBM bandwidth.
+The backward kernel computes only the input gradient. Scale and offset gradients use plain JAX.
+Results are close to haiku's but not bit-identical. Unsupported calls fall back to upstream.
 
-Math (haiku LayerNorm, f32 statistics; bf16 in -> f32 math -> bf16 out exactly as common_modules.LayerNorm casts; EACH INSTANCE's eps, axis, param_axis,
-scale/offset creation and use_fast_variance are read and honoured — the fused multimer TriangleMultiplication's LNs (modules._layer_norm) use
-use_fast_variance=True, var = E[x^2]-E[x]^2, everything else the default var = E[(x-mu)^2]; the kernel carries the form as a static flag):
-    fwd:  mu = mean(x); var = <form>; inv = scale*rsqrt(var+eps); y = inv*(x-mu) + offset       (haiku's operation order)
-    bwd:  xhat = (x-mu)*r; g = dy*scale; dx = r*(g - mean(g) - xhat*mean(g*xhat))          (row-local; mu, r recomputed from x in the bwd kernel)
-          d_scale = sum_rows(dy*xhat); d_offset = sum_rows(dy)                                (plain JAX; DCE'd in the design step)
-Numerics: same formula, f32 statistics, different reduction order/rounding than XLA's fusions -> NOT bitwise: numerics class `precision` (different
-kernel and reduction order, same formula), tier `fast`. No matrix products: `precision=none` on the LEVER line.
-
-Served: x.ndim >= 2, LayerNorm axis == the last axis (every call in the model), C = x.shape[-1] a power of two in [32, 1024], dtype bf16 or f32,
-GPU backend. Anything else runs the stock method BY NAME, counted `fallback_by=<reason>` (expected in this model: `channels_not_pow2` — the
-384-channel single-representation norms of the structure module / heads, [N, 384]-sized, negligible).
-
-Install: `install()` rebinds `colabdesign.af.alphafold.model.common_modules.LayerNorm` to a same-name subclass (marker MARKER; every call site in the
-model looks the class up on the module object at call time) before the model is traced; the LEVER line prints once at exit:
-    [colabdesign-opt] LEVER name=ln state=on impl=ln_pallas@kit origin=kit precision=none numerics=precision served=<n> fallback=<n> fallback_by=<reason:n,..> shapes=<CxDTYPE:n,...>
-(`lever_line()` renders it — the by-name fallbacks are a printed census, never silent; the kit's exit multiplexer prints it once at exit.)
+The math follows haiku LayerNorm, and the forward pass uses haiku's operation order.
 """
 from __future__ import annotations
 
 import collections
 import functools
 
-try:                                                    # the stack; on a host without jax the module stays importable (registry protocol, dry run) and install() refuses by name
+try:
     import jax
     import jax.numpy as jnp
-except Exception:                                       # pragma: no cover - exercised on the stand-in stack (ImportError; AttributeError when a real haiku meets a stand-in jax)
+except Exception:  # pragma: no cover
     jax = jnp = None
 try:
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import triton as plgpu
-except Exception:                                       # noqa: BLE001 - no jax, or a jax without the Pallas/Triton lowering
+except Exception:  # noqa: BLE001
     pl = plgpu = None
 
 NAME = "ln"
 IMPL = "ln_pallas@kit"
 MARKER = "_colabdesign_opt_layers_ln"
-NUMERICS = "precision"              # KIT's registry words are exact|precision|approx: a different kernel and reduction order for the same formula (rounding-level deviations, dx relerr ~1e-5 vs haiku in f32), never bitwise
-EXPECTED_FALLBACKS = ("channels_not_pow2",)   # the ONLY fallback word expected in this model (the 384-channel single-representation norms); any other word must fail KIT's evidence classification
+NUMERICS = "precision"
+EXPECTED_FALLBACKS = ("channels_not_pow2",)
 PRECISION = "none"
 MIN_C, MAX_C = 32, 1024
 
@@ -76,13 +55,12 @@ def _store(ref, idx, val, mask=None):
 
 
 def _tile(C: int):
-    """rows per program and warps for a C-wide row: ~8K elements per program."""
+    """Return (rows per program, num_warps) for C channels."""
     bm = max(8, min(128, 8192 // C))
     nw = 4 if bm * C <= 8192 else 8
     return bm, nw
 
 
-# ─────────────────────────────────────────── kernels ───────────────────────────────────────────
 def _fwd_kernel(x_ref, s_ref, b_ref, y_ref, *, eps: float, bm: int, C: int, M: int, fast_var: bool):
     i = pl.program_id(0)
     rows = i * bm + jnp.arange(bm)
@@ -91,14 +69,14 @@ def _fwd_kernel(x_ref, s_ref, b_ref, y_ref, *, eps: float, bm: int, C: int, M: i
     x = _load(x_ref, idx, mask=rmask, other=0.0).astype(jnp.float32)
     mu = jnp.sum(x, axis=1, keepdims=True) * (1.0 / C)
     xc = x - mu
-    if fast_var:                                                      # haiku use_fast_variance=True: var = E[x^2] - E[x]^2
+    if fast_var:  # haiku use_fast_variance: E[x^2] - E[x]^2.
         var = jnp.sum(x * x, axis=1, keepdims=True) * (1.0 / C) - mu * mu
-    else:                                                             # haiku default: var = E[(x - E[x])^2]
+    else:
         var = jnp.sum(xc * xc, axis=1, keepdims=True) * (1.0 / C)
     r = jax.lax.rsqrt(var + eps)
     sc = _load(s_ref, (pl.dslice(0, C),))[None, :]
     of = _load(b_ref, (pl.dslice(0, C),))[None, :]
-    y = (sc * r) * xc + of                                            # haiku's order: inv = scale * rsqrt(var + eps); inv * (x - mean) + offset
+    y = (sc * r) * xc + of
     _store(y_ref, idx, y.astype(y_ref.dtype), mask=rmask)
 
 
@@ -140,9 +118,9 @@ def _bwd_2d(x2, dy2, scale, eps, fast_var):
                           compiler_params=_CP(num_warps=nw, num_stages=2), name=f"ln_bwd_c{C}")(x2, dy2, scale)
 
 
-@(functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4)) if getattr(jax, "custom_vjp", None) else (lambda f: f))   # no jax (or a stand-in without custom_vjp): a plain function nobody calls — install refuses by name
+@(functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4)) if getattr(jax, "custom_vjp", None) else (lambda f: f))
 def layer_norm_2d(x2, scale, offset, eps, fast_var):
-    """y = LayerNorm(x2) over the last axis of a 2-D [M, C] array; scale/offset f32 [C]; eps; fast_var = haiku's use_fast_variance; y in x2.dtype."""
+    """Apply LayerNorm over the last axis of x2 [M, C], with f32 [C] scale and offset."""
     return _fwd_2d(x2, scale, offset, eps, fast_var)
 
 
@@ -153,7 +131,7 @@ def _ln_fwd(x2, scale, offset, eps, fast_var):
 def _ln_bwd(eps, fast_var, res, dy):
     x2, scale, offset = res
     dx = _bwd_2d(x2, dy, scale, eps, fast_var)
-    # parameter cotangents (never requested by the design step -> dead code there); plain JAX, f32, deterministic XLA reductions
+    # Under jit, XLA drops the scale and offset gradients if they are unused.
     xf = x2.astype(jnp.float32)
     mu = jnp.mean(xf, axis=1, keepdims=True)
     var = (jnp.mean(xf * xf, axis=1, keepdims=True) - mu * mu) if fast_var else jnp.mean(jnp.square(xf - mu), axis=1, keepdims=True)
@@ -167,13 +145,12 @@ if hasattr(layer_norm_2d, "defvjp"):
 
 
 def layer_norm(x, scale, offset, eps=1e-5, fast_var=False):
-    """LayerNorm over the last axis of x (any rank >= 2) by the Pallas row kernels; scale/offset f32 [C]."""
     C = x.shape[-1]
     return layer_norm_2d(x.reshape(-1, C), scale, offset, eps, fast_var).reshape(x.shape)
 
 
 def reference_layer_norm(x, scale, offset, eps=1e-5, fast_var=False):
-    """haiku's LayerNorm formula in f32, in haiku's operation order (the unit tests' reference and the CPU path)."""
+    """Compute haiku's LayerNorm in f32, in haiku's operation order."""
     xf = x.astype(jnp.float32)
     mu = jnp.mean(xf, axis=-1, keepdims=True)
     if fast_var:
@@ -185,9 +162,8 @@ def reference_layer_norm(x, scale, offset, eps=1e-5, fast_var=False):
     return y.astype(x.dtype)
 
 
-# ─────────────────────────────────────────── serving rule ───────────────────────────────────────────
 def _eligibility(self, x):
-    """None when served, else the fallback reason word."""
+    """Return None if the kernel handles this call, else the fallback reason."""
     if jax.default_backend() != "gpu":
         return "platform"
     if x.ndim < 2:
@@ -207,24 +183,28 @@ def _eligibility(self, x):
 
 
 def _ln_call(self, x, stock_call):
-    """common_modules.LayerNorm.__call__ (colabdesign_opt lever ln): the instance's own parameters ('scale', 'offset', f32 [C], created only when
-    the instance creates them), eps, and variance form; Pallas row kernels forward / backward; stock's method by name when not eligible."""
+    """Implement common_modules.LayerNorm.__call__ with the Pallas kernels.
+
+    Fall back to upstream for calls the kernels do not support.
+    """
     import haiku as hk
     why = _eligibility(self, x)
     if why is not None:
         _CENSUS["fallback"][why] += 1
         return stock_call(self, x)
     C = int(x.shape[-1])
-    pdt = jnp.float32                                                 # stock: params are created against the f32-cast input -> f32
+    pdt = jnp.float32  # Upstream creates these parameters in f32 because it casts the input to f32 first.
     scale = hk.get_parameter("scale", (C,), pdt, init=self.scale_init) if self._temp_create_scale else jnp.ones((C,), pdt)
     offset = hk.get_parameter("offset", (C,), pdt, init=self.offset_init) if self._temp_create_offset else jnp.zeros((C,), pdt)
-    fast_var = bool(getattr(self, "use_fast_variance", False))       # honour each instance's variance form (the fused TriangleMultiplication's LNs use E[x^2]-E[x]^2)
+    fast_var = bool(getattr(self, "use_fast_variance", False))
     _CENSUS["served"][f"C{C}x{'bf16' if x.dtype == jnp.bfloat16 else 'f32'}"] += 1
     return layer_norm(x, scale.astype(jnp.float32), offset.astype(jnp.float32), float(self.eps), fast_var)
 
 def install() -> dict:
-    """Rebind `colabdesign.af.alphafold.model.common_modules.LayerNorm` to a same-name subclass (idempotent; haiku's metaclass wraps the
-    subclass __call__, so parameters keep the module's own scope and names). Call before the design model is traced."""
+    """Replace common_modules.LayerNorm with a subclass that uses the kernels.
+
+    Call before the model is traced. Parameters keep their haiku scopes and names.
+    """
     _require()
     from colabdesign.af.alphafold.model import common_modules
     A = common_modules.LayerNorm
@@ -248,7 +228,7 @@ def install() -> dict:
 
 def uninstall() -> None:
     import sys
-    common_modules = sys.modules.get("colabdesign.af.alphafold.model.common_modules")   # nothing to undo in a process that never imported the model
+    common_modules = sys.modules.get("colabdesign.af.alphafold.model.common_modules")
     A = getattr(common_modules, "LayerNorm", None) if common_modules else None
     if A is not None and getattr(A, MARKER, False):
         common_modules.LayerNorm = A._stock_cls
@@ -270,26 +250,25 @@ def census() -> dict:
             "shapes": dict(_CENSUS["served"]), "fallback_by": dict(_CENSUS["fallback"])}
 
 
-# ─────────────────────────────────────────── kit lever protocol (registry.py; kit 0.4.3) ───────────────────────────────────────────
 class Refusal(RuntimeError):
-    """install() raises this when the lever cannot run here (levers.install turns it into the mode's refusal by name)."""
+    """Raised by install() when the kernels cannot run here."""
 
 
 REFUSALS = (Refusal,)
 
 
 def _require() -> None:
-    """The lever's floor: a GPU backend and jax's Pallas/Triton lowering (tested: jax 0.6.0)."""
+    """Check that JAX, a GPU backend and the Pallas Triton lowering are available."""
     problems = []
     if jax is None:
-        raise Refusal(f"lever {NAME}: jax is not importable here")
+        raise Refusal(f"lever {NAME}: failed to import jax")
     try:
         if jax.default_backend() != "gpu":
-            problems.append(f"backend={jax.default_backend()} (gpu required)")
+            problems.append(f"requires a GPU backend, got {jax.default_backend()}")
     except Exception as e:                                            # noqa: BLE001
         problems.append(f"backend: {e!r}")
     if pl is None or not hasattr(pl, "pallas_call") or _CP is None:
-        problems.append("jax.experimental.pallas triton lowering absent")
+        problems.append("the Pallas Triton lowering (jax.experimental.pallas) is not available")
     if problems:
         raise Refusal(f"lever {NAME}: " + "; ".join(problems))
 
@@ -306,7 +285,6 @@ def off_line(reason: str) -> str:
 
 
 def lever_line() -> str:
-    """This lever's ONE LEVER line (state=on with its census; the kit's exit printer calls it at process exit)."""
     from opt_core import report as _r
     from ..names import TAG
     if not _STATE["installed"]:
@@ -319,7 +297,6 @@ def lever_line() -> str:
 
 
 def _register_exit_line() -> None:
-    """Hand lever_line to the package's one exit printer (kernels/__init__.py) — a no-op until the registry names this lever."""
     try:
         from . import register_exit_line
         register_exit_line(NAME, lever_line)

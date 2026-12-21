@@ -1,9 +1,5 @@
-"""opt_core.mem.rowpair_jax.rowchunk — the AF2-family row-chunked TriangleMultiplication equals the stock sub-layer (fused and unfused forms).
+"""Tests for row-chunked AlphaFold 2 TriangleMultiplication against upstream."""
 
-Needs jax + dm-haiku + the AlphaFold-2 model library (``alphafold.model.modules``): skips BY NAME without them. ``ROWCHUNK_AF_PATH`` (optional)
-is prepended to ``sys.path`` so the same file runs against a source tree of the library (the earlier class form whose ``__call__`` is the
-unfused body) in a separate process. Measured max-abs-diffs go to ``$ROWPAIR_RESULTS`` (json) when set.
-"""
 import json
 import os
 import sys
@@ -25,23 +21,37 @@ RESULTS = {"cases": [], "env": {}}
 
 
 def test_rowchunk_refuses_without_library_by_name():
-    """In a process without the model library the lever is a refusal naming it (never an ImportError)."""
     import subprocess
-    code = ("import sys; sys.path.insert(0, %r)\n"
-            "import builtins\n_imp = builtins.__import__\n"
-            "def fake(name, *a, **k):\n    if name.startswith('alphafold'):\n        raise ImportError('no alphafold here')\n    return _imp(name, *a, **k)\n"
-            "builtins.__import__ = fake\n"
-            "from opt_core.mem import MemLeverRefused\nfrom opt_core.mem.rowpair_jax import rowchunk\n"
-            "try:\n    rowchunk.check()\nexcept MemLeverRefused as e:\n    print('REFUSED', e.lever, e.reason); sys.exit(0)\nsys.exit(1)\n") % CORE_DIR
+
+    code = (
+        "import sys; sys.path.insert(0, %r)\n"
+        "import builtins\n"
+        "_imp = builtins.__import__\n"
+        "def fake(name, *a, **k):\n"
+        "    if name.startswith('alphafold'):\n"
+        "        raise ImportError('no alphafold here')\n"
+        "    return _imp(name, *a, **k)\n"
+        "builtins.__import__ = fake\n"
+        "from opt_core.mem import MemLeverRefused\n"
+        "from opt_core.mem.rowpair_jax import rowchunk\n"
+        "try:\n"
+        "    rowchunk.check()\n"
+        "except MemLeverRefused as e:\n"
+        "    print('REFUSED', e.lever, e.reason); sys.exit(0)\n"
+        "sys.exit(1)\n"
+    ) % CORE_DIR
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert r.returncode == 0 and "REFUSED trimul_chunk alphafold.model.modules not importable" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "REFUSED trimul_chunk alphafold.model.modules not importable" in r.stdout, (
+        r.stdout + r.stderr
+    )
 
 
-_XLA_FLAGS_BEFORE = os.environ.get("XLA_FLAGS")             # four host devices for THIS process's jax backend on a CPU box; set, initialise, restore
+_XLA_FLAGS_BEFORE = os.environ.get("XLA_FLAGS")  # Give JAX four host devices, then restore XLA_FLAGS.
 if "xla_force_host_platform_device_count" not in (_XLA_FLAGS_BEFORE or ""):
     os.environ["XLA_FLAGS"] = ((_XLA_FLAGS_BEFORE or "") + " --xla_force_host_platform_device_count=4").strip()
 try:
     import jax as _jax_backend_init  # noqa: E402
+
     _jax_backend_init.devices()
 except Exception:  # noqa: BLE001
     pass
@@ -58,10 +68,13 @@ try:
     import haiku as hk  # noqa: E402
     from alphafold.model import modules as af_modules  # noqa: E402
     import ml_collections  # noqa: E402
+
     HAVE, WHY = True, ""
 except Exception as _e:  # noqa: BLE001
     HAVE, WHY = False, repr(_e)
-needs_lib = pytest.mark.skipif(not HAVE, reason="needs jax + dm-haiku + alphafold.model (the AF2 model library): %s" % WHY)
+needs_lib = pytest.mark.skipif(
+    not HAVE, reason="requires jax, dm-haiku and alphafold.model (the AF2 model library): %s" % WHY
+)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -74,9 +87,19 @@ def _write_results():
 
 
 def _configs(equation, fused):
-    cfg = ml_collections.ConfigDict({"equation": equation, "num_intermediate_channel": 8, "fuse_projection_weights": bool(fused),
-                                     "dropout_rate": 0.0, "orientation": "per_row", "shared_dropout": True})
-    gc = ml_collections.ConfigDict({"zero_init": False, "subbatch_size": 4, "deterministic": True, "use_remat": False, "eval_dropout": False})
+    cfg = ml_collections.ConfigDict(
+        {
+            "equation": equation,
+            "num_intermediate_channel": 8,
+            "fuse_projection_weights": bool(fused),
+            "dropout_rate": 0.0,
+            "orientation": "per_row",
+            "shared_dropout": True,
+        }
+    )
+    gc = ml_collections.ConfigDict(
+        {"zero_init": False, "subbatch_size": 4, "deterministic": True, "use_remat": False, "eval_dropout": False}
+    )
     return cfg, gc
 
 
@@ -86,10 +109,17 @@ def _configs(equation, fused):
 def test_chunked_equals_stock(equation, fused):
     form = rowchunk.form_of(af_modules.TriangleMultiplication)
     if form == "call" and fused:
-        pytest.skip("this library form has no fused body (form=call): the unfused case covers it")
+        pytest.skip("this library version has no fused implementation (form=call), covered by the unfused case")
     facts = rowchunk.check()
-    RESULTS["env"].update({"jax": jax.__version__, "platform": jax.devices()[0].platform, "form": form, **facts,
-                           "library_file": getattr(af_modules, "__file__", "?")})
+    RESULTS["env"].update(
+        {
+            "jax": jax.__version__,
+            "platform": jax.devices()[0].platform,
+            "form": form,
+            **facts,
+            "library_file": getattr(af_modules, "__file__", "?"),
+        }
+    )
     n, cz = 32, 16
     cfg, gc = _configs(equation, fused)
     rs = np.random.RandomState(0)
@@ -99,8 +129,9 @@ def test_chunked_equals_stock(equation, fused):
     def forward(a, m):
         return af_modules.TriangleMultiplication(cfg, gc)(a, m, is_training=False)
 
-    def fresh():                                    # a NEW transform per phase: jax's trace cache keys on the function object, and the class is looked up at trace
+    def fresh():  # Build a fresh transform whenever the patch changes, since jax.jit caches traces by function object.
         return hk.transform(lambda a, m: forward(a, m))
+
     model = fresh()
     key = jax.random.PRNGKey(0)
     params = model.init(key, act, mask)
@@ -109,15 +140,22 @@ def test_chunked_equals_stock(equation, fused):
     ledger, shapes = Ledger(), []
     patches = PatchSet(rowchunk.LEVER)
     base = af_modules.TriangleMultiplication
-    patches.replace(af_modules, "TriangleMultiplication", rowchunk.chunked_class(base, rows=n // 4, ledger=ledger, shapes=shapes))
+    patches.replace(
+        af_modules, "TriangleMultiplication", rowchunk.chunked_class(base, rows=n // 4, ledger=ledger, shapes=shapes)
+    )
     try:
         assert af_modules.TriangleMultiplication.__name__ == "TriangleMultiplication"
-        params2 = fresh().init(key, act, mask)                             # init through the chunked class: the stock path (names unchanged)
-        assert jax.tree_util.tree_structure(params2) == jax.tree_util.tree_structure(params), (sorted(params2), sorted(params))
+        params2 = fresh().init(key, act, mask)
+        assert jax.tree_util.tree_structure(params2) == jax.tree_util.tree_structure(params), (
+            sorted(params2),
+            sorted(params),
+        )
         chunked = jax.jit(fresh().apply)(params, key, act, mask)
         patches.restore()
         big = PatchSet("t2")
-        big.replace(af_modules, "TriangleMultiplication", rowchunk.chunked_class(base, rows=n, ledger=ledger, shapes=shapes))   # rows >= N: the stock body, counted
+        big.replace(
+            af_modules, "TriangleMultiplication", rowchunk.chunked_class(base, rows=n, ledger=ledger, shapes=shapes)
+        )
         whole = jax.jit(fresh().apply)(params, key, act, mask)
         big.restore()
     finally:
@@ -126,12 +164,23 @@ def test_chunked_equals_stock(equation, fused):
     ref, got = np.asarray(stock, np.float64), np.asarray(chunked, np.float64)
     mad = float(np.max(np.abs(ref - got)))
     scale = float(np.max(np.abs(ref)))
-    RESULTS["cases"].append({"case": "rowchunk[%s,%s,%s]" % (equation, "fused" if fused else "unfused", form), "rows": n // 4, "n": n,
-                             "max_abs_diff": mad, "ref_max_abs": scale, "bitwise": bool(np.array_equal(ref, got)), "class": rowchunk.NUMERICS_CLASS})
+    RESULTS["cases"].append(
+        {
+            "case": "rowchunk[%s,%s,%s]" % (equation, "fused" if fused else "unfused", form),
+            "rows": n // 4,
+            "n": n,
+            "max_abs_diff": mad,
+            "ref_max_abs": scale,
+            "bitwise": bool(np.array_equal(ref, got)),
+            "class": rowchunk.NUMERICS_CLASS,
+        }
+    )
     assert mad <= 1e-4 * scale, (mad, scale)
-    assert np.array_equal(np.asarray(whole), np.asarray(stock))            # rows >= N is the stock body exactly
+    assert np.array_equal(np.asarray(whole), np.asarray(stock))
     facts_l = ledger.facts()
-    assert facts_l.get("trimul_chunk_chunked_traces", 0) >= 1 and facts_l.get("trimul_chunk_stock_traces", 0) >= 2, facts_l
+    assert facts_l.get("trimul_chunk_chunked_traces", 0) >= 1 and facts_l.get("trimul_chunk_stock_traces", 0) >= 2, (
+        facts_l
+    )
     assert shapes and shapes[-1]["form"] in ("fused", "unfused", "call") and any(s["chunked"] for s in shapes)
 
 
@@ -148,9 +197,11 @@ def test_chunked_refusals():
     patches.replace(af_modules, "TriangleMultiplication", rowchunk.chunked_class(base, rows=4))
     try:
         cfg_ok, _ = _configs(rowchunk.OUTGOING, False)
-        params = hk.transform(lambda a, m: af_modules.TriangleMultiplication(cfg_ok, gc)(a, m, is_training=False)).init(jax.random.PRNGKey(0), act, mask)   # same parameter names
+        params = hk.transform(lambda a, m: af_modules.TriangleMultiplication(cfg_ok, gc)(a, m, is_training=False)).init(
+            jax.random.PRNGKey(0), act, mask
+        )
         with pytest.raises(MemLeverRefused) as ei:
             model.apply(params, None, act, mask)
-        assert "is neither" in ei.value.reason
+        assert "unsupported equation" in ei.value.reason
     finally:
         patches.restore()

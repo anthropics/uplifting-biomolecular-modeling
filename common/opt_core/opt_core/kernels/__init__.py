@@ -1,30 +1,11 @@
-"""Carried kernels: one copy per kernel, matching the kit byte-for-byte, routed BY NAME and held to the core's own copy
-before import.
+"""Kernels bundled with opt_core, and an import hook that loads these copies.
 
-Contract. A carried kernel ``<name>`` lives here as ``<name>/`` (a package) or ``<name>.py`` (a module) beside its metadata file
-``META/<name>.json``: the kernel's kind/version/licence, what is deliberately not carried (kit-side data such as a tuned cell table),
-the environment variables a kit exports before the first import (``exports``), and the other kernel names the carried code imports at
-run time (``runtime_imports``). The core changes no byte of a carried kernel; the carried bytes are the one place in the core that may
-name the model (their docstrings are the kit's). Equality is the git commit: ``META/<name>.json`` carries no digest of the
-carried bytes, and no list of them either — the file set a carried kernel consists of is read live off disk (``sums(name)["files"]``,
-always current, never stale). Where a copy came from is not recorded here. A carried package that ships compiled binaries keeps
-their integrity digests in its OWN manifest files, which its own loader reads and checks at load time (a binary-integrity check of
-that package, carried byte-for-byte like the rest of it) — never in ``META``.
+Each kernel is a package `<name>/` or module `<name>.py`, described by `META/<name>.json`.
 
-Routing is by NAME, never by directory. ``route(name)`` installs one meta-path finder (first on ``sys.meta_path``) that serves exactly
-the routed top-level names from the core copies; a name a kit did not route stays invisible, so a kit that keeps its own copy of another
-kernel keeps importing it, and a kernel that another carried kernel imports at run time (``runtime_imports``) is reachable only when the
-kit routes it too — a ROUTE never changes what executes beyond the routed name. ``route_check(name)`` resolves the name without
-importing it (an already-imported module answers with its own location), compares every file the core currently carries against the
-resolved location BY BYTES (a live read-and-compare, not a stored digest), and holds every required export in the environment (the
-variable set and, for a path, the file present) — the carried code reads them at import, so the check runs BEFORE the first import;
-a missing export, a neighbouring version, a missing or differing file: a named refusal. ``verify_carry(name)`` is the same byte
-comparison without the Gate/exports wrapping, for a quick "is what would import here clean" check.
-
-A kit that keeps its OWN adapted fork of a carried kernel (a different calling convention, an engine-default policy specific to that
-kit, a feature not yet upstreamed) never calls ``route``/``route_check`` for that name at all — carrying and adapting are for the kit's
-own maintainers to weigh; this module only serves a kit that uses the core's copy unmodified.
+A kit with its own modified copy of a kernel must not call `route()` for that name, or the bundled
+copy replaces it.
 """
+
 import filecmp
 import glob
 import importlib.machinery
@@ -41,13 +22,10 @@ META_DIR = os.path.join(KERNELS_DIR, "META")
 
 
 def names() -> List[str]:
-    """The carried kernel names (one metadata file each)."""
     return sorted(f[:-5] for f in os.listdir(META_DIR) if f.endswith(".json"))
 
 
 def _live_files(name: str, kind: str) -> List[str]:
-    """Every file the core currently carries for ``name``, relative to its root (the package directory, or ``KERNELS_DIR`` for a
-    module, whose carried files sit there as ``name.*``) -- read off disk now, never stored: the file set IS whatever is there."""
     if kind == "package":
         root = os.path.join(KERNELS_DIR, name)
         out = []
@@ -59,11 +37,9 @@ def _live_files(name: str, kind: str) -> List[str]:
 
 
 def sums(name: str) -> dict:
-    """The metadata of ``name``: kind, version, license, not_carried, exports, runtime_imports, and ``files`` -- the live file
-    list (relative paths), computed now, not stored."""
     path = os.path.join(META_DIR, name + ".json")
     if not os.path.isfile(path):
-        raise KeyError(f"no carried kernel {name!r} (carried: {', '.join(names())})")
+        raise KeyError(f"kernel {name!r} not found (available: {', '.join(names())})")
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
     doc["files"] = _live_files(name, doc["kind"])
@@ -71,12 +47,10 @@ def sums(name: str) -> dict:
 
 
 def carried_path(name: str) -> str:
-    """The core copy: the package directory or the module file."""
     return os.path.join(KERNELS_DIR, name if sums(name)["kind"] == "package" else name + ".py")
 
 
 def carried_files() -> List[str]:
-    """Every carried file, relative to this directory (the bytes the hygiene rules exempt)."""
     out = []
     for name in names():
         doc = sums(name)
@@ -85,8 +59,7 @@ def carried_files() -> List[str]:
 
 
 def _hold(target_root: str, name: str, kind: str) -> Dict[str, List[str]]:
-    """Compare ``target_root`` (a package dir, or the directory holding a module's files) against the core's own carried copy of
-    ``name``, file by file, live -- every file the core currently carries, byte-for-byte (no stored digest either side)."""
+    """Compare files under `target_root` byte for byte with the bundled copy of `name`."""
     core_root = os.path.join(KERNELS_DIR, name) if kind == "package" else KERNELS_DIR
     differing, missing = [], []
     for rel in _live_files(name, kind):
@@ -99,34 +72,32 @@ def _hold(target_root: str, name: str, kind: str) -> Dict[str, List[str]]:
 
 
 def verify_carry(name: str, path: Optional[List[str]] = None) -> List[str]:
-    """Wherever ``import <name>`` would resolve (see ``resolve``) held to the core's own copy, live, file by file -- or, when
-    nothing resolves it (no route, not imported, not on ``path``), the core's own copy held to itself (always clean; there is
-    nothing else to compare). A list of problems (empty = clean). The simpler sibling of ``route_check`` -- the same byte
-    comparison, no Gate, no exports check."""
+    """Return mismatches between the module `import <name>` would load and the bundled copy."""
     kind = sums(name)["kind"]
     where = resolve(name, path)
     if where is None:
         where = carried_path(name)
     root = where if kind == "package" else os.path.dirname(where)
     h = _hold(root, name, kind)
-    return [f"{name}/{f}: differs from the core copy" for f in h["differing"]] + [f"{name}/{f}: missing" for f in h["missing"]]
+    return [f"{name}/{f}: differs from the bundled copy" for f in h["differing"]] + [
+        f"{name}/{f}: missing" for f in h["missing"]
+    ]
 
-
-# ------------------------------------------------------------------------------------------------------------ routing by name
 
 class RouteFinder:
-    """The one meta-path finder of the routed names: serves exactly ``self.routed`` (top-level names) from the core copies. Submodules
-    of a routed package resolve through the package's own ``__path__`` (the core directory), as for any package."""
+    """Import finder that loads redirected modules from opt_core's bundled copies."""
 
     def __init__(self):
-        self.routed: Dict[str, str] = {}                      # name -> the core copy (dir or file)
+        self.routed: Dict[str, str] = {}
 
     def find_spec(self, fullname, path=None, target=None):
         where = self.routed.get(fullname)
         if where is None:
             return None
         if os.path.isdir(where):
-            return importlib.util.spec_from_file_location(fullname, os.path.join(where, "__init__.py"), submodule_search_locations=[where])
+            return importlib.util.spec_from_file_location(
+                fullname, os.path.join(where, "__init__.py"), submodule_search_locations=[where]
+            )
         return importlib.util.spec_from_file_location(fullname, where)
 
     def invalidate_caches(self):
@@ -141,13 +112,12 @@ def _finder() -> Optional[RouteFinder]:
 
 
 def routed() -> List[str]:
-    """The names routed to the core copies in this process."""
     f = _finder()
     return sorted(f.routed) if f else []
 
 
 def route(name: str) -> str:
-    """Route ``import <name>`` to the core copy (this name only). Returns the core copy's path. Idempotent."""
+    """Redirect `import <name>` to the bundled copy and return its path."""
     where = carried_path(name)
     f = _finder()
     if f is None:
@@ -159,7 +129,6 @@ def route(name: str) -> str:
 
 
 def unroute(name: str) -> bool:
-    """Forget a route (the finder stays; an already-imported module is untouched). True when it was routed."""
     f = _finder()
     if f is None or name not in f.routed:
         return False
@@ -168,8 +137,7 @@ def unroute(name: str) -> bool:
 
 
 def resolve(name: str, path: Optional[List[str]] = None) -> Optional[str]:
-    """Where ``import <name>`` lands (no import): an already-imported module's own location; else the core copy when the name is
-    routed; else the first match on ``path`` (``sys.path``); None when not importable."""
+    """Return where `import <name>` would load from, without importing it."""
     mod = sys.modules.get(name)
     if mod is not None:
         origin = getattr(mod, "__file__", None)
@@ -188,7 +156,6 @@ def resolve(name: str, path: Optional[List[str]] = None) -> Optional[str]:
 
 
 def exports(name: str, **values) -> Dict[str, str]:
-    """The environment a kit exports BEFORE importing ``name``: each export names its parameter; a required one missing raises by name."""
     doc = sums(name)
     env = {}
     for var, spec in sorted(doc.get("exports", {}).items()):
@@ -202,7 +169,6 @@ def exports(name: str, **values) -> Dict[str, str]:
 
 
 def exports_check(name: str, environ: Optional[Mapping[str, str]] = None) -> List[str]:
-    """The required exports of ``name`` held in ``environ``: a list of problems (variable unset; a path export naming a missing file)."""
     environ = os.environ if environ is None else environ
     problems = []
     for var, spec in sorted(sums(name).get("exports", {}).items()):
@@ -217,25 +183,42 @@ def exports_check(name: str, environ: Optional[Mapping[str, str]] = None) -> Lis
 
 
 def route_check(name: str, path: Optional[List[str]] = None, environ: Optional[Mapping[str, str]] = None) -> Gate:
-    """Gate: ``import <name>`` resolves to bytes identical to the core's own copy (a live comparison, not a stored digest), and
-    every required export is in the environment and names an existing file. Run it BEFORE the first import of the kernel (the
-    carried code reads its exports at import). ``details`` carries the resolution of every ``runtime_imports`` name (None = not
-    importable: the kernel's own fallback applies) — the kit records it."""
+    """Check that a kernel matches the bundled copy and has the environment variables it needs.
+
+    Call this before importing the kernel, which reads them at import time.
+    """
     doc = sums(name)
     core = carried_path(name)
     where = resolve(name, path)
-    details = {"kernel": name, "core_copy": core, "resolved": where, "routed": name in routed(), "already_imported": name in sys.modules,
-               "runtime_imports": {n: resolve(n, path) for n in doc.get("runtime_imports", [])}}
+    details = {
+        "kernel": name,
+        "core_copy": core,
+        "resolved": where,
+        "routed": name in routed(),
+        "already_imported": name in sys.modules,
+        "runtime_imports": {n: resolve(n, path) for n in doc.get("runtime_imports", [])},
+    }
     gate = f"kernel_route:{name}"
     if where is None:
-        return Gate(name=gate, ok=False, details=details, reason=f"{name} not importable: kernels.route({name!r}) routes it to the core copy")
+        return Gate(
+            name=gate,
+            ok=False,
+            details=details,
+            reason=f"{name} is not importable (call kernels.route({name!r}) to use the bundled copy)",
+        )
     root = where if doc["kind"] == "package" else os.path.dirname(where)
     h = _hold(root, name, doc["kind"])
     details.update(h)
     if h["differing"] or h["missing"]:
-        return Gate(name=gate, ok=False, details=details,
-                    reason=(f"{name} resolves to {where}, not the carried bytes ({doc['version']}): differing [{', '.join(h['differing'][:6]) or '-'}] "
-                            f"missing [{', '.join(h['missing'][:6]) or '-'}] — a neighbouring version is never served silently"))
+        return Gate(
+            name=gate,
+            ok=False,
+            details=details,
+            reason=(
+                f"{name} resolves to {where}, which does not match the bundled version {doc['version']}: differing "
+                f"[{', '.join(h['differing'][:6]) or '-'}] missing [{', '.join(h['missing'][:6]) or '-'}]"
+            ),
+        )
     problems = exports_check(name, environ)
     details["exports"] = problems
     if problems:

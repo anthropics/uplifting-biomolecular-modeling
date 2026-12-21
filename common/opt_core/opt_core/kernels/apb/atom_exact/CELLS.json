@@ -14,8 +14,8 @@
   "n_sample",
   "direction"
  ],
- "incumbent": "stock statement as the kit's exact tier runs it today (rearrange_to_dense_trunk + chunk_layer(256) + SDPA math path; DiT-hoist G2 pad-bias cache does not change the per-call arithmetic cost)",
- "method": "CUDA-graph replay of one call per side, interleaved, medians of 30, CUDA events; S=5 samples, H=4; inputs = install.make_vectors(seed 7); H100 80GB HBM3 (sm_90), torch 2.13.0+cu130, SM clock 1980 MHz; indicative numbers",
+ "incumbent": "Stock Protenix",
+ "method": "Indicative timings by CUDA graph replay, on an H100 with torch 2.13.0+cu130",
  "rows": [
   {
    "cc": "sm_90",
@@ -102,6 +102,5 @@
    "bitwise_equal": true,
    "vs_cuequivariance": null
   }
- ],
- "notes": "6 calls per diffusion step (3 encoder + 3 decoder blocks) x 200 steps per item; no cuEquivariance counterpart measured for this exact-class op."
+ ]
 }

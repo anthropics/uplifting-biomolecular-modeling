@@ -6,7 +6,7 @@
   "dit_lowp",
   "atom_fused"
  ],
- "class": "TOLERANCE (fast/big tiers; yardstick ACCEPT #5/#6)",
+ "class": "TOLERANCE (fast/big tiers)",
  "key_fields": [
   "cc",
   "dtype(word)",
@@ -18,8 +18,8 @@
   "n_sample",
   "direction"
  ],
- "method": "24-block token DiffusionTransformer stack captured in a CUDA graph, variants replayed interleaved, medians of 30, per-LAYER ms = stack/24; S=5 samples batched; H100 80GB HBM3 (sm_90), torch 2.13.0+cu130, SM clock 1980 MHz; attention inside the fused layer = protenix_fpf_apb.dit_apb 0.2.0; indicative numbers",
- "incumbent": "stock DiffusionTransformerBlock fp32/TF32 as the kit's exact and (pre-lever) fast tiers run it inside the sampler graph",
+ "method": "Indicative timings per layer by CUDA graph replay, with fpf_apb's attention in the fused layers, on an H100 with torch 2.13.0+cu130",
+ "incumbent": "Stock DiffusionTransformerBlock (fp32/TF32)",
  "rows": [
   {
    "cc": "sm_90",
@@ -137,7 +137,7 @@
   },
   {
    "cc": "sm_90",
-   "word": "dit_fused + dit_lowp=fp16 (cell of the fast tier)",
+   "word": "dit_fused + dit_lowp=fp16",
    "c_a": 768,
    "c_s": 384,
    "heads": 16,
@@ -145,8 +145,7 @@
    "N_token": 512,
    "n_sample": 5,
    "direction": "fwd",
-   "ms_per_layer": 0.1757,
-   "note": "fp16 word == bf16 word speed (0.1757 vs 0.1759 ms)"
+   "ms_per_layer": 0.1757
   },
   {
    "cc": "sm_90",
@@ -158,42 +157,7 @@
    "N_token": 512,
    "n_sample": 5,
    "direction": "fwd",
-   "ms_per_layer": null,
-   "note": "engineering-only word; e2e sampler -4..-8 % vs kit fast at 800 tokens (probe run); per-layer row not isolated"
+   "ms_per_layer": null
   }
- ],
- "atom_fused_rows": {
-  "note": "atom_fused (fp32) e2e: sampler_s 3.76 -> 3.59 s at 800 tokens with the stock local attention; with protenix_fpf_apb.atom_apb the atom path drops to ~1.5 ms/step @800 (probe run); op-level RMS rel vs stock 7e-6..1.7e-5 (TF32 order)"
- },
- "e2e_rows": {
-  "clock": "fwd_s (Protenix.forward only), bench_e2e 3 targets x 2 rounds, medians",
-  "fast_tip_vs_fast_tip_plus_unit": {
-   "xl0400": [
-    5.32,
-    4.21
-   ],
-   "xl0800": [
-    15.29,
-    13.27
-   ],
-   "xl1400": [
-    46.59,
-    42.92
-   ]
-  },
-  "sampler_s": {
-   "xl0400": [
-    2.36,
-    1.21
-   ],
-   "xl0800": [
-    4.6,
-    2.55
-   ],
-   "xl1400": [
-    8.65,
-    5.33
-   ]
-  }
- }
+ ]
 }

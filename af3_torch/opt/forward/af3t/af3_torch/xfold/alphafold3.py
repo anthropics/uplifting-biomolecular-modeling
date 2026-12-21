@@ -8,6 +8,10 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# From xfold's xfold/alphafold3.py.
+# Modified by Anthropic PBC (first published 2026-09-17): supports the OpenFold3
+# weights, changes the recycle count and the sampler's noise to follow
+# AlphaFold 3, and adds faster sampling paths.
 
 import torch
 import torch.nn as nn

@@ -1,0 +1,64 @@
+# Patch: 21_more_inputs.diff
+# Reads copies of the target from several MODELs, and unknown HETATM amino acids as glycine.
+# Licence: MIT, same as upstream dl_binder_design
+#
+--- a/af2_initial_guess/predict_pdb.py
++++ b/af2_initial_guess/predict_pdb.py
+@@ -194,22 +194,52 @@
+ 
+ timers = Timers(args.timers)
+ 
++def are_target_copies(models):
++    """Return whether only the first MODEL has the binder, and no two MODELs' targets overlap."""
++    models = [model for model in models if "\nATOM" in "\n" + model]
++    if len(models) < 2:
++        return False
++    cas = [[l for l in model.split("\n") if l[:4] == "ATOM" and l[12:16] == ' CA '] for model in models]
++    if not all(cas) or any(l[21] == cas[0][0][21] for later in cas[1:] for l in later):
++        return False
++    xyz = [np.array([[float(l[i:i + 8]) for i in (30, 38, 46)] for l in lines if l[21] != cas[0][0][21]]) for lines in cas]
++    return not any((np.linalg.norm(b - atom, axis=1) < 3).any() for a, b in itertools.combinations(xyz, 2) for atom in a)
++
++
++def split_chromophores(lines):
++    """Yield the atom lines, with each chromophore (as in GFP) replaced by three glycines."""
++    for _, residue in itertools.groupby((l for l in lines if l.startswith(("ATOM", "HETATM"))), lambda l: l[17:27]):
++        residue = list(residue)
++        atoms = {l[12:16].strip(): l for l in residue if l[:6] == "HETATM" and l[16:17] in (' ', 'A')}
++        if atoms.keys() >= {'CA1', 'CA2', 'CA3'} and 'CA' not in atoms:
++            atoms = {'N1': atoms.get('N'), 'C3': atoms.get('C'), 'O3': atoms.get('O'), **atoms}
++            residue = [f"{l[:12]} {name:<4}GLY{l[20:]}" for i in '123' if atoms.get('N' + i) for name in ('N', 'CA', 'C', 'O') if (l := atoms.get(name + i))]
++        yield from residue
++
++
+ def atom_records(fn):
+     """Yield (residue key, line) for ATOM records and modified residues within chains."""
+     joined = lambda a, b: a and b and a[-1][21] == b[0][21] and int(b[0][22:26]) - int(a[-1][22:26]) in (0, 1)
+     apart = lambda a, b: sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) > 2 ** 2
+     with open(fn) as fh:
+         models = fh.read().split("\nEND")
+-    for model in models:
+-        lines = [l for l in model.split("\n") if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in AMINO_ACIDS)) and l[16] in (' ', 'A')]
++    for model in ["\n".join(models)] if are_target_copies(models) else models:
++        # The backbone of an unknown HETATM amino acid is read as glycine.
++        as_glycine = lambda l: l[:6] == "HETATM" and l[12:16] in (' N  ', ' CA ', ' C  ', ' O  ') and l[17:20] != 'HOH' and l[17:20] not in AMINO_ACIDS
++        lines = [l[:17] + 'GLY' + l[20:] if as_glycine(l) else l for l in split_chromophores(model.split("\n"))] if "HETATM" in model else model.split("\n")
++        lines = [l for l in lines if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in AMINO_ACIDS)) and l[16] in (' ', 'A')]
+         # HETATM amino acids can be free ligands, so all but the common modified residues need a
+-        # peptide bond to an ATOM residue.
++        # path of peptide bonds to an ATOM residue.
++        bonded = set()
+         if "HETATM" in model:
+             residues = [{l[12:16].strip(): l for l in residue} for _, residue in itertools.groupby(lines, lambda l: l[17:27])]
+-            bonded = {r['CA'][17:27] for a, b in zip(residues, residues[1:]) if a.keys() & b.keys() >= {'N', 'CA', 'C'} and a['C'][:4] != b['N'][:4] and not apart(a['C'], b['N']) for r in (a, b)}
++            bonds = [(a['C'], b['N']) for a, b in zip(residues, residues[1:]) if a.keys() & b.keys() >= {'N', 'CA', 'C'} and 'H' in a['C'][0] + b['N'][0]]
++            for c, n in bonds + bonds[::-1]:
++                if c[21] == n[21] and any(l[:4] == "ATOM" or l[17:27] in bonded for l in (c, n)) and not apart(c, n):
++                    bonded |= {c[17:27], n[17:27]}
+             lines = [l for l in lines if l[:4] == "ATOM" or l[17:20] in COMMON_MODIFIED or l[17:27] in bonded]
+         runs = [list(run) for _, run in itertools.groupby(lines, lambda l: l[0] + l[21])]
+-        lines = [l for before, run, after in zip([None] + runs, runs, runs[1:] + [None]) if run[0][:4] == "ATOM" or joined(before, run) or joined(run, after) for l in run]
++        lines = [l for before, run, after in zip([None] + runs, runs, runs[1:] + [None]) for l in run if l[:4] == "ATOM" or joined(before, run) or joined(run, after) or l[17:27] in bonded]
+         chains = [chain for chain, _ in itertools.groupby(l[21] for l in lines if l[12:16] == ' CA ')]
+         if chains and chains[0] in chains[1:]:
+             raise Exception(f"{fn}: the binder's chain ID ({chains[0]}) appears again after another chain. Keep the binder's residues together, and use different IDs for the other chains")

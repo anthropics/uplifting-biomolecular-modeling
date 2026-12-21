@@ -1,39 +1,25 @@
-"""Row ``esm_v5_fwd``: the ESM-family engine's forward triangle-multiplication line (``ef2_trimul_v5``: Triton K1 with tensor-descriptor loads ->
-cuBLAS strided-batched bmm -> Triton K3, with the engine's cc 9.0 lever composition incnt + formtab + sigmoid) served from the ten canonical weight
-tensors, forward only, residual optional (``residual=False`` = the cofolding form ``update``; ``True`` = ``z + update`` as the engine runs it).
+"""Forward triangle multiplication for ESM models using Triton and cuBLAS kernels.
 
-Everything here is plain torch (imported inside the functions; the module itself loads with the standard library only, so the face can
-resolve cells without a framework): the weight relayout below IS the engine's pack for this line (``wgT_in`` / ``wpT_in`` = the [gate | value]
-projections transposed to [c_z, 2 c_hidden] bf16, ``wz`` / ``wg_out`` = the output projection / output gate [c_z, c_hidden] / [c_z, c_z] bf16,
-the four LayerNorm affine vectors rounded to bf16 and held fp32 -- the engine's fused call hands bf16-cast parameters to its pack, so a bf16
-round trip of fp32 masters reproduces its bytes), and the launch cell is read from the carried ``ef2_w4_fpf_trimul_v4_cells.json`` by the
-engine's own lookup order (``<cc>|<triton major.minor>`` -> ``<cc>|*`` -> ``*|*``).  No environment variable is read.
-
-    wp  = pack(weights)                                   # once per weight set (the face caches it)
-    cfg, key, kind = cell(device)                          # the (k1, k3) launch dicts this device / triton resolve to
-    out = forward(z, outgoing, mask, wp, residual=False)   # z [N,N,C] or [B,N,N,C] bf16 CUDA; mask [N,N] / [B,N,N] 0/1 or None
-
-``Unavailable(reason)`` is raised BEFORE any launch when the carried kernels cannot run in this process (triton without
-``tl.make_tensor_descriptor`` / ``triton.set_allocator``, no cell for the device); the face turns it into a refusal by name.
+The launch cell is read from `ef2_w4_fpf_trimul_v4_cells.json`. `Unavailable` is raised before any
+launch if the kernels cannot run. Torch is imported inside functions so kernel configs can be looked
+up without torch installed. LayerNorm vectors pass through bf16 because upstream's fused path casts
+parameters to bf16.
 """
+
 import json
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CELLS_PATH = os.path.join(HERE, "ef2_w4_fpf_trimul_v4_cells.json")
 DEFAULT_CELL = "*|*"
-# the engine's cc 9.0 composition for this line without the CuTe K3 (that object is a separate row): incoming contracted in NT form on transposed
-# planes, per-extent cuBLAS form table, tanh.approx gate sigmoid; stagger off
 LEVERS_FWD = dict(incnt=True, formtab=True, sigmoid=True, stagger=False, k3cute=False, lnfold=True)
 LEVER_NAMES = tuple(LEVERS_FWD)
-N_MIN = 16                        # the engine's own eligibility floor for this line (16 <= N; measured 128 .. 2048)
-SUPPORTED_C = (64, 128, 256)      # c_hidden == c_z; 256 is the engine's width, 128 the cofolding trunks', 64 the template pair stacks'
-PAD = 16                          # token-axis padding of the channel-major planes (the carried forward's default)
+N_MIN = 16
+SUPPORTED_C = (64, 128, 256)  # Requires c_hidden == c_z.
+PAD = 16
 
 
 class Unavailable(Exception):
-    """The carried kernels cannot serve in this process; ``reason`` is the word for the refusal."""
-
     def __init__(self, reason):
         Exception.__init__(self, reason)
         self.reason = reason
@@ -43,7 +29,7 @@ _K = {}
 
 
 def kernels():
-    """The carried ``ef2_trimul_v5`` module (imported once).  Raises ``Unavailable`` when triton lacks the tensor-descriptor API it is written on."""
+    """Import the Triton kernel module, or raise `Unavailable` if it cannot be used."""
     m = _K.get("mod")
     if m is not None:
         return m
@@ -53,10 +39,12 @@ def kernels():
     try:
         import triton
         import triton.language as tl
-    except ImportError as e:                                        # a torch without triton (CPU wheels): named, not silent
+    except ImportError as e:
         _K["err"] = "import:triton(%s)" % str(e).split("\n")[0][:60].replace(" ", "_")
         raise Unavailable(_K["err"])
-    if not hasattr(tl, "make_tensor_descriptor") or not hasattr(triton, "set_allocator"):
+    from opt_core.kernels.safe_settings import has_safe_tma
+
+    if not hasattr(tl, "make_tensor_descriptor") or not has_safe_tma():
         _K["err"] = "triton:%s(no_tl.make_tensor_descriptor/triton.set_allocator)" % getattr(triton, "__version__", "?")
         raise Unavailable(_K["err"])
     try:
@@ -69,9 +57,10 @@ def kernels():
 
 
 def triton_mm():
-    """'3.7' from triton 3.7.1 (None without triton)."""
+    """Return Triton's major.minor version, or None without Triton."""
     try:
         import triton
+
         return ".".join(str(triton.__version__).split(".")[:2])
     except ImportError:
         return None
@@ -90,10 +79,10 @@ def cells(path=None):
 
 
 def cell(device=None, cc=None, triton_version=None, path=None):
-    """(cfg {'k1','k3'}, key, kind) for this device by the engine's lookup order: '<cc>|<triton M.m>' (exact) -> '<cc>|*' (generic) -> '*|*' (the
-    table's default cell).  ``cc`` '9.0' / (9, 0) and ``triton_version`` may be given instead of probing.  Raises ``Unavailable`` when no row serves."""
+    """Return (cfg, key, kind) with the kernel config for this GPU and Triton version."""
     if cc is None:
         import torch
+
         dev = device if device is not None else (torch.cuda.current_device() if torch.cuda.is_available() else None)
         if dev is None:
             raise Unavailable("no_cuda_device")
@@ -111,11 +100,12 @@ def cell(device=None, cc=None, triton_version=None, path=None):
 
 
 def pack(weights):
-    """The engine's weight pack for this line from the ten canonical tensors (``ln_in_w ln_in_b w_ag w_ap w_bg w_bp ln_out_w ln_out_b w_o w_og``):
-    every tensor first cast to bf16 (the engine's fused call casts its parameters so), then LN affine held fp32, [gate | value] input projections
-    transposed [c_z, 2 c_hidden], output projection / gate as given [c_z, c_hidden] / [c_z, c_z].  Byte-identical to the engine's own pack of the
-    same parameters."""
+    """Pack the ten weight tensors into the layout the kernels expect.
+
+    All tensors are rounded to bf16 first, and LayerNorm vectors are then kept in fp32.
+    """
     import torch
+
     w = weights
     bf = torch.bfloat16
 
@@ -125,28 +115,37 @@ def pack(weights):
     def f32(t):
         return t.detach().to(bf).float().contiguous()
 
-    p_in = torch.cat([b16(w["w_ap"]), b16(w["w_bp"])], 0)          # value rows: a then b
-    g_in = torch.cat([b16(w["w_ag"]), b16(w["w_bg"])], 0)          # gate rows: a then b
-    return dict(ln_in_w=f32(w["ln_in_w"]), ln_in_b=f32(w["ln_in_b"]), ln_out_w=f32(w["ln_out_w"]), ln_out_b=f32(w["ln_out_b"]),
-                wgT_in=g_in.t().contiguous(), wpT_in=p_in.t().contiguous(), wz=b16(w["w_o"]).contiguous(), wg_out=b16(w["w_og"]).contiguous(),
-                C=int(w["w_og"].shape[0]), CH=int(w["w_o"].shape[1]))
+    p_in = torch.cat([b16(w["w_ap"]), b16(w["w_bp"])], 0)
+    g_in = torch.cat([b16(w["w_ag"]), b16(w["w_bg"])], 0)
+    return dict(
+        ln_in_w=f32(w["ln_in_w"]),
+        ln_in_b=f32(w["ln_in_b"]),
+        ln_out_w=f32(w["ln_out_w"]),
+        ln_out_b=f32(w["ln_out_b"]),
+        wgT_in=g_in.t().contiguous(),
+        wpT_in=p_in.t().contiguous(),
+        wz=b16(w["w_o"]).contiguous(),
+        wg_out=b16(w["w_og"]).contiguous(),
+        C=int(w["w_og"].shape[0]),
+        CH=int(w["w_o"].shape[1]),
+    )
 
 
 def levers(overrides=None):
-    """The lever dict of a call: LEVERS_FWD updated by ``overrides`` (unknown names raise; k3cute is not this row's)."""
+    """Return the optimization flags with `overrides` applied."""
     lv = dict(LEVERS_FWD)
     for k, v in (overrides or {}).items():
         if k not in lv:
-            raise ValueError("esm_v5_fwd: unknown lever %r (levers: %s)" % (k, ", ".join(LEVER_NAMES)))
+            raise ValueError("esm_v5_fwd: unknown optimization %r (known: %s)" % (k, ", ".join(LEVER_NAMES)))
         lv[k] = bool(v)
     if lv.get("k3cute"):
-        raise Unavailable("lever:k3cute(the CuTe K3 object is not part of this row)")
+        raise Unavailable("lever:k3cute(not supported by esm_v5_fwd)")
     return lv
 
 
 def check(z, wp):
-    """Raise ``Unavailable`` when (z, pack) is outside this row's envelope (before any launch)."""
     import torch
+
     if not z.is_cuda:
         raise Unavailable("device:%s(cuda only)" % z.device.type)
     if z.dtype != torch.bfloat16:
@@ -155,16 +154,20 @@ def check(z, wp):
         raise Unavailable("shape:%s(z must be [N,N,C] or [B,N,N,C])" % (tuple(z.shape),))
     C, N = int(z.shape[-1]), int(z.shape[-2])
     if C not in SUPPORTED_C or int(wp["C"]) != C or int(wp["CH"]) != C:
-        raise Unavailable("c_z=%d,c_hidden=%d(c_z == c_hidden in %s)" % (C, int(wp["CH"]), "|".join(str(c) for c in SUPPORTED_C)))
+        raise Unavailable(
+            "c_z=%d,c_hidden=%d(c_z == c_hidden in %s)" % (C, int(wp["CH"]), "|".join(str(c) for c in SUPPORTED_C))
+        )
     if N < N_MIN:
         raise Unavailable("n<%d" % N_MIN)
 
 
 def forward(z, outgoing, mask, wp, *, residual=False, cfg=None, lever_overrides=None, eps=1e-5, out=None, pad=PAD):
-    """Serve the op: ``z`` [N,N,C] or [B,N,N,C] bf16 CUDA (pre-LayerNorm pair), ``mask`` [N,N] / [B,N,N] (0/1, float or bool) or None, ``wp`` =
-    ``pack(weights)``; returns the update (``residual=False``) or ``z + update`` in bf16, same shape as z.  ``cfg`` {'k1','k3'} overrides the
-    table's cell; ``lever_overrides`` updates LEVERS_FWD for this call.  A batch is served one element per launch set (the engine's own policy)."""
+    """Apply triangle multiplication to bf16 z [N,N,C] or [B,N,N,C].
+
+    Returns the update, or z + update when `residual` is set.
+    """
     import torch
+
     K = kernels()
     check(z, wp)
     lv = levers(lever_overrides)
@@ -184,12 +187,23 @@ def forward(z, outgoing, mask, wp, *, residual=False, cfg=None, lever_overrides=
     o4 = o4 if o4.dim() == 4 else o4[None]
     for b in range(B):
         mb = None if ms is None else ms[min(b, ms.shape[0] - 1)].contiguous()
-        K.trimul_v5_forward(zs[b], bool(outgoing), mb, wp, cfg, eps=eps, residual=bool(residual), stock_round=False, out=o4[b], levers=lv, pad=pad)
+        K.trimul_v5_forward(
+            zs[b],
+            bool(outgoing),
+            mb,
+            wp,
+            cfg,
+            eps=eps,
+            residual=bool(residual),
+            stock_round=False,
+            out=o4[b],
+            levers=lv,
+            pad=pad,
+        )
     return o4 if z.dim() == 4 else o4[0]
 
 
 def describe(device=None):
-    """Plain data for a LEVER / census line: the cell this process resolves to and the lever composition."""
     try:
         cfg, key, kind = cell(device)
         c = dict(cell=key, kind=kind, k1=cfg["k1"], k3=cfg["k3"])

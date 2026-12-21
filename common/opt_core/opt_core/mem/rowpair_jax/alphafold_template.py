@@ -1,40 +1,20 @@
-"""The AlphaFold-2 TEMPLATE EMBEDDING born on pair ROWS (dm-haiku, ``alphafold.model.modules`` / ``alphafold.model.modules_multimer``): the
-``model`` site group's template term of :mod:`alphafold` for the AF2 recipe, in one module that names no engine.
+# Parts are from AlphaFold 2's modules.py and modules_multimer.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): splits the template embedding by rows
+# across several devices.
+"""Row-sharded AlphaFold 2 template embedding for the Haiku monomer and multimer models.
 
-What it does. With the trunk plan of :func:`alphafold.install` in place (the template pair STACK — ``TemplatePairStack`` / ``TemplateEmbeddingIteration``
-— and its pair sub-layers already rebound to row bodies), :func:`install_template` rebinds the template EMBEDDING classes so that one
-``TemplateEmbedding.__call__`` runs as ONE rows region (``shard_map`` over: the query pair ROWS ``[N/P, N, c_z]``; the ``[N, N]`` masks REPLICATED and
-sliced to this device's rows inside; the per-template fields ``[T, N]`` / ``[T, N, 37, 3]`` / ``[T, N, 37]`` REPLICATED — O(T·N); the key replicated):
+When active, each `TemplateEmbedding` call runs in one `shard_map` region over row blocks
+[N/P, N, c_z] of the query pair representation, where P is the device count. No device holds the
+whole template pair representation. Callers must pad so that N % P == 0. The template pair stack
+must already be patched to accept row blocks.
 
-| class | inside the region (rows ``i`` = this device's ``N/P`` residues, columns ``j`` = all ``N``) | collective | numerics class |
-|---|---|---|---|
-| ``modules.TemplateEmbedding.__call__`` (monomer; cf ``modules.py:2215-2280``, dl ``:2044-2109``) | THE REGION: per template the row block of the single-template embedding (below), stacked ``[T, N/P, N, c_t]``; the template-pointwise ``Attention`` over this device's ``N/P·N`` points (``flat_query [N/P·N, 1, c_z]`` vs ``flat_templates [N/P·N, T, c_t]``, the stock module and ``inference_subbatch`` policy unchanged, the reshapes on the LOCAL block); ``× (Σ template_mask > 0)``; rows OUT — the template pair is never whole on a device and never all-gathered | ``haiku.region`` (or the caller's region builder), ``shard.constrain`` | moves_bytes |
-| ``modules.SingleTemplateEmbedding.__call__`` (cf ``:2108-2200``, dl ``:1941-2029``) | the ``[N/P, N, 88]`` feature block of my rows: :func:`dgram_rows` (my pseudo-beta rows vs all), pseudo-beta ``mask_2d`` rows, the aatype one-hot tiles (column term whole, row term = my rows), the unit vectors from my rows' backbone frames against every residue's translation (``quat_affine``), backbone ``mask_2d`` rows; ``embedding2d``; the (already rebound) ``TemplatePairStack`` on local rows — the NESTED path of :mod:`alphafold` (inside a region its entry runs the stock stack body on the blocks it is given); ``output_layer_norm`` on rows | ``shard.local_block`` (a ``dynamic_slice`` of a replicated operand) | row_local |
-| ``modules_multimer.TemplateEmbedding.__call__`` (``modules_multimer.py:783-852``) | THE REGION: ``hk.scan`` over templates summing the single-template row blocks into ``[N/P, N, c]``; ``/ T``; ReLU; ``output_linear`` on rows; rows OUT | same | moves_bytes |
-| ``modules_multimer.SingleTemplateEmbedding.__call__`` (``:863-1001``) | ``construct_input`` on my rows: dgram rows × pseudo-beta mask rows × multichain rows, aatype one-hots (``[1, N, 22]`` column term whole; ``[N/P, 1, 22]`` row term mine), unit vectors ``rigid[my rows, None]⁻¹ ∘ translation[all]`` (``folding_multimer.make_backbone_affine`` on all residues, the frames sliced to my rows), backbone mask rows, ``query_embedding_norm`` on the query rows, the nine ``template_pair_embedding_i`` Linears summed; the (already rebound) ``TemplateEmbeddingIteration`` stack on local rows with the ROW padding mask; ``output_layer_norm`` rows | ``shard.local_block`` | row_local |
-
-Dispatch. Every rebound body runs the STOCK body untouched unless its switch is on: the two ``TemplateEmbedding`` entries build the region only when
-``active()`` (the caller's predicate: the model group is installed and this call is not already inside a region) — otherwise stock; the two
-``SingleTemplateEmbedding`` bodies run their row form only while :func:`template_rows` is set by the enclosing region body — otherwise stock. The
-region is built by ``region`` (:func:`install_template`): the CALLER's region builder in :func:`haiku.region`'s positional form ``(body, rmesh, in_specs,
-out_specs)`` so the caller's trace state is raised inside (the nested template pair stack and its sub-layers dispatch on the caller's predicates);
-the default is :func:`haiku.region`. Inside the body the caller's ``in_region()`` must be True — refused BY NAME otherwise (a caller whose predicates do
-not see this region would build a nested ``shard_map``).
-
-Contract: ``N % P == 0`` at entry (:func:`shard.local_extent` refuses by name — the caller pads the model call or the kit buckets); P = 1 installs
-nothing (the caller gates it); the transcribed files are PINNED (:data:`TEMPL_PIN` = the sha256 keys of :data:`alphafold.PIN`; refused by name on other
-bytes); the trunk plan must already be in the caller's :class:`PatchSet` (``TemplatePairStack.__call__`` / ``TemplateEmbeddingIteration.__call__``
-rebound: an un-rebound stack would run dense sub-layers on a row block). Tree facts the bodies branch on are read from the
-pinned source (:func:`tree_facts`): the monomer ``float32`` cast of the template atom positions under ``global_config.bfloat16`` (cf ``:2145-2146``;
-absent in dl) and the monomer ``output_layer_norm`` class (``common_modules.LayerNorm`` cf ``:2199`` / ``hk.LayerNorm`` dl ``:2028``).
-
-HAZARDS (:data:`TEMPL_HAZARDS`): the monomer region draws ONE ``hk.next_rng_key()`` OUTSIDE the region and splits it per template inside, threading
-each template's key through the per-template map as the batch field :data:`TEMPLATE_KEY_FIELD` (the stock draws ``hk.next_rng_key()`` inside
-``TemplatePairStack`` once per template — not possible under the rng-less region frame; at inference dropout is off and no output depends on the keys;
-the haiku rng sequence after the embedding differs from the stock's); masks enter whole and are sliced per device; module-state trace flag
-(:func:`template_rows`, thread-local). DRY: every collective / slice / spec is :mod:`shard` / :mod:`triatt` / :mod:`haiku`; nothing of :mod:`alphafold`
-is imported — the plan's facts arrive as :func:`install_template` arguments. Standard library at import; jax / haiku inside the bodies.
+The patched methods follow `modules.TemplateEmbedding.__call__` (monomer; cf `modules.py:2215-2280`,
+dl `:2044-2109`), `modules.SingleTemplateEmbedding.__call__` (cf `:2108-2200`, dl `:1941-2029`),
+`modules_multimer.TemplateEmbedding.__call__` (`modules_multimer.py:783-852`) and
+`modules_multimer.SingleTemplateEmbedding.__call__` (`:863-1001`). Here cf and dl name the two
+pinned upstream versions.
 """
+
 from __future__ import annotations
 
 import threading
@@ -46,31 +26,67 @@ from . import _lazy
 from . import haiku as _hk
 from . import shard as _shard
 from . import triatt as _triatt
-from .alphafold import PIN_FILES, _site_norm, check_pin, file_sha       # the family's ONE pin table / pin unit / pin gate / LayerNorm-class choice (alphafold imports this module lazily: no cycle)
+from .alphafold import PIN_FILES, _site_norm, check_pin, file_sha
 
-TEMPL_PIN: Dict[str, str] = {**PIN_FILES["modules"], **PIN_FILES["modules_multimer"]}   # the module files the bodies transcribe (a view of alphafold.PIN)
-TEMPL_HAZARDS = ("monomer_template_keys(one_draw_outside_region,split_per_template;inference_dropout_off)", "masks_replicated(sliced_per_device)",
-                 "module_state_trace_flag(template_rows;thread_local)", "caller_in_region_checked_inside_region(refused_by_name)")
-TEMPL_BODIES = {"TemplateEmbedding.__call__": ("moves_bytes", "cf modules.py:2215-2280 / dl modules.py:2044-2109 (the region; pointwise attention on local points)"),
-                "SingleTemplateEmbedding.__call__": ("row_local", "cf modules.py:2108-2200 / dl modules.py:1941-2029 (feature rows; nested TemplatePairStack)"),
-                "multimer.TemplateEmbedding.__call__": ("moves_bytes", "modules_multimer.py:783-852 (the region; template scan-sum, relu, output_linear on rows)"),
-                "multimer.SingleTemplateEmbedding.__call__": ("row_local", "modules_multimer.py:863-1001 (construct_input rows; nested TemplateEmbeddingIteration stack)"),
-                "dgram_rows": ("row_local", "cf modules.py:1677-1706 = dl modules.py:1517-1546 dgram_from_positions, the i operand sliced to my rows")}
+# Pinned hashes of the module files the bodies transcribe.
+TEMPL_PIN: Dict[str, str] = {**PIN_FILES["modules"], **PIN_FILES["modules_multimer"]}
+TEMPL_HAZARDS = (
+    "monomer_template_keys(drawn_outside_region)",
+    "masks_replicated(sliced_per_device)",
+    "module_state_trace_flag(template_rows;thread_local)",
+    "caller_in_region_checked_inside_region(refused_by_name)",
+)
+TEMPL_BODIES = {
+    "TemplateEmbedding.__call__": (
+        "moves_bytes",
+        (
+            "Runs the template embedding as one region on this device's pair rows, with the pointwise "
+            "attention over local points."
+        ),
+    ),
+    "SingleTemplateEmbedding.__call__": (
+        "row_local",
+        "Builds the single-template features on this device's rows and runs the template pair stack on them.",
+    ),
+    "multimer.TemplateEmbedding.__call__": (
+        "moves_bytes",
+        (
+            "Runs the multimer template embedding as one region on this device's pair rows, summing "
+            "the templates with a scan."
+        ),
+    ),
+    "multimer.SingleTemplateEmbedding.__call__": (
+        "row_local",
+        (
+            "Builds the multimer single-template input on this device's rows and runs the template "
+            "iteration stack on them."
+        ),
+    ),
+    "dgram_rows": ("row_local", "Computes dgram_from_positions for this device's rows only."),
+}
 
-MONOMER_TEMPLATE_FIELDS = ("template_mask", "template_aatype", "template_pseudo_beta", "template_pseudo_beta_mask", "template_all_atom_positions",
-                           "template_all_atom_masks")                                                   # the template_batch leaves the monomer bodies read
+MONOMER_TEMPLATE_FIELDS = (
+    "template_mask",
+    "template_aatype",
+    "template_pseudo_beta",
+    "template_pseudo_beta_mask",
+    "template_all_atom_positions",
+    "template_all_atom_masks",
+)
 MULTIMER_TEMPLATE_FIELDS = ("template_aatype", "template_all_atom_positions", "template_all_atom_mask")
-TEMPLATE_KEY_FIELD = "template_rowpair_key"                                                              # per-template key [T, 2] threaded through the monomer map
+TEMPLATE_KEY_FIELD = "template_rowpair_key"  # Batch field for the per-template rng keys [T, 2] in the monomer path.
 
-_EMPTY: Dict[str, Any] = {"patches": None, "modules": None, "multimer": None, "rmesh": None, "axis": None, "n_gpu": 1, "lever": FAMILY_LEVER,
-                          "active": None, "in_region": None, "region": None, "stock": {}, "bound": {}, "sites": [], "shas": {}, "facts": {},
-                          "regions_built": 0}
+_EMPTY: Dict[str, Any] = {
+    "patches": None, "modules": None, "multimer": None, "rmesh": None, "axis": None, "n_gpu": 1, "lever": FAMILY_LEVER,
+    "active": None, "in_region": None, "region": None, "stock": {}, "bound": {}, "sites": [], "shas": {}, "facts": {},
+    "regions_built": 0,
+}
 _TPLAN: Dict[str, Any] = dict(_EMPTY)
 
 
 class _TraceState(threading.local):
-    """The trace-time switch of the single-template row bodies: raised by the enclosing template region body while it maps the templates (one thread
-    traces a jitted function; a second thread sees its own state)."""
+    """Thread-local counter that makes single-template embeddings run on local rows."""
+
     def __init__(self):
         super().__init__()
         self.rows = 0
@@ -80,7 +96,7 @@ _T = _TraceState()
 
 
 def template_rows() -> bool:
-    """True while a template region body maps its templates: the ``SingleTemplateEmbedding`` bodies run their row form (query / masks are row blocks)."""
+    """Return True while templates are being embedded on local rows."""
     return int(_T.rows) > 0
 
 
@@ -94,94 +110,146 @@ class _RowsFlag:
 
 
 def installed() -> bool:
-    """True while the rebinds of :func:`install_template` are live on the recorded modules (the caller's ``PatchSet.restore()`` ends it)."""
     M, bound = _TPLAN["modules"], _TPLAN["bound"]
-    return M is not None and bool(bound) and getattr(M.TemplateEmbedding, "__call__", None) is bound.get("TemplateEmbedding")
+    return (
+        M is not None
+        and bool(bound)
+        and getattr(M.TemplateEmbedding, "__call__", None) is bound.get("TemplateEmbedding")
+    )
 
 
 def describe() -> Dict[str, Any]:
-    """Evidence words of the template term: ``template`` (``rows`` while installed, else ``replicated``), ``template_sites``, ``template_masks``,
-    ``template_regions_built``, ``template_library`` (short shas), ``template_hazards``."""
-    return {"template": "rows" if installed() else "replicated", "template_sites": ",".join(_TPLAN["sites"]) if installed() else "none",
-            "template_masks": "replicated", "template_regions_built": int(_TPLAN["regions_built"]),
-            "template_library": ",".join(f"{k.rsplit('.', 1)[-1]}:{v[:8]}" for k, v in sorted(_TPLAN["shas"].items())) or "none",
-            "template_hazards": ",".join(TEMPL_HAZARDS)}
+    """Return a summary of the template embedding patches."""
+    return {
+        "template": "rows" if installed() else "replicated",
+        "template_sites": ",".join(_TPLAN["sites"]) if installed() else "none",
+        "template_masks": "replicated",
+        "template_regions_built": int(_TPLAN["regions_built"]),
+        "template_library": ",".join(f"{k.rsplit('.', 1)[-1]}:{v[:8]}" for k, v in sorted(_TPLAN["shas"].items()))
+        or "none",
+        "template_hazards": ",".join(TEMPL_HAZARDS),
+    }
 
 
 def tree_facts(modules: Any) -> Dict[str, Any]:
-    """Facts of the pinned monomer ``SingleTemplateEmbedding.__call__`` source the row body branches on: ``bf16_cast`` — the template atom positions are
-    cast to float32 under ``global_config.bfloat16`` (the 2.3.x multimer-era tree's modules.py:2145-2146; absent in the dl_binder_design monomer tree);
-    ``output_norm_common`` — ``output_layer_norm`` is ``common_modules.LayerNorm`` (cf :2199) rather than ``hk.LayerNorm`` (dl :2028)."""
+    """Scan upstream's monomer `SingleTemplateEmbedding` source for details the patch needs."""
     import inspect  # noqa: PLC0415
+
     src = inspect.getsource(_hk.stock_body(modules.SingleTemplateEmbedding, "__call__"))
-    return {"bf16_cast": "raw_atom_pos = raw_atom_pos.astype(jnp.float32)" in src,
-            "output_norm_common": "common_modules.LayerNorm([-1], True, True, name='output_layer_norm')" in src}
+    return {
+        "bf16_cast": "raw_atom_pos = raw_atom_pos.astype(jnp.float32)" in src,
+        "output_norm_common": "common_modules.LayerNorm([-1], True, True, name='output_layer_norm')" in src,
+    }
 
 
-def dgram_rows(positions_rows: Any, positions_all: Any, num_bins: Any, min_bin: Any, max_bin: Any, lever: str = FAMILY_LEVER):
-    """``dgram_from_positions`` (the 2.3.x tree's modules.py:1677-1706 = dl_binder_design modules.py:1517-1546) for a ROW block: the distogram
-    one-hots ``[n_rows, N, num_bins]`` of ``positions_rows [n_rows, 3]`` (my residues ``i``) against ``positions_all [N, 3]`` (every ``j``) with the
-    stock's exact bin arithmetic (``lower_breaks = linspace(min_bin, max_bin, num_bins)²``, ``upper = [lower[1:], 1e8]``, ``dist2 = Σ (x_i − x_j)²`` with
-    ``keepdims``, ``(dist2 > lower) · (dist2 < upper)`` in float32). ``dgram_rows(x[rows], x, …) == dgram_from_positions(x, …)[rows]`` bit-exact. Accepts
-    ``**config.dgram_features`` / ``**config.prev_pos``."""
+def dgram_rows(
+    positions_rows: Any, positions_all: Any, num_bins: Any, min_bin: Any, max_bin: Any, lever: str = FAMILY_LEVER
+):
+    """Compute distograms for a block of rows against all residues.
+
+    Follows `dgram_from_positions` (the 2.3.x tree's modules.py:1677-1706 = dl_binder_design
+    modules.py:1517-1546). Takes `positions_rows` [n_rows, 3] and `positions_all` [N, 3]. Returns
+    one-hot distance bins [n_rows, N, num_bins] that match upstream's rows bit for bit.
+    """
     jnp = _lazy.jnp(lever)
     lower_breaks = jnp.linspace(min_bin, max_bin, num_bins)
     lower_breaks = jnp.square(lower_breaks)
     upper_breaks = jnp.concatenate([lower_breaks[1:], jnp.array([1e8], dtype=jnp.float32)], axis=-1)
-    dist2 = jnp.sum(jnp.square(jnp.expand_dims(positions_rows, axis=-2) - jnp.expand_dims(positions_all, axis=-3)), axis=-1, keepdims=True)
-    dgram = ((dist2 > lower_breaks).astype(jnp.float32) * (dist2 < upper_breaks).astype(jnp.float32))
+    dist2 = jnp.sum(
+        jnp.square(jnp.expand_dims(positions_rows, axis=-2) - jnp.expand_dims(positions_all, axis=-3)),
+        axis=-1,
+        keepdims=True,
+    )
+    dgram = (dist2 > lower_breaks).astype(jnp.float32) * (dist2 < upper_breaks).astype(jnp.float32)
     return dgram
 
 
-def install_template(patches: Any, modules: Any, multimer: Any = None, *, lever: Optional[str] = None, rmesh: Any, axis: str, n_gpu: int,
-                     active: Callable[[], bool], in_region: Callable[[], bool], region: Optional[Callable[..., Any]] = None,
-                     pin: Optional[Dict[str, str]] = None, _test_single_device_mesh: bool = False) -> List[str]:
-    """Rebind ``modules.TemplateEmbedding.__call__`` + ``modules.SingleTemplateEmbedding.__call__`` (and the two ``modules_multimer`` classes when ``multimer``
-    is given) INTO ``patches`` (the caller's :class:`PatchSet`; its ``restore()`` undoes them) so the template embedding runs as one rows region on ``rmesh``
-    (axis ``axis``, ``n_gpu`` = P). ``active()`` / ``in_region()``: the caller's predicates (build the region here / already inside a region → stock);
-    ``region``: the caller's region builder ``(body, rmesh, in_specs, out_specs) -> mapped`` (default :func:`haiku.region`). Returns the site names.
-    Refused by name: an unpinned tree (:func:`check_pin`)."""
+def install_template(
+    patches: Any,
+    modules: Any,
+    multimer: Any = None,
+    *,
+    lever: Optional[str] = None,
+    rmesh: Any,
+    axis: str,
+    n_gpu: int,
+    active: Callable[[], bool],
+    in_region: Callable[[], bool],
+    region: Optional[Callable[..., Any]] = None,
+    pin: Optional[Dict[str, str]] = None,
+    _test_single_device_mesh: bool = False,
+) -> List[str]:
+    """Patch the template embedding classes to run as one row-sharded region.
+
+    Returns the names of the patched methods. Raises if the module files do not match the pinned hashes.
+    """
     lv = str(lever or FAMILY_LEVER)
     n = int(n_gpu or 0)
     shas = check_pin(modules, multimer, TEMPL_PIN if pin is None else pin, lv)
     facts = tree_facts(modules)
-    reg = region if region is not None else (lambda body, rmesh_, in_specs, out_specs: _hk.region(body, rmesh_, in_specs, out_specs, lever=lv))
+    reg = (
+        region
+        if region is not None
+        else (lambda body, rmesh_, in_specs, out_specs: _hk.region(body, rmesh_, in_specs, out_specs, lever=lv))
+    )
     stock: Dict[str, Any] = {}
     sites: List[str] = []
-    stock["TemplateEmbedding"] = _hk.rebind(patches, modules.TemplateEmbedding, "__call__", _template_embedding_call, lv)
+    stock["TemplateEmbedding"] = _hk.rebind(
+        patches, modules.TemplateEmbedding, "__call__", _template_embedding_call, lv
+    )
     sites.append("TemplateEmbedding.__call__")
-    stock["SingleTemplateEmbedding"] = _hk.rebind(patches, modules.SingleTemplateEmbedding, "__call__", _single_template_call, lv)
+    stock["SingleTemplateEmbedding"] = _hk.rebind(
+        patches, modules.SingleTemplateEmbedding, "__call__", _single_template_call, lv
+    )
     sites.append("SingleTemplateEmbedding.__call__")
     if multimer is not None:
-        stock["multimer.TemplateEmbedding"] = _hk.rebind(patches, multimer.TemplateEmbedding, "__call__", _template_embedding_multimer_call, lv)
+        stock["multimer.TemplateEmbedding"] = _hk.rebind(
+            patches, multimer.TemplateEmbedding, "__call__", _template_embedding_multimer_call, lv
+        )
         sites.append("multimer.TemplateEmbedding.__call__")
-        stock["multimer.SingleTemplateEmbedding"] = _hk.rebind(patches, multimer.SingleTemplateEmbedding, "__call__", _single_template_multimer_call, lv)
+        stock["multimer.SingleTemplateEmbedding"] = _hk.rebind(
+            patches, multimer.SingleTemplateEmbedding, "__call__", _single_template_multimer_call, lv
+        )
         sites.append("multimer.SingleTemplateEmbedding.__call__")
     bound = {"TemplateEmbedding": getattr(modules.TemplateEmbedding, "__call__")}
     _T.rows = 0
-    _TPLAN.update(patches=patches, modules=modules, multimer=multimer, rmesh=rmesh, axis=str(axis), n_gpu=n, lever=lv, active=active, in_region=in_region,
-                  region=reg, stock=stock, bound=bound, sites=sites, shas=shas, facts=facts, regions_built=0)
+    _TPLAN.update(
+        patches=patches,
+        modules=modules,
+        multimer=multimer,
+        rmesh=rmesh,
+        axis=str(axis),
+        n_gpu=n,
+        lever=lv,
+        active=active,
+        in_region=in_region,
+        region=reg,
+        stock=stock,
+        bound=bound,
+        sites=sites,
+        shas=shas,
+        facts=facts,
+        regions_built=0,
+    )
     return list(sites)
 
 
 def forget() -> None:
-    """Drop the recorded plan (after the caller's ``PatchSet.restore()``; :func:`installed` is already False then — this only clears the record)."""
     _TPLAN.clear()
     _TPLAN.update(dict(_EMPTY))
     _T.rows = 0
 
 
-# ----------------------------------------------------------------------------------------------------------------- helpers inside the bodies
 def _refuse_unless_in_region(where: str):
     if not _TPLAN["in_region"]():
-        raise MemLeverRefused(_TPLAN["lever"], f"install_template: the caller's in_region() is False inside the template region ({where}) — pass region= "
-                                                "(the caller's region builder that raises its trace state); a nested shard_map is never built")
+        raise MemLeverRefused(
+            _TPLAN["lever"],
+            f"install_template: the caller's in_region() is False inside the template region ({where}). Pass region= "
+            "with the caller's region builder (nested shard_map is not supported)",
+        )
 
 
-# ----------------------------------------------------------------------------------------------------------------- monomer bodies
 def _template_embedding_call(self, query_embedding, template_batch, mask_2d, is_training):
-    """``modules.TemplateEmbedding.__call__`` (cf modules.py:2215-2280, dl :2044-2109) as ONE rows region: per-template row blocks, the pointwise attention
-    over this device's points, rows out. Outside the model group or inside a region: the stock body."""
     P = _TPLAN
     stock = P["stock"]["TemplateEmbedding"]
     if not (P["active"]() and not P["in_region"]()):
@@ -190,44 +258,57 @@ def _template_embedding_call(self, query_embedding, template_batch, mask_2d, is_
     jax, jnp = _lazy.jax(lv), _lazy.jnp(lv)
     missing = [k for k in MONOMER_TEMPLATE_FIELDS if k not in template_batch]
     if missing:
-        raise MemLeverRefused(lv, f"install_template: template_batch lacks {','.join(missing)} (the monomer template fields the row bodies read)")
+        raise MemLeverRefused(
+            lv, f"install_template: template_batch is missing the monomer template fields {','.join(missing)}"
+        )
     num_templates = template_batch["template_mask"].shape[0]
-    num_channels = (self.config.template_pair_stack.triangle_attention_ending_node.value_dim)
+    num_channels = self.config.template_pair_stack.triangle_attention_ending_node.value_dim
     num_res = query_embedding.shape[0]
-    n_loc = _shard.local_extent(int(num_res), int(P["n_gpu"]), lv)          # N % P != 0 is refused by name (the caller pads / the kit buckets)
+    n_loc = _shard.local_extent(int(num_res), int(P["n_gpu"]), lv)
     query_num_channels = query_embedding.shape[-1]
-    key = M.hk.next_rng_key()                                                # ONE draw outside the region (HAZARD monomer_template_keys)
+    # Draw the per-template keys outside the `shard_map` region, which has no rng. Two keys are
+    # drawn per template, as upstream does.
+    key = M.mapping.sharded_map(lambda _: (M.hk.next_rng_key(), M.hk.next_rng_key())[0], in_axes=0)(
+        template_batch["template_mask"]
+    )
     fields = {k: template_batch[k] for k in MONOMER_TEMPLATE_FIELDS}
     rows, rep = _shard.rows_spec(axis, 3, 0), _shard.replicated_spec()
-    query_rows = _shard.constrain(query_embedding, rmesh)                     # the query pair enters in the row layout
+    query_rows = _shard.constrain(query_embedding, rmesh)
 
     def body(q_rows, mask_full, tb, key_b):
         _refuse_unless_in_region("TemplateEmbedding")
         dtype = q_rows.dtype
         template_mask = tb["template_mask"].astype(dtype)
-        mask_rows = _triatt.mask_rows(mask_full, axis, n_loc)               # my rows of the [N, N] padding mask
+        mask_rows = _triatt.mask_rows(mask_full, axis, n_loc)
         tb = dict(tb)
-        tb[TEMPLATE_KEY_FIELD] = jax.random.split(key_b, num_templates)     # [T, 2]: one key per template, mapped with the template fields
-        # Make sure the weights are shared across templates by constructing the embedder here (stock :2242).
+        tb[TEMPLATE_KEY_FIELD] = key_b
+        # Make sure the weights are shared across templates by constructing the embedder here.
         template_embedder = M.SingleTemplateEmbedding(self.config, self.global_config)
 
         def map_fn(batch):
             return template_embedder(q_rows, batch, mask_rows, is_training)
 
         with _RowsFlag():
-            template_pair_representation = M.mapping.sharded_map(map_fn, in_axes=0)(tb)        # [T, N/P, N, c_t]
-        # Cross attend from the query to the templates along the residue dimension by flattening everything else into the batch dimension —
-        # on THIS device's N/P·N points (stock :2251-2274 on N·N points).
+            template_pair_representation = M.mapping.sharded_map(map_fn, in_axes=0)(tb)  # [T, N/P, N, c_t]
+        # Cross attend from the query to the templates along the residue dimension by flattening
+        # everything else into the batch dimension.
         flat_query = jnp.reshape(q_rows, [n_loc * num_res, 1, query_num_channels])
-        flat_templates = jnp.reshape(jnp.transpose(template_pair_representation, [1, 2, 0, 3]), [n_loc * num_res, num_templates, num_channels])
-        bias = (1e9 * (template_mask[None, None, None, :] - 1.))
+        flat_templates = jnp.reshape(
+            jnp.transpose(template_pair_representation, [1, 2, 0, 3]), [n_loc * num_res, num_templates, num_channels]
+        )
+        bias = 1e9 * (template_mask[None, None, None, :] - 1.0)
         template_pointwise_attention_module = M.Attention(self.config.attention, self.global_config, query_num_channels)
         nonbatched_args = [bias]
         batched_args = [flat_query, flat_templates]
-        embedding = M.mapping.inference_subbatch(template_pointwise_attention_module, self.config.subbatch_size, batched_args=batched_args,
-                                                 nonbatched_args=nonbatched_args, low_memory=not is_training)
+        embedding = M.mapping.inference_subbatch(
+            template_pointwise_attention_module,
+            self.config.subbatch_size,
+            batched_args=batched_args,
+            nonbatched_args=nonbatched_args,
+            low_memory=not is_training,
+        )
         embedding = jnp.reshape(embedding, [n_loc, num_res, query_num_channels])
-        # No gradients if no templates (stock :2278).
+        # No gradients if no templates.
         embedding *= (jnp.sum(template_mask) > 0.).astype(embedding.dtype)
         return embedding
 
@@ -238,8 +319,11 @@ def _template_embedding_call(self, query_embedding, template_batch, mask_2d, is_
 
 
 def _single_template_call(self, query_embedding, batch, mask_2d, is_training):
-    """``modules.SingleTemplateEmbedding.__call__`` (cf modules.py:2108-2200, dl :1941-2029) on my rows: ``query_embedding`` / ``mask_2d`` are ROW blocks
-    ``[N/P, N, ·]``, ``batch`` holds ONE template's whole-N fields (+ :data:`TEMPLATE_KEY_FIELD`). Outside a template region: the stock body."""
+    """Run the monomer single-template embedding on local rows inside a template region.
+
+    `query_embedding` and `mask_2d` are [N/P, N, ...] row blocks. `batch` holds one template's
+    full fields.
+    """
     P = _TPLAN
     stock = P["stock"]["SingleTemplateEmbedding"]
     if not template_rows():
@@ -251,41 +335,58 @@ def _single_template_call(self, query_embedding, batch, mask_2d, is_training):
     dtype = query_embedding.dtype
     num_res = batch["template_aatype"].shape[0]
     n_loc = int(query_embedding.shape[0])
-    assert int(mask_2d.shape[0]) == n_loc and int(mask_2d.shape[1]) == int(num_res), (mask_2d.shape, query_embedding.shape, num_res)
+    assert int(mask_2d.shape[0]) == n_loc and int(mask_2d.shape[1]) == int(num_res), (
+        mask_2d.shape,
+        query_embedding.shape,
+        num_res,
+    )
 
-    def rows_of(x, dim=0):                                                  # my rows of a whole-N per-residue operand
+    def rows_of(x, dim=0):
         return _shard.local_block(x, axis, n_loc, dim)
 
-    num_channels = (self.config.template_pair_stack.triangle_attention_ending_node.value_dim)
+    num_channels = self.config.template_pair_stack.triangle_attention_ending_node.value_dim
     template_mask = batch["template_pseudo_beta_mask"]
     template_mask_2d = rows_of(template_mask)[:, None] * template_mask[None, :]
     template_mask_2d = template_mask_2d.astype(dtype)
 
-    template_dgram = dgram_rows(rows_of(batch["template_pseudo_beta"]), batch["template_pseudo_beta"], lever=lv, **self.config.dgram_features)
+    template_dgram = dgram_rows(
+        rows_of(batch["template_pseudo_beta"]), batch["template_pseudo_beta"], lever=lv, **self.config.dgram_features
+    )
     template_dgram = template_dgram.astype(dtype)
 
     to_concat = [template_dgram, template_mask_2d[:, :, None]]
 
     aatype = jax.nn.one_hot(batch["template_aatype"], 22, axis=-1, dtype=dtype)
 
-    to_concat.append(jnp.tile(aatype[None, :, :], [n_loc, 1, 1]))           # (i, j) ← aatype[j]: every column, my rows
-    to_concat.append(jnp.tile(rows_of(aatype)[:, None, :], [1, num_res, 1]))  # (i, j) ← aatype[i]: my rows' residues
+    to_concat.append(jnp.tile(aatype[None, :, :], [n_loc, 1, 1]))
+    to_concat.append(jnp.tile(rows_of(aatype)[:, None, :], [1, num_res, 1]))
 
     n, ca, c = [residue_constants.atom_order[a] for a in ("N", "CA", "C")]
     raw_atom_pos = batch["template_all_atom_positions"]
-    if P["facts"].get("bf16_cast") and self.global_config.bfloat16:         # cf :2145-2146 (the dl tree has no such line)
+    if P["facts"].get("bf16_cast") and self.global_config.bfloat16:
         raw_atom_pos = raw_atom_pos.astype(jnp.float32)
 
-    rot, trans = quat_affine.make_transform_from_reference(n_xyz=raw_atom_pos[:, n], ca_xyz=raw_atom_pos[:, ca], c_xyz=raw_atom_pos[:, c])
-    points = [jnp.expand_dims(x, axis=-2) for x in jnp.moveaxis(trans, -1, 0)]   # every residue's translation, unstacked as QuatAffine(unstack_inputs=True).translation: [1, N] each
-    rot_rows, trans_rows = rows_of(rot), rows_of(trans)                       # my rows' backbone frames
-    affines = quat_affine.QuatAffine(quaternion=quat_affine.rot_to_quat(rot_rows, unstack_inputs=True), translation=trans_rows, rotation=rot_rows,
-                                     unstack_inputs=True)
-    affine_vec = affines.invert_point(points, extra_dims=1)                  # [N/P, N] each: R_iᵀ (t_j − t_i) for my rows i
+    rot, trans = quat_affine.make_transform_from_reference(
+        n_xyz=raw_atom_pos[:, n], ca_xyz=raw_atom_pos[:, ca], c_xyz=raw_atom_pos[:, c]
+    )
+    points = [jnp.expand_dims(x, axis=-2) for x in jnp.moveaxis(trans, -1, 0)]
+    rot_rows, trans_rows = rows_of(rot), rows_of(trans)
+    affines = quat_affine.QuatAffine(
+        quaternion=quat_affine.rot_to_quat(rot_rows, unstack_inputs=True),
+        translation=trans_rows,
+        rotation=rot_rows,
+        unstack_inputs=True,
+    )
+    # Position of residue j in residue i's frame, as three [N/P, N] arrays.
+    affine_vec = affines.invert_point(points, extra_dims=1)
     inv_distance_scalar = jax.lax.rsqrt(1e-6 + sum([jnp.square(x) for x in affine_vec]))
 
     # Backbone affine mask: whether the residue has C, CA, N (the template mask defined above only considers pseudo CB).
-    template_mask = (batch["template_all_atom_masks"][..., n] * batch["template_all_atom_masks"][..., ca] * batch["template_all_atom_masks"][..., c])
+    template_mask = (
+        batch["template_all_atom_masks"][..., n]
+        * batch["template_all_atom_masks"][..., ca]
+        * batch["template_all_atom_masks"][..., c]
+    )
     template_mask_2d = rows_of(template_mask)[:, None] * template_mask[None, :]
 
     inv_distance_scalar *= template_mask_2d.astype(inv_distance_scalar.dtype)
@@ -300,65 +401,77 @@ def _single_template_call(self, query_embedding, batch, mask_2d, is_training):
 
     to_concat.append(template_mask_2d[..., None])
 
-    act = jnp.concatenate(to_concat, axis=-1)                                # [N/P, N, 88]
+    act = jnp.concatenate(to_concat, axis=-1)  # [N/P, N, 88]
 
     # Mask out non-template regions so we don't get arbitrary values in the distogram for these regions.
     act *= template_mask_2d[..., None]
 
     act = common_modules.Linear(num_channels, initializer="relu", name="embedding2d")(act)
 
-    # the template pair stack on my rows: the trunk plan's rebound entry runs the stock stack body on the blocks it is given inside a region
-    act = M.TemplatePairStack(self.config.template_pair_stack, self.global_config)(act, mask_2d, is_training, safe_key=M.prng.SafeKey(batch[TEMPLATE_KEY_FIELD]))
+    act = M.TemplatePairStack(self.config.template_pair_stack, self.global_config)(
+        act, mask_2d, is_training, safe_key=M.prng.SafeKey(batch[TEMPLATE_KEY_FIELD])
+    )
 
-    act = _site_norm(M, "output_layer_norm")(act)                         # cf modules.py:2199 common_modules.LayerNorm / dl modules.py:2028 hk.LayerNorm (the tree's pair LayerNorm class)
+    # Upstream sources differ here: some use `common_modules.LayerNorm`, others `hk.LayerNorm`.
+    act = _site_norm(M, "output_layer_norm")(act)
     return act
 
 
-# ----------------------------------------------------------------------------------------------------------------- multimer bodies
-def _template_embedding_multimer_call(self, query_embedding, template_batch, padding_mask_2d, multichain_mask_2d, is_training, safe_key=None):
-    """``modules_multimer.TemplateEmbedding.__call__`` (modules_multimer.py:783-852) as ONE rows region: the per-template row blocks summed by ``hk.scan``,
-    ``/ T``, ReLU, ``output_linear`` — rows out. Outside the model group or inside a region: the stock body."""
+def _template_embedding_multimer_call(
+    self, query_embedding, template_batch, padding_mask_2d, multichain_mask_2d, is_training, safe_key=None
+):
+    """Run the multimer template embedding as one row-sharded region when active."""
     P = _TPLAN
     stock = P["stock"]["multimer.TemplateEmbedding"]
     if not (P["active"]() and not P["in_region"]()):
-        return stock(self, query_embedding, template_batch, padding_mask_2d, multichain_mask_2d, is_training, safe_key=safe_key)
+        return stock(
+            self, query_embedding, template_batch, padding_mask_2d, multichain_mask_2d, is_training, safe_key=safe_key
+        )
     MM, rmesh, axis, lv = P["multimer"], P["rmesh"], P["axis"], P["lever"]
     jax, jnp = _lazy.jax(lv), _lazy.jnp(lv)
     missing = [k for k in MULTIMER_TEMPLATE_FIELDS if k not in template_batch]
     if missing:
-        raise MemLeverRefused(lv, f"install_template: template_batch lacks {','.join(missing)} (the multimer template fields the row bodies read)")
+        raise MemLeverRefused(
+            lv, f"install_template: template_batch is missing the multimer template fields {','.join(missing)}"
+        )
     c = self.config
     if safe_key is None:
-        safe_key = MM.prng.SafeKey(MM.hk.next_rng_key())                     # stock :812-813 — outside the region, at the stock's position
+        # Draw the key outside `shard_map`, at the same point as upstream.
+        safe_key = MM.prng.SafeKey(MM.hk.next_rng_key())
 
     num_templates = template_batch["template_aatype"].shape[0]
     num_res, _, query_num_channels = query_embedding.shape
-    n_loc = _shard.local_extent(int(num_res), int(P["n_gpu"]), lv)          # N % P != 0 is refused by name
+    n_loc = _shard.local_extent(int(num_res), int(P["n_gpu"]), lv)
     safe_key, unsafe_key = safe_key.split()
-    unsafe_keys = jax.random.split(unsafe_key._key, num_templates)           # stock :830-831
+    unsafe_keys = jax.random.split(unsafe_key._key, num_templates)
     fields = {k: template_batch[k] for k in MULTIMER_TEMPLATE_FIELDS}
     rows, rep = _shard.rows_spec(axis, 3, 0), _shard.replicated_spec()
     query_rows = _shard.constrain(query_embedding, rmesh)
 
     def body(q_rows, pad_full, multi_full, tb, ukeys):
         _refuse_unless_in_region("multimer.TemplateEmbedding")
-        pad_rows = _triatt.mask_rows(pad_full, axis, n_loc)                 # my rows of the [N, N] padding / multichain masks
+        pad_rows = _triatt.mask_rows(pad_full, axis, n_loc)
         multi_rows = _triatt.mask_rows(multi_full, axis, n_loc)
-        # Embed each template separately (stock :819-828).
+        # Embed each template separately (upstream modules_multimer.py:819-828).
         template_embedder = MM.SingleTemplateEmbedding(self.config, self.global_config)
 
         def partial_template_embedder(template_aatype, template_all_atom_positions, template_all_atom_mask, unsafe_key):
             safe_key = MM.prng.SafeKey(unsafe_key)
-            return template_embedder(q_rows, template_aatype, template_all_atom_positions, template_all_atom_mask, pad_rows, multi_rows,
-                                     is_training, safe_key)
+            return template_embedder(
+                q_rows, template_aatype, template_all_atom_positions, template_all_atom_mask, pad_rows, multi_rows,
+                is_training, safe_key,
+            )
 
         def scan_fn(carry, x):
             return carry + partial_template_embedder(*x), None
 
         scan_init = jnp.zeros((n_loc, num_res, c.num_channels), dtype=q_rows.dtype)
         with _RowsFlag():
-            summed_template_embeddings, _ = MM.hk.scan(scan_fn, scan_init, (tb["template_aatype"], tb["template_all_atom_positions"],
-                                                                          tb["template_all_atom_mask"], ukeys))
+            summed_template_embeddings, _ = MM.hk.scan(
+                scan_fn,
+                scan_init,
+                (tb["template_aatype"], tb["template_all_atom_positions"], tb["template_all_atom_mask"], ukeys),
+            )
 
         embedding = summed_template_embeddings / num_templates
         embedding = jax.nn.relu(embedding)
@@ -371,18 +484,26 @@ def _template_embedding_multimer_call(self, query_embedding, template_batch, pad
     return _shard.constrain(out, rmesh)
 
 
-def _single_template_multimer_call(self, query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, padding_mask_2d,
-                                   multichain_mask_2d, is_training, safe_key):
-    """``modules_multimer.SingleTemplateEmbedding.__call__`` (modules_multimer.py:863-1001) on my rows: ``query_embedding``, ``padding_mask_2d`` and
-    ``multichain_mask_2d`` are ROW blocks; the template fields are whole-N. Outside a template region: the stock body."""
+def _single_template_multimer_call(
+    self, query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, padding_mask_2d,
+    multichain_mask_2d, is_training, safe_key,
+):
+    """Run the multimer single-template embedding on local rows inside a template region."""
     P = _TPLAN
     stock = P["stock"]["multimer.SingleTemplateEmbedding"]
     if not template_rows():
-        return stock(self, query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, padding_mask_2d,
-                     multichain_mask_2d, is_training, safe_key)
+        return stock(
+            self, query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask,
+            padding_mask_2d, multichain_mask_2d, is_training, safe_key,
+        )
     MM, axis, lv = P["multimer"], P["axis"], P["lever"]
     jax, jnp = _lazy.jax(lv), _lazy.jnp(lv)
-    modules, common_modules, geometry, folding_multimer = MM.modules, MM.common_modules, MM.geometry, MM.folding_multimer
+    modules, common_modules, geometry, folding_multimer = (
+        MM.modules,
+        MM.common_modules,
+        MM.geometry,
+        MM.folding_multimer,
+    )
     gc = self.global_config
     c = self.config
     assert padding_mask_2d.dtype == query_embedding.dtype
@@ -390,25 +511,31 @@ def _single_template_multimer_call(self, query_embedding, template_aatype, templ
     num_channels = self.config.num_channels
     n_loc = int(query_embedding.shape[0])
 
-    def rows_of(x, dim=0):                                                  # my rows of a whole-N per-residue operand
+    def rows_of(x, dim=0):
         return _shard.local_block(x, axis, n_loc, dim)
 
-    def construct_input(query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, multichain_mask_2d):
-        # Compute distogram feature for the template (stock :897-908) — rows i mine, columns j all.
-        template_positions, pseudo_beta_mask = modules.pseudo_beta_fn(template_aatype, template_all_atom_positions, template_all_atom_mask)
-        pseudo_beta_mask_2d = (rows_of(pseudo_beta_mask)[:, None] * pseudo_beta_mask[None, :])
+    def construct_input(
+        query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, multichain_mask_2d
+    ):
+        # Compute distogram feature for the template, local rows against all columns.
+        template_positions, pseudo_beta_mask = modules.pseudo_beta_fn(
+            template_aatype, template_all_atom_positions, template_all_atom_mask
+        )
+        pseudo_beta_mask_2d = rows_of(pseudo_beta_mask)[:, None] * pseudo_beta_mask[None, :]
         pseudo_beta_mask_2d *= multichain_mask_2d
-        template_dgram = dgram_rows(rows_of(template_positions), template_positions, lever=lv, **self.config.dgram_features)
+        template_dgram = dgram_rows(
+            rows_of(template_positions), template_positions, lever=lv, **self.config.dgram_features
+        )
         template_dgram *= pseudo_beta_mask_2d[..., None]
         template_dgram = template_dgram.astype(dtype)
         pseudo_beta_mask_2d = pseudo_beta_mask_2d.astype(dtype)
         to_concat = [(template_dgram, 1), (pseudo_beta_mask_2d, 0)]
 
         aatype = jax.nn.one_hot(template_aatype, 22, axis=-1, dtype=dtype)
-        to_concat.append((aatype[None, :, :], 1))                            # [1, N, 22]: the column term, whole (broadcast over my rows)
-        to_concat.append((rows_of(aatype)[:, None, :], 1))                   # [N/P, 1, 22]: the row term, my rows
+        to_concat.append((aatype[None, :, :], 1))  # [1, N, 22] column term.
+        to_concat.append((rows_of(aatype)[:, None, :], 1))  # [N/P, 1, 22] row term.
 
-        # Compute a feature representing the normalized vector between each backbone affine (stock :915-937): my rows' frames against every translation.
+        # Compute a feature representing the normalized vector between each backbone affine.
         raw_atom_pos = template_all_atom_positions
         if gc.bfloat16:
             # Vec3Arrays are required to be float32
@@ -417,7 +544,7 @@ def _single_template_multimer_call(self, query_embedding, template_aatype, templ
         atom_pos = geometry.Vec3Array.from_array(raw_atom_pos)
         rigid, backbone_mask = folding_multimer.make_backbone_affine(atom_pos, template_all_atom_mask, template_aatype)
         points = rigid.translation
-        rigid_rows = jax.tree_util.tree_map(rows_of, rigid)                  # my rows' backbone frames
+        rigid_rows = jax.tree_util.tree_map(rows_of, rigid)
         rigid_vec = rigid_rows[:, None].inverse().apply_to_point(points)
         unit_vector = rigid_vec.normalized()
         unit_vector = [unit_vector.x, unit_vector.y, unit_vector.z]
@@ -434,17 +561,23 @@ def _single_template_multimer_call(self, query_embedding, template_aatype, templ
         to_concat.extend([(x, 0) for x in unit_vector])
         to_concat.append((backbone_mask_2d, 0))
 
-        query_embedding = common_modules.LayerNorm(axis=[-1], create_scale=True, create_offset=True, name="query_embedding_norm")(query_embedding)
-        # Allow the template embedder to see the query embedding (my rows of it).
+        query_embedding = common_modules.LayerNorm(
+            axis=[-1], create_scale=True, create_offset=True, name="query_embedding_norm"
+        )(query_embedding)
+        # Allow the template embedder to see the query embedding.
         to_concat.append((query_embedding, 1))
 
         act = 0
 
         for i, (x, n_input_dims) in enumerate(to_concat):
-            act += common_modules.Linear(num_channels, num_input_dims=n_input_dims, initializer="relu", name=f"template_pair_embedding_{i}")(x)
+            act += common_modules.Linear(
+                num_channels, num_input_dims=n_input_dims, initializer="relu", name=f"template_pair_embedding_{i}"
+            )(x)
         return act
 
-    act = construct_input(query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, multichain_mask_2d)
+    act = construct_input(
+        query_embedding, template_aatype, template_all_atom_positions, template_all_atom_mask, multichain_mask_2d
+    )
 
     template_iteration = MM.TemplateEmbeddingIteration(c.template_pair_stack, gc, name="template_embedding_iteration")
 
@@ -452,7 +585,6 @@ def _single_template_multimer_call(self, query_embedding, template_aatype, templ
         act, safe_key = x
 
         safe_key, safe_subkey = safe_key.split()
-        # the trunk plan's rebound entry: inside a region it runs the stock block on the row block with the ROW padding mask it is given
         act = template_iteration(act=act, pair_mask=padding_mask_2d, is_training=is_training, safe_key=safe_subkey)
         return (act, safe_key)
 

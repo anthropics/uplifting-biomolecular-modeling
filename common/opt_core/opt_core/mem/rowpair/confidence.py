@@ -1,131 +1,106 @@
 # The finishing statements below reproduce the Protenix confidence head's single-device statements (Protenix: Copyright ByteDance and
 # affiliates, Apache License 2.0, http://www.apache.org/licenses/LICENSE-2.0); this module is a derived work under those terms, and the
 # licence text is carried beside it as confidence.PROTENIX_LICENSE.
-"""The pair-conditioned confidence head under row sharding — engine-agnostic row-block reductions of AF3-style confidence summaries
-(tensors in, tensors out; key names, dict layout and file writing are the engine adapter's).
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): the confidence summaries are
+# computed from blocks of rows that are split across GPUs.
+"""Row-sharded reductions for AF3-style confidence summaries.
 
-The confidence pairformer runs on the primitives of :mod:`.trimul` / :mod:`.triatt` / :mod:`.transition` like the trunk. What is
-specific to the head: the PAE / PDE logits ``[N, N, b]`` are produced per row and must never be materialised whole for large N, yet
-every AF3-style summary statistic is a function of per-(i, j) expected values::
+PAE and PDE logits [N, N, bins] are processed in row blocks and never held in full. A context is the
+token subset that one TM summary covers, such as all tokens, one chain, or a chain pair.
 
-    E[i, j]    = sum_b softmax(logits[i, j, :])[b] * center[b]            (expected PAE / PDE)
-    TM_d[i, j] = sum_b softmax(pae_logits[i, j, :])[b] * w_d[b],           w_d[b] = 1 / (1 + (center[b] / d0(N_d))^2)
+With `finish="exact"`, each context's TM matrix is gathered so that rank 0 can finish with the
+single-device code, verbatim, on tensors of the same shapes. With `finish="rowsum"`, rank 0 gathers
+per-row sums instead, so the summation order differs from upstream.
 
-where d0 is the TM-score normalisation and ``N_d`` the size of the token subset ("context") the statistic is evaluated on::
-
-    FULL          N_d = N            -> ptm  (mean_j TM, max over rows with a frame); iptm (mean over j in a different chain, max over framed rows)
-    CHAIN a       N_d = |a|          -> chain_ptm[a]
-    PAIR (a, b)   N_d = |a| + |b|    -> chain_pair_iptm[a, b] (a < b; symmetric fill) -> chain_iptm[a] (mean over pairs touching a whose first
-                                        chain has a frame) -> chain_pair_iptm_global (ligand-aware mix of chain_iptm)
-    gpde family   sum_ij pde_ij * contact_ij / sum_ij contact_ij over (all | chain a x chain a | chain a x chain b)
-
-:meth:`RowBlockReducer.consume` ``(c0, c1, pae_logits_rows, pde_logits_rows, contact_rows)`` is called by the owning rank for consecutive
-row blocks ``[c0, c1)`` of its shard; only ``[c, N, b]`` tensors exist at any time. :meth:`RowBlockReducer.finalize` ``(bounds)`` (collective;
-every rank calls it with the list of per-rank ``(q0, q1)`` row bounds — ``Layout.bounds``) returns the finished statistics on rank 0.
-
-Two finishing regimes (both produce the same keys):
-
-  ``finish="exact"``   keep the fp32 row pieces ``TM_d[i, cols(d)]`` (about 3N floats per row in total), gather each context's ``[N_d, N_d]``
-                       matrix to rank 0 (one context at a time, freed immediately) and apply the single-device post-contraction statements
-                       verbatim on tensors of the SAME shape the single-device code uses -> the reductions run in the same order -> bit-exact
-                       identical results whenever the per-element steps (softmax over b, ``(p*w).sum(-1)``, ``p @ centers``) are shape-invariant
-                       (the family's tests state where). Rank-0 transient: ``max_d N_d^2`` fp32 (<= ``4 N^2`` bytes) + the ``[N, N]`` fp32
-                       expected-PDE and contact matrices for the gpde family.
-  ``finish="rowsum"``  reduce every piece to per-row sums on the owning rank and gather only ``O(N * n_ctx)`` scalars + ``[C, C]`` tables;
-                       finish with sum / count. Summation order differs from the single-device code -> |diff| ~ 1e-7 (a STATED tolerance
-                       class, never asserted bit-exact), minimal traffic / memory.
-
-int32 rule: callers choose the row block ``c`` such that ``c * N * b < 2**31`` (:func:`max_row_chunk`; asserted).
-
-API:
-    tm_bin_centers(min_bin, max_bin, no_bins) / tm_d0(N) / tm_bin_weight(N_d, centers_cpu, device)
-    expected_value_rows(logits_rows, centers_dev)        ``(prob [1, c, N, b], prob @ centers [1, c, N])`` fp32, leading batch dim kept so the
-                                                         statements are literally the single-device ones
-    ChainIndex(asym_id, has_frame, token_is_ligand)      chain bookkeeping (ids remapped contiguous); ``.contexts(centers_cpu, device)``
-    ContextReducer(contexts, r0, r1, bounds=, form=auto|block|sub)   the ONE row-piece / gather mechanism: ``.consume(i0, i1, probs)`` (LOCAL rows,
-                                                         probs ``[*lead, w, N, bins]``) / ``.gather(k)`` / ``.finalize(finish)`` -> per-context
-                                                         ``[*lead, n_D, n_D]`` on rank 0 for the engine's own finishing statements
-    RowBlockReducer(chains, r0, r1, device, pae_bins=, pde_bins=, finish=, eps=, keep_value_rows=)   ``.consume(...)`` / ``.finalize(bounds)``
-    gpde_from_full(token_pair_pde, contact_probs, chains, eps)   the single-device gpde statements on full matrices
-    max_row_chunk(N, bins=64, cap=128)                   the largest row block on the 128-grid divisors honouring the int32 rule
-    per_row_outputs_to_rank0(rows_shard, layout)         ``[R, ...] -> [N, ...]`` on rank 0 (plddt / per-token rows the writer needs whole)
-    gather_single_rows(s_shard, layout)                  a row-sharded single-representation update back to replicated ``[N, c_s]``
+`expected_value_rows` and `gpde_from_full` also copy the single-device code.
 """
+
 from __future__ import annotations
 
 import functools
-import math  # noqa: F401  (kept for engine finishing statements handed this module's namespace)
+import math  # noqa: F401
 from dataclasses import dataclass, field  # noqa: F401
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import RowpairRefused
 from ._torch import dist, torch
-from .dist import Layout, all_gather_rows, gather_cat_to_rank0, gather_cat_to_rank0_host, gather_rows_to_rank0, is_dist, world
+from .dist import (
+    Layout,
+    all_gather_rows,
+    gather_cat_to_rank0,
+    gather_cat_to_rank0_host,
+    gather_rows_to_rank0,
+    is_dist,
+    world,
+)
 
-__all__ = ["FULL", "CHAIN", "PAIR", "FINISHES", "AF3_SUMMARIES", "tm_bin_centers", "tm_d0", "tm_bin_weight", "expected_value_rows", "Context", "ChainIndex",
-           "ContextReducer", "RowBlockReducer", "gpde_from_full", "max_row_chunk", "per_row_outputs_to_rank0", "gather_single_rows", "gather_cat_to_rank0",
-           "FastContextReducer", "BothContextReducer", "context_reducer_for_layout", "conf_reducer_word", "context_labels", "ptm_contexts_from_labels", "CONF_REDUCERS",
-           "ENV_CONF_REDUCER", "ENV_CONF_GATHER_MB"]
+__all__ = [
+    "FULL", "CHAIN", "PAIR", "FINISHES", "AF3_SUMMARIES", "tm_bin_centers", "tm_d0", "tm_bin_weight",
+    "expected_value_rows", "Context", "ChainIndex", "ContextReducer", "RowBlockReducer", "gpde_from_full",
+    "max_row_chunk", "per_row_outputs_to_rank0", "gather_single_rows", "gather_cat_to_rank0", "FastContextReducer",
+    "BothContextReducer", "context_reducer_for_layout", "conf_reducer_word", "context_labels",
+    "ptm_contexts_from_labels", "CONF_REDUCERS", "ENV_CONF_REDUCER", "ENV_CONF_GATHER_MB",
+]
 
 FINISHES = ("exact", "rowsum")
-# The AF3-family summary set (the OUTPUT CONTRACT of the OpenFold3 head; an engine with another summary
-# definition uses the mechanism — contexts, row pieces, finishers — with its own statistic table, never this list bent to fit):
-AF3_SUMMARIES = ("ptm", "iptm", "chain_ptm", "chain_pair_iptm", "chain_iptm", "chain_pair_iptm_global", "gpde", "chain_gpde", "chain_pair_gpde")
+# AF3-style summary names. OpenFold3 uses only some of them.
+AF3_SUMMARIES = (
+    "ptm", "iptm", "chain_ptm", "chain_pair_iptm", "chain_iptm", "chain_pair_iptm_global", "gpde",
+    "chain_gpde", "chain_pair_gpde",
+)
 
 
 def _no_grad(fn):
-    """``torch.no_grad()`` applied at CALL time (the module imports torch lazily)."""
+    """Apply torch.no_grad() at call time, since torch is imported lazily."""
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         with torch.no_grad():
             return fn(*args, **kwargs)
+
     return wrapper
 
 
 FULL, CHAIN, PAIR = "full", "chain", "pair"
 
 
-# ----------------------------------------------------------------------------- TM helpers
 def tm_bin_centers(min_bin: float, max_bin: float, no_bins: int) -> torch.Tensor:
-    """Bin centres exactly as the AF3-style head computes them (CPU fp32 linspace + half width)."""
+    """Return bin centers as the AF3-style head computes them."""
     bin_width = (max_bin - min_bin) / no_bins
     boundaries = torch.linspace(start=min_bin, end=max_bin - bin_width, steps=no_bins)
     return boundaries + 0.5 * bin_width
 
 
 def tm_d0(N: int) -> float:
-    """TM-score normalisation constant d0(N) = 1.24 (max(N,19) - 15)^(1/3) - 1.8."""
+    """Return the TM-score normalization d0(N)."""
     return 1.24 * (max(N, 19) - 15) ** (1 / 3) - 1.8
 
 
 def tm_bin_weight(N_d: int, centers_cpu: torch.Tensor, device) -> torch.Tensor:
-    """w_d[b] = 1 / (1 + (center_b / d0(N_d))^2), computed on CPU fp32 then moved (engine order)."""
+    """Return TM bin weights 1 / (1 + (center / d0(N_d))^2), computed on CPU in fp32."""
     return (1 / (1 + (centers_cpu / tm_d0(N_d)) ** 2)).to(device)
 
 
 def expected_value_rows(logits_rows: torch.Tensor, centers_dev: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """softmax over bins -> (prob [1,c,N,b], prob @ centers [1,c,N]); fp32; leading batch dim kept
-    so the statements are literally the single-device ones."""
+    """Return probabilities and expected values for logits [rows, N, bins], adding a batch dim."""
     prob = torch.nn.functional.softmax(logits_rows.unsqueeze(0), dim=-1)
     return prob, prob @ centers_dev
 
 
-# ----------------------------------------------------------------------------- chains / contexts
 @dataclass
 class Context:
     kind: str
     a: int = -1
     b: int = -1
-    mask: Optional[torch.Tensor] = None   # bool [N] (None for FULL)
+    mask: Optional[torch.Tensor] = None  # bool [N], None for the full context
     N_d: int = 0
-    w: Optional[torch.Tensor] = None      # [b] on device
+    w: Optional[torch.Tensor] = None  # TM bin weights [bins] on device
 
 
 class ChainIndex:
-    """Chain bookkeeping shared by all reductions (remap to contiguous ids like the engine does)."""
+    """Per-chain masks, sizes and flags, with chain ids remapped to be contiguous."""
 
-    def __init__(self, asym_id: torch.Tensor, has_frame: torch.Tensor,
-                 token_is_ligand: Optional[torch.Tensor] = None):
+    def __init__(self, asym_id: torch.Tensor, has_frame: torch.Tensor, token_is_ligand: Optional[torch.Tensor] = None):
         asym_raw = asym_id.long()
         uniq = torch.unique(asym_raw)
         if len(uniq) != int(asym_raw.max().item()) + 1:
@@ -145,28 +120,41 @@ class ChainIndex:
             token_is_ligand = torch.zeros_like(asym, dtype=torch.bool)
         self.token_is_ligand = token_is_ligand.bool()
         self.chain_is_ligand = [
-            bool((self.token_is_ligand[self.masks[a]].sum() >= self.masks[a].sum() // 2).item())
-            for a in range(self.C)
+            bool((self.token_is_ligand[self.masks[a]].sum() >= self.masks[a].sum() // 2).item()) for a in range(self.C)
         ]
 
     def contexts(self, centers_cpu: torch.Tensor, device) -> List[Context]:
         ctxs = [Context(FULL, N_d=self.N, w=tm_bin_weight(self.N, centers_cpu, device))]
         for a in range(self.C):
-            ctxs.append(Context(CHAIN, a=a, mask=self.masks[a], N_d=self.sizes[a],
-                                w=tm_bin_weight(self.sizes[a], centers_cpu, device)))
+            ctxs.append(
+                Context(
+                    CHAIN,
+                    a=a,
+                    mask=self.masks[a],
+                    N_d=self.sizes[a],
+                    w=tm_bin_weight(self.sizes[a], centers_cpu, device),
+                )
+            )
         for a in range(self.C):
             for b in range(a + 1, self.C):
                 n = self.sizes[a] + self.sizes[b]
-                ctxs.append(Context(PAIR, a=a, b=b, mask=self.masks[a] | self.masks[b], N_d=n,
-                                    w=tm_bin_weight(n, centers_cpu, device)))
+                ctxs.append(
+                    Context(
+                        PAIR,
+                        a=a,
+                        b=b,
+                        mask=self.masks[a] | self.masks[b],
+                        N_d=n,
+                        w=tm_bin_weight(n, centers_cpu, device),
+                    )
+                )
         return ctxs
 
     def contexts_lite(self, centers_cpu: torch.Tensor, device) -> List[Context]:
-        """The SAME context list as :meth:`contexts` (kinds, ``a`` / ``b``, ``N_d``, weights of identical VALUES) without the ``C²`` device
-        masks (``mask=None`` on every context: the structure is ``kind / a / b`` over ``self.asym``, the label vector a
-        :class:`FastContextReducer` takes as ``labels=``) and with ``w`` cached per distinct ``N_d`` (``tm_bin_weight`` is a function of
-        ``N_d`` only) — at most ``#distinct N_d`` host->device copies instead of ``1 + C + C(C-1)/2``. Contexts of equal size share one weight
-        TENSOR, so a reducer's ``block`` form makes one pass per size (the ``sub`` form's per-context statement is unchanged by sharing)."""
+        """Return the same contexts as `contexts`, without masks and with weights shared by size.
+
+        Use them only with `FastContextReducer`, which takes `self.asym` as its labels.
+        """
         w_by_n: Dict[int, object] = {}
 
         def w(n: int):
@@ -174,24 +162,28 @@ class ChainIndex:
             if t is None:
                 t = w_by_n[int(n)] = tm_bin_weight(int(n), centers_cpu, device)
             return t
+
         ctxs = [Context(FULL, N_d=self.N, w=w(self.N))]
         for a in range(self.C):
             ctxs.append(Context(CHAIN, a=a, mask=None, N_d=self.sizes[a], w=w(self.sizes[a])))
         for a in range(self.C):
             for b in range(a + 1, self.C):
-                ctxs.append(Context(PAIR, a=a, b=b, mask=None, N_d=self.sizes[a] + self.sizes[b], w=w(self.sizes[a] + self.sizes[b])))
+                ctxs.append(
+                    Context(
+                        PAIR, a=a, b=b, mask=None, N_d=self.sizes[a] + self.sizes[b], w=w(self.sizes[a] + self.sizes[b])
+                    )
+                )
         return ctxs
 
 
-# ----------------------------------------------------------------------------- structured contexts from ONE label vector (no per-context mask / sync)
-ENV_CONF_REDUCER = "ROWPAIR_CONF_REDUCER"            # classic (default) | fast | both — read by conf_reducer_word / context_reducer_for_layout
-ENV_CONF_GATHER_MB = "ROWPAIR_CONF_GATHER_MB"        # FastContextReducer.finalize: rank-0 byte budget per batched gather (MiB, default 512)
+ENV_CONF_REDUCER = "ROWPAIR_CONF_REDUCER"  # `classic` (default), `fast` or `both`.
+# Rank-0 buffer budget per batched gather in `FastContextReducer.finalize`, in MiB (default 512).
+ENV_CONF_GATHER_MB = "ROWPAIR_CONF_GATHER_MB"
 CONF_REDUCERS = ("classic", "fast", "both")
 
 
 def context_labels(asym_id, token_mask=None):
-    """The ONE index source of :class:`FastContextReducer`: ``labels [N]`` int64 = ``asym_id`` where ``token_mask`` (None = every token) else
-    ``-1`` (a token in no context). Same device as ``asym_id``; no host sync."""
+    """Return per-token chain labels [N], with -1 for masked-out tokens."""
     asym_l = asym_id.reshape(-1).long()
     if token_mask is None:
         return asym_l.clone()
@@ -200,50 +192,54 @@ def context_labels(asym_id, token_mask=None):
 
 
 def conf_reducer_word(reducer: Optional[str] = None) -> str:
-    """The context-reducer choice in force: ``reducer`` when given, else ``ROWPAIR_CONF_REDUCER``, else ``classic``; one of
-    ``CONF_REDUCERS`` (``classic`` | ``fast`` | ``both``) or :class:`RowpairRefused` naming the lever."""
+    """Return the context reducer name from the argument or ROWPAIR_CONF_REDUCER."""
     import os
+
     word = (reducer if reducer is not None else os.environ.get(ENV_CONF_REDUCER, "")).strip().lower() or "classic"
     if word not in CONF_REDUCERS:
-        raise RowpairRefused(f"{ENV_CONF_REDUCER}={word!r}: one of {CONF_REDUCERS} is required")
+        raise RowpairRefused(f"invalid {ENV_CONF_REDUCER} value {word!r}, expected one of {CONF_REDUCERS}")
     return word
 
 
-def ptm_contexts_from_labels(asym_id, token_mask, make: Callable, *, want_full: bool = True, want_chain_ptm: bool = True, want_chain_pair: bool = True,
-                             masks: Optional[bool] = None, reducer: Optional[str] = None):
-    """The AF3-family TM context LIST an engine's ``compute_ptm`` / ``compute_chain_ptm`` / ``compute_chain_pair_iptm`` evaluate, built from
-    ONE label vector without a per-context ``.item()``: ``make(key, n, chains, mask)`` is the ENGINE's context factory (its own ``bin_weight`` /
-    ``num_tokens_considered`` statements fed the integer count ``n``, cached per ``n`` exactly as its masked form caches per ``int(mask.sum())``
-    — so equal-size contexts share one weight tensor the same way) and receives, in this order::
+def ptm_contexts_from_labels(
+    asym_id,
+    token_mask,
+    make: Callable,
+    *,
+    want_full: bool = True,
+    want_chain_ptm: bool = True,
+    want_chain_pair: bool = True,
+    masks: Optional[bool] = None,
+    reducer: Optional[str] = None,
+):
+    """Build TM contexts from one chain-label vector, avoiding per-context host syncs.
 
-        ("full", n_full, None, mask)                            n_full = #tokens with token_mask            (want_full)
-        (("chain", key_a), n_a, (a,), mask)   for a ascending    key_a = the element of ``torch.unique(asym_id).tolist()`` (the engine dtype's
-                                                                Python type, i.e. what ``aid.item()`` gives), a = int label  (want_chain_ptm)
-        (("pair", i, j), n_i + n_j, (a_i, a_j), mask)  for i < j i, j index ``unique_chains``                 (want_chain_pair)
-
-    where the counts are of MASKED-IN tokens per label from ONE ``bincount`` (asym ids must be non-negative integer-valued) and ``mask`` is the
-    context's ``[N]`` bool device mask (the masked statements' ``token_mask & (asym == a)`` / pair unions — elementwise device ops, no sync)
-    when ``masks`` is true, else ``None``. ``masks=None`` decides by the reducer in force (:func:`conf_reducer_word` of ``reducer`` /
-    ``ROWPAIR_CONF_REDUCER``): the ``fast`` reducer needs none (no ``C²`` masks are built), ``classic`` / ``both`` need them. Returns
-    ``(contexts, unique_chains, labels, n_by_chain)``: ``unique_chains`` = ``torch.unique(asym_id.long()).tolist()`` (ints, over ALL tokens like
-    the masked statements' ``torch.unique(asym_l)``), ``labels`` = :func:`context_labels` (hand it to the reducer as ``labels=``), ``n_by_chain``
-    ``{label: count}``. Host syncs: 3 (two ``tolist`` of C values, one of the counts), whatever the context count."""
+    `make(key, n, chains, mask)` builds one context. Chain ids must be non-negative integers.
+    Returns (contexts, unique_chains, labels, n_by_chain).
+    """
     if masks is None:
         masks = conf_reducer_word(reducer) != "fast"
     asym_flat = asym_id.reshape(-1)
     asym_l = asym_flat.long()
-    tm = torch.ones_like(asym_l, dtype=torch.bool) if token_mask is None else token_mask.reshape(-1).to(device=asym_l.device).bool()
+    tm = (
+        torch.ones_like(asym_l, dtype=torch.bool)
+        if token_mask is None
+        else token_mask.reshape(-1).to(device=asym_l.device).bool()
+    )
     labels = torch.where(tm, asym_l, torch.full_like(asym_l, -1))
-    chain_keys = torch.unique(asym_flat).tolist()                            # sorted; the engine dtype's Python type (float ids -> 1.0, like aid.item())
-    unique_chains = [int(v) for v in torch.unique(asym_l).tolist()]          # sorted ints (the pair statements' torch.unique(asym_l).tolist())
+    chain_keys = torch.unique(asym_flat).tolist()  # Keys stay floats if asym_id is a float tensor.
+    unique_chains = [int(v) for v in torch.unique(asym_l).tolist()]
     if len(chain_keys) != len(unique_chains):
-        raise RowpairRefused(f"ptm_contexts_from_labels: asym_id has {len(chain_keys)} distinct values but {len(unique_chains)} distinct integer labels (non-integral chain ids)")
+        raise RowpairRefused(
+            f"ptm_contexts_from_labels: asym_id contains non-integer chain ids ({len(chain_keys)} distinct values, "
+            f"{len(unique_chains)} as integers)"
+        )
     if unique_chains and unique_chains[0] < 0:
-        raise RowpairRefused(f"ptm_contexts_from_labels: negative chain id {unique_chains[0]} (labels must be non-negative; -1 marks a masked token)")
+        raise RowpairRefused(f"ptm_contexts_from_labels: chain ids must be non-negative, got {unique_chains[0]}")
     cnt = torch.bincount(asym_l[tm], minlength=(unique_chains[-1] + 1) if unique_chains else 1).tolist()
     n_by_chain = {a: (int(cnt[a]) if a < len(cnt) else 0) for a in unique_chains}
     n_full = int(sum(n_by_chain.values()))
-    chain_masks = [(asym_l == a) & tm for a in unique_chains] if masks else None   # C masks (not C²): the pair masks below are unions made on demand
+    chain_masks = [(asym_l == a) & tm for a in unique_chains] if masks else None
     ctxs = []
     if want_full:
         ctxs.append(make("full", n_full, None, (tm.clone() if masks else None)))
@@ -255,61 +251,52 @@ def ptm_contexts_from_labels(asym_id, token_mask, make: Callable, *, want_full: 
         for i in range(C):
             ni = n_by_chain[unique_chains[i]]
             for j in range(i + 1, C):
-                ctxs.append(make(("pair", i, j), ni + n_by_chain[unique_chains[j]], (unique_chains[i], unique_chains[j]),
-                                 ((chain_masks[i] | chain_masks[j]) if masks else None)))
+                ctxs.append(
+                    make(
+                        ("pair", i, j),
+                        ni + n_by_chain[unique_chains[j]],
+                        (unique_chains[i], unique_chains[j]),
+                        ((chain_masks[i] | chain_masks[j]) if masks else None),
+                    )
+                )
     return ctxs, unique_chains, labels, n_by_chain
 
 
-
-# ----------------------------------------------------------------------------- generic row-block context reducer (the ONE piece/gather mechanism)
 class ContextReducer:
-    """Row-block accumulator of the per-context matrices ``T_D[i, j] = sum_b probs[i, j, b] * w_D[b]`` for ``i, j`` in a token subset D
-    ("context"), fed row block by row block by the rank owning the rows; :meth:`gather` assembles ONE context's ``[*lead, n_D, n_D]`` matrix
-    on rank 0 (rows / columns in ascending token order = the dense ``T[..., mask, :][..., mask]``) so the engine's FINISHING statements (row
-    means, has-frame masking, max, per-chain tables ...) run verbatim on the same-shape tensor its single-device code uses. Engine-free: a
-    context is any object with ``.mask`` (bool ``[N]`` on any device; ``None`` = all N tokens) and ``.w`` (the ``[bins]`` weight tensor on
-    the compute device, from the ENGINE's own d0 / bin-centre statements); keys and kinds are the caller's (:class:`Context` carries them for
-    the AF3 family). This is the one piece / gather implementation of the package: :class:`RowBlockReducer` (the AF3-family summaries) and
-    every engine adapter's reducer are built on it.
+    """Accumulate per-context TM matrices from row blocks and gather them to rank 0.
 
-    Statement ``form`` (per element the same products and the same 64-term sum; they differ in which tensor the sum runs on):
-      ``"sub"``    ``(probs[..., rows_D, :, :][..., cols_D, :] * w_D).sum(-1)`` — the sub-block first (the alternative statement order of the same sum)
-      ``"block"``  ``(probs * w_D).sum(-1)`` ONCE per distinct weight over the whole row block, then rows / columns selected (the OpenFold3
-                   statement order; contexts of equal ``N_d`` share one pass)
-      ``"auto"``   ``block`` when the contexts sharing a weight select at least half the block's work, else ``sub``
-    Weight sharing (``block`` form): contexts carrying the SAME weight tensor object (an engine caches ``w`` per ``N_d``), or the same explicit
-    ``ctx.group``, share one multiply-reduce pass over the block.
-
-    API::
-
-        ContextReducer(contexts, r0, r1, *, bounds=None, form="auto", allow_unsharded=False)   rows ``[r0, r1)`` are this rank's; ``bounds`` =
-                                             the per-rank ``(q0, q1)`` list (``Layout.bounds``) — or given later to :meth:`gather` / :meth:`finalize`
-        ContextReducer.for_layout(contexts, layout, **kw)
-        .consume(i0, i1, probs)              LOCAL rows ``[i0, i1)`` (ascending, consecutive, covering ``[0, R)`` before any gather); ``probs``
-                                             ``[*lead, i1-i0, N, bins]`` (softmax already applied by the engine's statement)
-        .pieces(i0, i1, probs)               the statement alone (no bookkeeping): yields ``(k, rows_local, T_piece [*lead, r', n_D])``
-        .gather(k, bounds=None)              COLLECTIVE — context k's ``[*lead, n_D, n_D]`` on rank 0, None elsewhere; frees k's pieces everywhere
-        .finalize(finish=None, bounds=None)  COLLECTIVE — ``{k: finish(k, ctx, T) if finish else T}`` on rank 0 (one matrix alive at a time), None elsewhere
-        .counts(k, bounds=None)              context k's rows per rank (CPU ints); ``.n(k)``; ``.local_rows(k)``
-    Memory: pieces ``~ sum_D n_D`` floats per local row (about 3N per row for the AF3 context set); rank-0 transient ``max_D n_D^2 * lead``.
+    `gather` returns a context's matrix on rank 0 as [*lead, n, n] in token order. `form="block"`
+    follows OpenFold3's code, except that it reduces the whole block once per weight group, then
+    selects rows and columns. `form="sub"` selects them before the weighted sum, in
+    OpenFold3's order.
     """
 
     FORMS = ("auto", "block", "sub")
 
-    def __init__(self, contexts: Sequence[object], r0: int, r1: int, *, bounds: Optional[Sequence[Tuple[int, int]]] = None,
-                 form: str = "auto", allow_unsharded: bool = False):
+    def __init__(
+        self,
+        contexts: Sequence[object],
+        r0: int,
+        r1: int,
+        *,
+        bounds: Optional[Sequence[Tuple[int, int]]] = None,
+        form: str = "auto",
+        allow_unsharded: bool = False,
+    ):
         if form not in self.FORMS:
             raise RowpairRefused(f"ContextReducer: form={form!r} not in {self.FORMS}")
         if not allow_unsharded and not is_dist():
-            raise RowpairRefused("ContextReducer: refused at n_gpu=1 (no group): the adapter installs nothing at n_gpu=1; a kit that ships the "
-                                 "reducer as its own single-device memory lever says so (allow_unsharded=True) and names that lever in its line")
+            raise RowpairRefused(
+                "ContextReducer: requires n_gpu > 1 (no process group found). Pass "
+                "allow_unsharded=True to run on a single GPU."
+            )
         self.ctxs = list(contexts)
         self.r0, self.r1, self.R = int(r0), int(r1), int(r1) - int(r0)
         self.bounds = [tuple(map(int, b)) for b in bounds] if bounds is not None else None
         self.form = form
         self._next = 0
         self._lead: Optional[Tuple[int, ...]] = None
-        self._meta = []                      # per context: dict(idx_cpu, n, loc (ascending local rows, list), group)
+        self._meta = []  # Per context: token index, size, local rows and weight group.
         self._idx_dev: Dict[Tuple[int, str], object] = {}
         self._pieces: Dict[int, List[object]] = {k: [] for k in range(len(self.ctxs))}
         groups: Dict[object, int] = {}
@@ -322,9 +309,11 @@ class ContextReducer:
                 idx_cpu = mask.detach().to("cpu").bool().nonzero(as_tuple=False).flatten().to(torch.long)
             loc = idx_cpu[(idx_cpu >= self.r0) & (idx_cpu < self.r1)] - self.r0
             gkey = getattr(ctx, "group", None)
-            gkey = ("group", gkey) if gkey is not None else ("w", id(ctx.w))     # contexts sharing one weight TENSOR share one "block" pass
+            gkey = ("group", gkey) if gkey is not None else ("w", id(ctx.w))
             groups.setdefault(gkey, len(groups))
-            self._meta.append(dict(idx_cpu=idx_cpu, n=int(idx_cpu.numel()), loc=[int(x) for x in loc.tolist()], group=groups[gkey]))
+            self._meta.append(
+                dict(idx_cpu=idx_cpu, n=int(idx_cpu.numel()), loc=[int(x) for x in loc.tolist()], group=groups[gkey])
+            )
 
     @classmethod
     def for_layout(cls, contexts: Sequence[object], layout: Layout, **kw) -> "ContextReducer":
@@ -336,7 +325,6 @@ class ContextReducer:
             raise RowpairRefused("ContextReducer: a context with mask=None must carry N_d (the token count)")
         return int(N)
 
-    # -- bookkeeping views
     def n(self, k: int) -> int:
         return self._meta[k]["n"]
 
@@ -353,7 +341,9 @@ class ContextReducer:
         if b is None:
             if not is_dist():
                 return [(self.r0, self.r1)]
-            raise RowpairRefused("ContextReducer: per-rank row bounds are required for a gather (bounds= at construction or at the call)")
+            raise RowpairRefused(
+                "ContextReducer: per-rank row bounds are required for a gather (bounds= at construction or at the call)"
+            )
         return b
 
     def _idx_on(self, k: int, device):
@@ -368,12 +358,11 @@ class ContextReducer:
     def _rows_t(rows: List[int], i0: int, device):
         return torch.tensor([x - i0 for x in rows], dtype=torch.long, device=device)
 
-    # -- the statement
     @_no_grad
     def pieces(self, i0: int, i1: int, probs):
-        """Yields ``(k, rows_local, T_piece)`` for every context with rows in LOCAL block ``[i0, i1)``: ``rows_local`` the context's local row
-        indices inside the block (ascending python ints), ``T_piece`` ``[*lead, len(rows_local), n_D]``. No state is touched."""
+        """Yield (k, rows, TM values) for each context k that overlaps local rows [i0, i1)."""
         import bisect
+
         i0, i1 = int(i0), int(i1)
         w_rows = i1 - i0
         if int(probs.shape[-3]) != w_rows:
@@ -394,7 +383,7 @@ class ContextReducer:
                 work = sum(len(rows) * self._meta[k]["n"] for k, rows in items)
                 form = "block" if 2 * work >= w_rows * N else "sub"
             if form == "block":
-                T = (probs * w).sum(dim=-1)                                                   # [*lead, w, N]  (the engine statement, once per weight)
+                T = (probs * w).sum(dim=-1)  # [*lead, w_rows, N], computed once per weight group
                 for k, rows in items:
                     piece = T if len(rows) == w_rows else T.index_select(-2, self._rows_t(rows, i0, dev))
                     if self._meta[k]["n"] != N:
@@ -405,36 +394,44 @@ class ContextReducer:
                 for k, rows in items:
                     sub = probs if len(rows) == w_rows else probs.index_select(-3, self._rows_t(rows, i0, dev))
                     if self._meta[k]["n"] != N:
-                        sub = sub.index_select(-2, self._idx_on(k, dev))                        # [*lead, r', n_D, bins]
-                    yield k, rows, (sub * w).sum(dim=-1)                                        # (the engine statement on the sub-block)
+                        sub = sub.index_select(-2, self._idx_on(k, dev))  # [*lead, len(rows), n(k), bins]
+                    yield k, rows, (sub * w).sum(dim=-1)
                     del sub
 
     @_no_grad
     def consume(self, i0: int, i1: int, probs) -> None:
         i0, i1 = int(i0), int(i1)
         if not (i0 == self._next and 0 <= i0 < i1 <= self.R):
-            raise RowpairRefused(f"ContextReducer.consume: rows [{i0},{i1}) out of order (next expected {self._next}, R={self.R})")
+            raise RowpairRefused(
+                f"ContextReducer.consume: rows [{i0},{i1}) out of order (next expected {self._next}, R={self.R})"
+            )
         lead = tuple(int(s) for s in probs.shape[:-3])
         if self._lead is None:
             self._lead = lead
         elif self._lead != lead:
-            raise RowpairRefused(f"ContextReducer.consume: leading dims {lead} differ from the first block's {self._lead}")
+            raise RowpairRefused(
+                f"ContextReducer.consume: leading dims {lead} differ from the first block's {self._lead}"
+            )
         self._dtype, self._device = probs.dtype, probs.device
         for k, rows, T in self.pieces(i0, i1, probs):
             self._pieces[k].append(T)
         self._next = i1
 
-    # -- collectives
     @_no_grad
     def gather(self, k: int, bounds: Optional[Sequence[Tuple[int, int]]] = None):
-        """COLLECTIVE. Context k's ``[*lead, n_D, n_D]`` matrix on rank 0 (rows in rank order = ascending token order), None on other ranks.
-        Every rank calls it for the same k in the same order; k's pieces are freed on every rank."""
+        """Gather context k's [*lead, n(k), n(k)] matrix to rank 0, returning None elsewhere.
+
+        Collective: every rank must call it for the same k in the same order.
+        """
         if self._next != self.R:
             raise RowpairRefused(f"ContextReducer.gather: local rows [{self._next},{self.R}) were never consumed")
         counts = self.counts(k, bounds)
         n = self._meta[k]["n"]
         if sum(counts) != n:
-            raise RowpairRefused(f"ContextReducer.gather: per-rank bounds cover {sum(counts)} of context {k}'s {n} rows (bounds must partition [0, N) once)")
+            raise RowpairRefused(
+                f"ContextReducer.gather: per-rank bounds cover {sum(counts)} of context {k}'s {n} rows (bounds "
+                "must partition [0, N) once)"
+            )
         lst = self._pieces[k]
         self._pieces[k] = []
         if lst:
@@ -445,18 +442,20 @@ class ContextReducer:
             dev = getattr(self, "_device", None) or self.ctxs[k].w.device
             mine = torch.zeros(tuple(lead) + (0, n), dtype=dt, device=dev)
         del lst
-        piece = mine.movedim(-2, 0).contiguous()                                             # [n_q, *lead, n_D]
+        piece = mine.movedim(-2, 0).contiguous()  # [local rows, *lead, n]
         del mine
         full = gather_cat_to_rank0(piece, counts)
         del piece
         if full is None:
             return None
-        return full.movedim(0, -2)                                                          # [*lead, n_D, n_D]
+        return full.movedim(0, -2)  # [*lead, n, n]
 
     @_no_grad
     def finalize(self, finish: Optional[Callable] = None, bounds: Optional[Sequence[Tuple[int, int]]] = None):
-        """COLLECTIVE. ``{k: finish(k, ctx, T) if finish else T}`` on rank 0 over all contexts in order (one gathered matrix alive at a time
-        when ``finish`` reduces it); None on other ranks."""
+        """Gather each context's matrix to rank 0 and apply `finish` if given.
+
+        Collective. Returns {k: result} on rank 0 and None elsewhere.
+        """
         P, rank_ = world() if is_dist() else (1, 0)
         out = {} if rank_ == 0 else None
         for k, ctx in enumerate(self.ctxs):
@@ -467,65 +466,60 @@ class ContextReducer:
         return out
 
     def index(self, k: int, device=None):
-        """Context k's ascending token index (long) on ``device`` (default cpu) — the ``mask.nonzero()`` this reducer took at construction
-        (identity -> ``arange(N)``): what an engine's finishing statements select with instead of the boolean mask (same elements, same order,
-        no sync). The one method every reducer of :func:`context_reducer_for_layout` offers, so a kit's finish has one form under every lever."""
+        """Return context k's ascending token indices on `device` (default CPU)."""
         return self._idx_on(k, device if device is not None else "cpu")
 
 
-# ----------------------------------------------------------------------------- structured row-block context reducer (no per-context mask / nonzero / sync)
-_FULL_LABELS = None                                  # the label tuple of a FULL context (every labelled token)
+_FULL_LABELS = None  # Sentinel for a context that covers all labeled tokens.
 
 
 class FastContextReducer:
-    """API-compatible with :class:`ContextReducer` (same constructor arguments, ``for_layout``, ``n``, ``local_rows``, ``counts``, ``pieces``,
-    ``consume``, ``gather``, ``finalize``) for STRUCTURED contexts: every context is a union of whole "chains" (labels) of ONE label vector
-    ``labels [N]`` (int; ``-1`` = a token in no context — the engine's token mask). A context's label set is read from, in order: ``ctx.chains``
-    (tuple of label values; ``None`` = FULL), the core :class:`Context` ``kind / a / b`` (FULL | CHAIN a | PAIR a, b over ``labels`` =
-    ``ChainIndex.asym``; any other kind without a mask = FULL), the AF3 kits' ``ctx.key`` (``"full"`` | ``("chain", label)``; ``("pair", i, j)``
-    keys index ``unique_chains``, so pair contexts must carry ``chains``), else ``mask is None`` -> FULL. A context with a mask but no structure
-    is REFUSED BY NAME (:class:`ContextReducer` serves arbitrary subsets, e.g. an engine-defined interface set). ``labels=None``: every context
-    must be FULL (``N`` from ``N_d`` / the mask length) — e.g. RF3's single all-token context.
+    """ContextReducer variant for contexts that are unions of whole chains.
 
-    What changes against :class:`ContextReducer` — the VALUES do not (asserted bitwise by the family's tests, both forms, P in {2, 3}):
-      * the index bookkeeping is ``O(N + n_ctx)`` host integer work from one ``labels.tolist()`` (positions per label, per-rank counts by
-        bisection, the local rows cut into label RUNS) — no per-context ``[N]`` mask, ``nonzero``, device->host copy or OpenMP region (the term
-        that cost ~90 ms per context under 8 ranks x 64 OpenMP threads);
-      * form ``block``: per row block the engine statement ``T = (probs * w).sum(-1)`` once per weight group (verbatim), then per label run ONE
-        packed ``T_rows.index_select(-1, cols[label, group])`` gathering the columns of EVERY member context (full, chain a, pairs (a, .)) — the
-        per-context pieces are column slices of the packed piece (pure copies of the same elements: bitwise by construction); ~``G x (1 + runs)``
-        launches per block instead of ~``2C``, no Python scan over ``n_ctx``, no per-block row-list copies;
-      * form ``sub``: the classic per-context statement ``(probs[..., rows_D, :, :][..., cols_D, :] * w_D).sum(-1)`` on tensors of the SAME shape,
-        values and dtype (rows by ``narrow`` / ``cat`` of the runs, columns by a per-context device index concatenated ON THE DEVICE from per-label
-        indices — ``C`` host->device copies, not ``n_ctx``): bitwise by construction on every device (the CUDA reduce configuration depends on the
-        output count, so no packing across contexts is done in this form);
-      * ``finalize`` moves the contexts to rank 0 in BATCHES of ``gather_bytes`` (one :func:`gather_cat_to_rank0` per batch instead of one per
-        context; a context larger than the budget — FULL — travels alone as today) and rebuilds each ``[*lead, n_D, n_D]`` with the sizes AND
-        strides :meth:`ContextReducer.gather` produces, so an engine's ``finish(k, ctx, T)`` sees an indistinguishable tensor;
-      * ``cpu_threads``: the torch intra-op thread count while building / finishing (:func:`dist.cpu_threads`; the per-rank cap proper is the
-        launcher's ``ROWPAIR_RANK_THREADS``).
-    Extra API: ``index(k, device)`` (context k's ascending token index — what ``mask.nonzero()`` gave finishing statements, for sync-free
-    ``index_select`` closes), ``labels_of(k)``, ``stats`` (``index_s consume_s finalize_s gathers packed_selects group_passes``).
-    Memory: as :class:`ContextReducer` (the packed pieces hold the same columns; packed column indices live per (label, group) this rank's rows
-    touch and are dropped when their last member context is gathered)."""
+    Avoids per-context masks and host syncs, and aims to match ContextReducer's values. Tokens
+    labeled -1 belong to no context.
+    """
 
     FORMS = ("auto", "block", "sub")
 
-    def __init__(self, contexts: Sequence[object], r0: int, r1: int, *, bounds: Optional[Sequence[Tuple[int, int]]] = None,
-                 form: str = "auto", allow_unsharded: bool = False, labels=None, gather_bytes: int = 512 << 20, cpu_threads=None):
+    def __init__(
+        self,
+        contexts: Sequence[object],
+        r0: int,
+        r1: int,
+        *,
+        bounds: Optional[Sequence[Tuple[int, int]]] = None,
+        form: str = "auto",
+        allow_unsharded: bool = False,
+        labels=None,
+        gather_bytes: int = 512 << 20,
+        cpu_threads=None,
+    ):
         import time
+
         if form not in self.FORMS:
             raise RowpairRefused(f"FastContextReducer: form={form!r} not in {self.FORMS}")
         if not allow_unsharded and not is_dist():
-            raise RowpairRefused("FastContextReducer: refused at n_gpu=1 (no group): the adapter installs nothing at n_gpu=1; a kit that ships the "
-                                 "reducer as its own single-device memory lever says so (allow_unsharded=True) and names that lever in its line")
+            raise RowpairRefused(
+                "FastContextReducer: requires n_gpu > 1 (no process group found). Pass "
+                "allow_unsharded=True to run on a single GPU."
+            )
         self.ctxs = list(contexts)
         self.r0, self.r1, self.R = int(r0), int(r1), int(r1) - int(r0)
         self.bounds = [tuple(map(int, b)) for b in bounds] if bounds is not None else None
         self.form, self.gather_bytes, self.cpu_threads = form, int(gather_bytes), cpu_threads
         self._next, self._lead, self._dtype, self._device = 0, None, None, None
-        self.stats = {"index_s": 0.0, "consume_s": 0.0, "finalize_s": 0.0, "gathers": 0, "packed_selects": 0, "group_passes": 0, "context_selects": 0}
+        self.stats = {
+            "index_s": 0.0,
+            "consume_s": 0.0,
+            "finalize_s": 0.0,
+            "gathers": 0,
+            "packed_selects": 0,
+            "group_passes": 0,
+            "context_selects": 0,
+        }
         from .dist import cpu_threads as _cpu_threads
+
         t0 = time.perf_counter()
         with _cpu_threads(cpu_threads):
             self._build(labels)
@@ -535,10 +529,9 @@ class FastContextReducer:
     def for_layout(cls, contexts: Sequence[object], layout: Layout, **kw) -> "FastContextReducer":
         return cls(contexts, layout.r0, layout.r1, bounds=layout.bounds, **kw)
 
-    # ------------------------------------------------------------------ structure (host integers only)
     @staticmethod
     def context_labels_of(ctx):
-        """The label tuple of ``ctx`` (sorted ints) or ``None`` = FULL; :class:`RowpairRefused` for a masked context without structure."""
+        """Return the context's sorted chain labels, or None for all tokens."""
         ch = getattr(ctx, "chains", None)
         if ch is not None:
             return tuple(sorted(set(int(v) for v in ch)))
@@ -549,19 +542,23 @@ class FastContextReducer:
             if kind == PAIR:
                 return tuple(sorted((int(ctx.a), int(ctx.b))))
             if kind == FULL or getattr(ctx, "mask", None) is None:
-                return _FULL_LABELS                                          # FULL and engine kinds over all tokens (e.g. RF3's one context)
-            raise RowpairRefused(f"FastContextReducer: context kind={kind!r} carries a mask but no chain structure; the classic ContextReducer serves arbitrary subsets")
+                return _FULL_LABELS
+            raise RowpairRefused(
+                f"FastContextReducer: context kind={kind!r} has a mask but no chain structure. Use the classic "
+                "ContextReducer for arbitrary token subsets."
+            )
         key = getattr(ctx, "key", None)
         if (isinstance(key, str) and key == FULL) or getattr(ctx, "mask", None) is None:
             return _FULL_LABELS
         if isinstance(key, tuple) and len(key) >= 2 and key[0] == CHAIN:
             return (int(key[1]),)
-        raise RowpairRefused(f"FastContextReducer: context {key!r} carries a mask but no chain structure (`chains=`): pair keys index unique_chains, "
-                             "not labels — build the contexts with confidence.ptm_contexts_from_labels, or use the classic ContextReducer (ROWPAIR_CONF_REDUCER=classic)")
+        raise RowpairRefused(
+            f"FastContextReducer: context {key!r} has a mask but no chain structure (`chains=`). Build the contexts "
+            "with confidence.ptm_contexts_from_labels, or set ROWPAIR_CONF_REDUCER=classic."
+        )
 
     def _build(self, labels) -> None:
         ctxs = self.ctxs
-        # -- the ONE label vector (one device->host copy), positions per label (ascending), the labelled token count
         if labels is not None:
             if hasattr(labels, "detach"):
                 lab_list = [int(v) for v in labels.detach().reshape(-1).to("cpu").tolist()]
@@ -576,7 +573,7 @@ class FastContextReducer:
                 if N:
                     break
             if not N:
-                raise RowpairRefused("FastContextReducer: labels=None and no context tells N (mask / N_d)")
+                raise RowpairRefused("FastContextReducer: labels=None and no context sets N (mask or N_d)")
             self.N = int(N)
             lab_list = None
         pos: Dict[int, List[int]] = {}
@@ -595,7 +592,7 @@ class FastContextReducer:
         self._pos = pos
         self._nlab = {v: len(p) for v, p in pos.items()}
         self._n_valid = sum(self._nlab.values())
-        # -- contexts: label tuple, size, weight group (the SAME grouping rule as ContextReducer: explicit .group else the weight TENSOR's identity)
+        # Group contexts that share weights, as ContextReducer does.
         groups: Dict[object, int] = {}
         self._labs, self._n, self._g = [], [], []
         by_label: Dict[int, List[int]] = {}
@@ -603,7 +600,9 @@ class FastContextReducer:
         for k, ctx in enumerate(ctxs):
             labs = self.context_labels_of(ctx)
             if labs is not _FULL_LABELS and lab_list is None:
-                raise RowpairRefused(f"FastContextReducer: context {k} names chains {labs} but labels= was not given")
+                raise RowpairRefused(
+                    f"FastContextReducer: context {k} refers to chains {labs} but labels= was not given"
+                )
             if labs is _FULL_LABELS:
                 n = self._n_valid
                 fulls.append(k)
@@ -621,11 +620,11 @@ class FastContextReducer:
         self._w_of_group: Dict[int, object] = {}
         for k in range(len(ctxs)):
             self._w_of_group.setdefault(self._g[k], ctxs[k].w)
-        # -- this rank's rows cut into label runs (label constant, ascending), unlabelled rows skipped
+        # Split this rank's rows into runs of one label, skipping unlabeled rows.
         if lab_list is None:
             self._runs = [(0, self.R, 0)] if self.R > 0 else []
         else:
-            loc = lab_list[self.r0:self.r1]
+            loc = lab_list[self.r0 : self.r1]
             runs, i = [], 0
             while i < len(loc):
                 j, v = i + 1, loc[i]
@@ -636,8 +635,7 @@ class FastContextReducer:
                 i = j
             self._runs = runs
         self._run_starts = [r[0] for r in self._runs]
-        self._labels_here = sorted(set(v for (_lo, _hi, v) in self._runs))     # labels with rows on THIS rank (a FULL context's packs live under them)
-        # -- lazily built caches: pack members / offsets per (label, group); packed and per-context device indices; per-bounds counts
+        self._labels_here = sorted(set(v for (_lo, _hi, v) in self._runs))
         self._members: Dict[Tuple[int, int], List[int]] = {}
         self._off: Dict[Tuple[int, int], Dict[int, int]] = {}
         self._L: Dict[Tuple[int, int], int] = {}
@@ -649,7 +647,6 @@ class FastContextReducer:
         self._counts_cache: Dict[tuple, Dict[int, List[int]]] = {}
         self._groups_of_label: Dict[int, List[int]] = {}
         self._devs = set()
-        # -- storage: packed pieces per (label, group) with their row runs (block form); per-context pieces with their first local row (sub form)
         self._store: Dict[Tuple[int, int], List[Tuple[int, int, object]]] = {}
         self._kstore: Dict[int, List[Tuple[int, object]]] = {}
 
@@ -675,7 +672,9 @@ class FastContextReducer:
         key = (v, g)
         m = self._members.get(key)
         if m is None:
-            m = sorted([k for k in self._fulls if self._g[k] == g] + [k for k in self._by_label.get(v, []) if self._g[k] == g])
+            m = sorted(
+                [k for k in self._fulls if self._g[k] == g] + [k for k in self._by_label.get(v, []) if self._g[k] == g]
+            )
             self._members[key] = m
             off, o = {}, 0
             for k in m:
@@ -686,7 +685,7 @@ class FastContextReducer:
         return m
 
     def _idx_list(self, k: int) -> Optional[List[int]]:
-        """Context k's ascending global token index as a host list; ``None`` = the identity over ``[0, N)``."""
+        """Return context k's ascending token indices, or None for all of [0, N)."""
         if k in self._idx_cpu:
             return self._idx_cpu[k]
         labs = self._labs[k]
@@ -697,15 +696,14 @@ class FastContextReducer:
         else:
             ps = sorted((p for p in (self._pos.get(v, []) for v in labs) if p), key=lambda p: p[0])
             if all(ps[i][-1] < ps[i + 1][0] for i in range(len(ps) - 1)):
-                lst = [x for p in ps for x in p]                                 # disjoint ascending ranges: the concatenation is sorted
+                lst = [x for p in ps for x in p]  # Disjoint ascending ranges, so the concatenation is sorted.
             else:
                 lst = sorted(x for p in ps for x in p)
         self._idx_cpu[k] = lst
         return lst
 
     def index(self, k: int, device=None):
-        """Context k's ascending token index (long, on ``device``) — the ``mask.nonzero()`` of the masked grammar, without the mask or a sync:
-        concatenated ON THE DEVICE from the per-label indices (cached per label: at most ``C`` host->device copies however many contexts ask)."""
+        """Return context k's ascending token indices on `device`."""
         dev = device if device is not None else (self._device or "cpu")
         t = self._context_index_dev(k, dev, cache=False)
         return torch.arange(self.N, dtype=torch.long, device=dev) if t is None else t
@@ -720,7 +718,7 @@ class FastContextReducer:
         return t
 
     def _context_index_dev(self, k: int, device, cache: bool = True):
-        """Context k's column index on ``device`` (``None`` = identity), concatenated ON THE DEVICE from the per-label indices."""
+        """Return context k's column index on `device`, or None for all tokens."""
         key = (k, str(device))
         if key in self._kidx_dev:
             return self._kidx_dev[key]
@@ -745,15 +743,17 @@ class FastContextReducer:
             else:
                 t = torch.cat(parts) if len(parts) > 1 else parts[0]
                 if not all(ps[i][1][-1] < ps[i + 1][1][0] for i in range(len(ps) - 1)):
-                    t = torch.sort(t).values                                     # interleaved labels: ascending token order, as the mask gave it
+                    t = torch.sort(t).values  # Interleaved chains need sorting to restore token order.
         if cache:
             self._kidx_dev[key] = t
             self._devs.add(str(device))
         return t
 
     def _cols(self, v: int, g: int, device):
-        """Packed column index of (label v, group g) on ``device``: the member contexts' ascending indices concatenated in member order
-        (``False`` = one FULL identity member: no select)."""
+        """Return the concatenated column indices of group g's contexts that include label v.
+
+        A result of False means no column selection is needed.
+        """
         key = (v, g, str(device))
         t = self._cols_dev.get(key)
         if t is None:
@@ -764,7 +764,9 @@ class FastContextReducer:
                 parts = []
                 for k in m:
                     lst = self._idx_list(k)
-                    parts.append(torch.arange(self.N, dtype=torch.long) if lst is None else torch.tensor(lst, dtype=torch.long))
+                    parts.append(
+                        torch.arange(self.N, dtype=torch.long) if lst is None else torch.tensor(lst, dtype=torch.long)
+                    )
                 t = (torch.cat(parts) if len(parts) > 1 else parts[0]).to(device)
             self._cols_dev[key] = t
             self._devs.add(str(device))
@@ -772,15 +774,19 @@ class FastContextReducer:
 
     def counts(self, k: int, bounds: Optional[Sequence[Tuple[int, int]]] = None) -> List[int]:
         import bisect
+
         b = self._bounds(bounds)
         key = tuple(b)
         tab = self._counts_cache.get(key)
         if tab is None:
-            tab = {v: [bisect.bisect_left(p, q1) - bisect.bisect_left(p, q0) for (q0, q1) in b] for v, p in self._pos.items()}
+            tab = {
+                v: [bisect.bisect_left(p, q1) - bisect.bisect_left(p, q0) for (q0, q1) in b]
+                for v, p in self._pos.items()
+            }
             self._counts_cache[key] = tab
         labs = self._labs[k]
         out = [0] * len(b)
-        for v in (self._pos.keys() if labs is _FULL_LABELS else labs):
+        for v in self._pos.keys() if labs is _FULL_LABELS else labs:
             c = tab.get(v)
             if c is not None:
                 for q in range(len(b)):
@@ -792,7 +798,10 @@ class FastContextReducer:
         if b is None:
             if not is_dist():
                 return [(self.r0, self.r1)]
-            raise RowpairRefused("FastContextReducer: per-rank row bounds are required for a gather (bounds= at construction or at the call)")
+            raise RowpairRefused(
+                "FastContextReducer: per-rank row bounds are required for a gather (bounds= at "
+                "construction or at the call)"
+            )
         return [tuple(map(int, x)) for x in b]
 
     def local_rows(self, k: int) -> List[int]:
@@ -803,10 +812,10 @@ class FastContextReducer:
                 rows.extend(range(lo, hi))
         return rows
 
-    # ------------------------------------------------------------------ the statement
     def _block_runs(self, i0: int, i1: int) -> List[Tuple[int, int, int]]:
-        """The label runs of local block ``[i0, i1)``: ``[(lo, hi, label)]`` clipped to the block, ascending."""
+        """Return the label runs [(lo, hi, label)] of local block [i0, i1)."""
         import bisect
+
         out = []
         j = max(0, bisect.bisect_right(self._run_starts, i0) - 1)
         while j < len(self._runs):
@@ -820,18 +829,18 @@ class FastContextReducer:
         return out
 
     def _active(self, runs) -> List[Tuple[int, List[Tuple[int, int]]]]:
-        """The contexts with rows in a block (ascending k) and, per context, its row runs ``[(lo, hi)]`` inside the block (ascending)."""
+        """Return [(k, row ranges)] for contexts with rows in the block, sorted by k."""
         per_k: Dict[int, List[Tuple[int, int]]] = {}
         if runs:
             for k in self._fulls:
                 per_k[k] = [(lo, hi) for (lo, hi, _v) in runs]
-        for (lo, hi, v) in runs:
+        for lo, hi, v in runs:
             for k in self._by_label.get(v, []):
                 per_k.setdefault(k, []).append((lo, hi))
         return sorted(per_k.items())
 
     def _plan(self, i0: int, i1: int, probs):
-        """Per weight group active in block ``[i0, i1)`` (in the classic first-appearance order): ``(g, form, [(k, runs_k)])``."""
+        """Choose the `block` or `sub` form for each weight group in rows [i0, i1)."""
         w_rows, N = i1 - i0, int(probs.shape[-2])
         runs = self._block_runs(i0, i1)
         active = self._active(runs)
@@ -841,16 +850,17 @@ class FastContextReducer:
         plan = []
         for g, items in by_group.items():
             form = self.form
-            if form == "auto":                                                   # the classic rule: block when the group's contexts select at least half the block's work
+            # Same rule as ContextReducer: `block` when the contexts cover at least half of w_rows * N.
+            if form == "auto":
                 work = sum(sum(hi - lo for lo, hi in rk) * self._n[k] for k, rk in items)
                 form = "block" if 2 * work >= w_rows * N else "sub"
             plan.append((g, form, items))
         return runs, plan
 
     def _rows_view(self, probs, i0: int, i1: int, rk: List[Tuple[int, int]], dim: int):
-        """The rows ``rk`` (runs, ascending) of a block tensor along ``dim``: the tensor itself, one ``narrow`` view, or a ``cat`` of narrows."""
+        """Select the row ranges `rk` along `dim`, copying only if they are not adjacent."""
         merged: List[List[int]] = []
-        for lo, hi in rk:                                                       # adjacent runs (a label boundary, no unlabelled row between) are one slice
+        for lo, hi in rk:  # Adjacent runs merge into one slice.
             if merged and merged[-1][1] == lo:
                 merged[-1][1] = hi
             else:
@@ -862,30 +872,27 @@ class FastContextReducer:
         return torch.cat([probs.narrow(dim, lo - i0, hi - lo) for lo, hi in merged], dim=dim)
 
     def _sub_piece(self, k: int, rk, i0: int, i1: int, probs, w):
-        """Form ``sub``, context k: the classic statement on the same-shape tensor (rows by narrow / cat, columns by the device index)."""
         sub = self._rows_view(probs, i0, i1, rk, -3)
         idx = self._context_index_dev(k, probs.device)
         if idx is not None:
-            sub = sub.index_select(-2, idx)                                      # [*lead, r', n_D, bins]
+            sub = sub.index_select(-2, idx)
             self.stats["context_selects"] += 1
-        return (sub * w).sum(dim=-1)                                             # (the engine statement on the sub-block)
+        return (sub * w).sum(dim=-1)
 
     def _packed(self, g: int, items, runs, i0: int, i1: int, probs, w):
-        """Form ``block``, group g: ``T = (probs * w).sum(-1)`` once, then per label run of the block that carries the group ONE packed column
-        gather. Returns ``[(lo, hi, v, packed [*lead, hi-lo, L(v, g)])]`` in run order."""
-        T = (probs * w).sum(dim=-1)                                              # [*lead, w, N]  (the engine statement, once per weight)
+        T = (probs * w).sum(dim=-1)
         self.stats["group_passes"] += 1
         full_in_g = any(self._g[k] == g for k in self._fulls)
         out = []
-        for (lo, hi, v) in runs:
+        for lo, hi, v in runs:
             if not full_in_g and not any(self._g[k] == g for k in self._by_label.get(v, [])):
-                continue                                                         # no member of g has rows in this run
+                continue
             cols = self._cols(v, g, probs.device)
             rows = T if (lo == i0 and hi == i1) else T.narrow(-2, lo - i0, hi - lo)
             if cols is False:
                 piece = rows
             else:
-                piece = rows.index_select(-1, cols)                              # ONE gather for every member context of (v, g): copies of T's elements
+                piece = rows.index_select(-1, cols)
                 self.stats["packed_selects"] += 1
             out.append((lo, hi, v, piece))
         del T
@@ -893,9 +900,7 @@ class FastContextReducer:
 
     @_no_grad
     def pieces(self, i0: int, i1: int, probs):
-        """Yields ``(k, rows_local, T_piece [*lead, len(rows_local), n_D])`` for every context with rows in LOCAL block ``[i0, i1)`` — the values,
-        shapes and yield order of :meth:`ContextReducer.pieces` (block form: column slices of the packed pieces, concatenated over the context's
-        runs in ascending row order). No state is touched (device index caches aside)."""
+        """Yield the same tuples as ContextReducer.pieces."""
         i0, i1 = int(i0), int(i1)
         if int(probs.shape[-3]) != i1 - i0:
             raise RowpairRefused(f"FastContextReducer: probs has {int(probs.shape[-3])} rows for block [{i0},{i1})")
@@ -920,23 +925,28 @@ class FastContextReducer:
     @_no_grad
     def consume(self, i0: int, i1: int, probs) -> None:
         import time
+
         t0 = time.perf_counter()
         i0, i1 = int(i0), int(i1)
         if not (i0 == self._next and 0 <= i0 < i1 <= self.R):
-            raise RowpairRefused(f"FastContextReducer.consume: rows [{i0},{i1}) out of order (next expected {self._next}, R={self.R})")
+            raise RowpairRefused(
+                f"FastContextReducer.consume: rows [{i0},{i1}) out of order (next expected {self._next}, R={self.R})"
+            )
         if int(probs.shape[-3]) != i1 - i0:
             raise RowpairRefused(f"FastContextReducer: probs has {int(probs.shape[-3])} rows for block [{i0},{i1})")
         lead = tuple(int(s) for s in probs.shape[:-3])
         if self._lead is None:
             self._lead = lead
         elif self._lead != lead:
-            raise RowpairRefused(f"FastContextReducer.consume: leading dims {lead} differ from the first block's {self._lead}")
+            raise RowpairRefused(
+                f"FastContextReducer.consume: leading dims {lead} differ from the first block's {self._lead}"
+            )
         self._dtype, self._device = probs.dtype, probs.device
         runs, plan = self._plan(i0, i1, probs)
         for g, form, items in plan:
             w = self._w_of_group[g]
             if form == "block":
-                for (lo, hi, v, piece) in self._packed(g, items, runs, i0, i1, probs, w):
+                for lo, hi, v, piece in self._packed(g, items, runs, i0, i1, probs, w):
                     self._members_of(v, g)
                     self._store.setdefault((v, g), []).append((lo, hi, piece))
             else:
@@ -945,17 +955,15 @@ class FastContextReducer:
         self._next = i1
         self.stats["consume_s"] += time.perf_counter() - t0
 
-    # ------------------------------------------------------------------ collectives
     def _mine(self, k: int):
-        """This rank's rows of context k ``[*lead, R_k, n_k]`` in ascending local row order (packed-store column slices and per-context pieces)."""
         labs, g, n = self._labs[k], self._g[k], self._n[k]
         segs = list(self._kstore.get(k, []))
-        for v in (self._labels_here if labs is _FULL_LABELS else labs):
+        for v in self._labels_here if labs is _FULL_LABELS else labs:
             lst = self._store.get((v, g))
             if not lst:
                 continue
             off = self._off[(v, g)][k]
-            for (lo, hi, piece) in lst:
+            for lo, hi, piece in lst:
                 segs.append((lo, piece.narrow(-1, off, n)))
         segs.sort(key=lambda s: s[0])
         if not segs:
@@ -966,12 +974,11 @@ class FastContextReducer:
         return segs[0][1] if len(segs) == 1 else torch.cat([p for _lo, p in segs], dim=-2)
 
     def _release(self, k: int) -> None:
-        """Drop context k's per-context pieces and its reference on every pack it belongs to (a pack goes when its last member was gathered)."""
         self._kstore.pop(k, None)
         for d in list(self._devs):
             self._kidx_dev.pop((k, d), None)
         labs, g = self._labs[k], self._g[k]
-        for v in (self._labels_here if labs is _FULL_LABELS else labs):
+        for v in self._labels_here if labs is _FULL_LABELS else labs:
             key = (v, g)
             if key in self._refs:
                 self._refs[key] -= 1
@@ -983,15 +990,18 @@ class FastContextReducer:
 
     @_no_grad
     def gather(self, k: int, bounds: Optional[Sequence[Tuple[int, int]]] = None):
-        """COLLECTIVE (API parity with :meth:`ContextReducer.gather`): context k's ``[*lead, n_D, n_D]`` on rank 0, None elsewhere; ONE collective."""
+        """Gather context k's [*lead, n_k, n_k] matrix to rank 0. Collective."""
         if self._next != self.R:
             raise RowpairRefused(f"FastContextReducer.gather: local rows [{self._next},{self.R}) were never consumed")
         counts = self.counts(k, bounds)
         n = self._n[k]
         if sum(counts) != n:
-            raise RowpairRefused(f"FastContextReducer.gather: per-rank bounds cover {sum(counts)} of context {k}'s {n} rows (bounds must partition [0, N) once)")
+            raise RowpairRefused(
+                f"FastContextReducer.gather: per-rank bounds cover {sum(counts)} of context {k}'s {n} rows (bounds "
+                "must partition [0, N) once)"
+            )
         mine = self._mine(k)
-        piece = mine.movedim(-2, 0).contiguous()                                 # [n_q, *lead, n_D]
+        piece = mine.movedim(-2, 0).contiguous()
         del mine
         self._release(k)
         full = gather_cat_to_rank0(piece, counts)
@@ -999,14 +1009,13 @@ class FastContextReducer:
         del piece
         if full is None:
             return None
-        return full.movedim(0, -2)                                              # [*lead, n_D, n_D]
+        return full.movedim(0, -2)
 
     @_no_grad
     def finalize(self, finish: Optional[Callable] = None, bounds: Optional[Sequence[Tuple[int, int]]] = None):
-        """COLLECTIVE. ``{k: finish(k, ctx, T) if finish else T}`` on rank 0 over all contexts in order, None elsewhere. Contexts travel in
-        BATCHES of at most ``gather_bytes`` of ``[*lead, n_D, n_D]`` (a larger context alone): one collective per batch; every ``T`` has the
-        sizes and strides :meth:`ContextReducer.gather` returns (``[n_D, *lead, n_D]`` contiguous, ``movedim(0, -2)``)."""
+        """Gather every context to rank 0 in batches and apply `finish`. Collective."""
         import time
+
         t0 = time.perf_counter()
         if self._next != self.R:
             raise RowpairRefused(f"FastContextReducer.finalize: local rows [{self._next},{self.R}) were never consumed")
@@ -1016,7 +1025,7 @@ class FastContextReducer:
             if P == 1:
                 b = [(self.r0, self.r1)]
             else:
-                raise RowpairRefused(f"FastContextReducer.finalize: {len(b)} bounds for P={P}")
+                raise RowpairRefused(f"FastContextReducer.finalize: expected {P} bounds (one per rank), got {len(b)}")
         out = {} if rank_ == 0 else None
         K = len(self.ctxs)
         lead = tuple(self._lead) if self._lead is not None else ()
@@ -1025,6 +1034,7 @@ class FastContextReducer:
             L *= int(s)
         esz = torch.empty((), dtype=self._dtype or torch.float32).element_size()
         from .dist import cpu_threads as _cpu_threads
+
         with _cpu_threads(self.cpu_threads):
             k = 0
             while k < K:
@@ -1041,11 +1051,14 @@ class FastContextReducer:
                 cnts = {kk: self.counts(kk, b) for kk in batch}
                 for kk in batch:
                     if sum(cnts[kk]) != self._n[kk]:
-                        raise RowpairRefused(f"FastContextReducer.finalize: bounds cover {sum(cnts[kk])} of context {kk}'s {self._n[kk]} rows (bounds must partition [0, N) once)")
+                        raise RowpairRefused(
+                            f"FastContextReducer.finalize: bounds cover {sum(cnts[kk])} of context {kk}'s "
+                            f"{self._n[kk]} rows (bounds must partition [0, N) once)"
+                        )
                 parts = []
                 for kk in batch:
-                    mine = self._mine(kk)                                        # [*lead, R_k, n_k]
-                    parts.append(mine.movedim(-2, 0).contiguous().reshape(-1))   # [R_k, *lead, n_k] flat: ContextReducer.gather's per-rank layout
+                    mine = self._mine(kk)
+                    parts.append(mine.movedim(-2, 0).contiguous().reshape(-1))
                     del mine
                     self._release(kk)
                 if parts:
@@ -1055,8 +1068,11 @@ class FastContextReducer:
                 del parts
                 lens = [sum(cnts[kk][q] * L * self._n[kk] for kk in batch) for q in range(P)]
                 if int(flat.numel()) != lens[rank_]:
-                    raise RowpairRefused(f"FastContextReducer.finalize: rank {rank_} packed {int(flat.numel())} elements != expected {lens[rank_]}")
-                full = gather_cat_to_rank0(flat, lens)                           # ONE collective per batch
+                    raise RowpairRefused(
+                        f"FastContextReducer.finalize: rank {rank_} packed {int(flat.numel())} elements "
+                        f"!= expected {lens[rank_]}"
+                    )
+                full = gather_cat_to_rank0(flat, lens)
                 self.stats["gathers"] += 1
                 del flat
                 if rank_ == 0:
@@ -1071,31 +1087,31 @@ class FastContextReducer:
                             c = cnts[kk][q]
                             if c > 0:
                                 s0 = seg[q] + o_in[q]
-                                rows.append(full[s0:s0 + c * L * nk].view((c,) + lead + (nk,)))
+                                rows.append(full[s0 : s0 + c * L * nk].view((c,) + lead + (nk,)))
                             o_in[q] += c * L * nk
                         if not rows:
                             Tk = full.new_zeros((0,) + lead + (nk,))
                         else:
-                            Tk = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)   # [n_k, *lead, n_k] contiguous (rank order = ascending token order)
-                        T = Tk.movedim(0, -2)                                    # [*lead, n_k, n_k]: ContextReducer.gather's sizes AND strides
+                            Tk = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
+                        T = Tk.movedim(0, -2)  # [*lead, n_k, n_k], with ContextReducer.gather's strides.
                         out[kk] = finish(kk, self.ctxs[kk], T) if finish is not None else T
                         del T, Tk, rows
                 del full
         self.stats["finalize_s"] = time.perf_counter() - t0
-        if is_dist():                                                            # census (P > 1 only): the batched-gather count and the finalize wall of this rank
+        if is_dist():
             from .evidence import record_schedule
-            record_schedule(conf_gathers=int(self.stats["gathers"]), conf_finalize_s=round(float(self.stats["finalize_s"]), 3))
+
+            record_schedule(
+                conf_gathers=int(self.stats["gathers"]), conf_finalize_s=round(float(self.stats["finalize_s"]), 3)
+            )
         return out
 
 
 class BothContextReducer:
-    """``ROWPAIR_CONF_REDUCER=both`` — the in-model identity check (debug lever): a :class:`ContextReducer` and a :class:`FastContextReducer` over
-    the same contexts, driven side by side; every block's pieces (per context: local rows and ``torch.equal`` of the values) on every rank, and
-    every gathered context matrix (values, sizes, strides) on rank 0, are compared; the CLASSIC results are what the caller gets (``finish`` runs
-    once, on the classic matrix). Mismatches are logged (``comm().log``), counted into the census word ``conf_reducer_mismatch``, and — after the
-    last collective of :meth:`finalize`, so no peer is left inside one — raised as :class:`RowpairRefused` on the rank that saw them. Costs two
-    statement evaluations per reducer per block and two collectives per context (``gather`` per context on both: one matrix pair alive at a time).
-    ``index`` / ``labels_of`` / ``stats`` are the fast reducer's."""
+    """Run the classic and fast context reducers together and report any mismatch.
+
+    Callers get the classic results. `finalize` completes its collectives before raising on a mismatch.
+    """
 
     def __init__(self, classic: ContextReducer, fast: FastContextReducer):
         self.classic, self.fast = classic, fast
@@ -1114,7 +1130,8 @@ class BothContextReducer:
         if len(self._notes) < 20:
             self._notes.append(note)
         from .dist import comm
-        comm().log(f"[confidence] ROWPAIR_CONF_REDUCER=both MISMATCH {kind}: {note}")   # a stderr line when verbose; the census word and the final refusal carry the count regardless
+
+        comm().log(f"[confidence] ROWPAIR_CONF_REDUCER=both MISMATCH {kind}: {note}")
 
     @property
     def stats(self):
@@ -1143,7 +1160,9 @@ class BothContextReducer:
         pb = {k: (rows, T) for k, rows, T in self.fast.pieces(i0, i1, probs)}
         ka = [k for k, _r, _t in pa]
         if set(ka) != set(pb):
-            self._miss("pieces", f"block [{i0},{i1}): active contexts classic={sorted(ka)[:8]}... fast={sorted(pb)[:8]}...")
+            self._miss(
+                "pieces", f"block [{i0},{i1}): active contexts classic={sorted(ka)[:8]}... fast={sorted(pb)[:8]}..."
+            )
         for k, rows, T in pa:
             got = pb.get(k)
             if got is None or got[0] != rows or tuple(got[1].shape) != tuple(T.shape) or not torch.equal(got[1], T):
@@ -1179,6 +1198,7 @@ class BothContextReducer:
     @_no_grad
     def finalize(self, finish: Optional[Callable] = None, bounds=None):
         import time
+
         t0 = time.perf_counter()
         P, rank_ = world() if is_dist() else (1, 0)
         out = {} if rank_ == 0 else None
@@ -1190,38 +1210,73 @@ class BothContextReducer:
         n_bad = self.total_mismatches()
         if is_dist():
             from .evidence import record_schedule
-            record_schedule(conf_reducer_mismatch=n_bad, conf_gathers=2 * len(self.ctxs), conf_finalize_s=round(time.perf_counter() - t0, 3))
+
+            record_schedule(
+                conf_reducer_mismatch=n_bad,
+                conf_gathers=2 * len(self.ctxs),
+                conf_finalize_s=round(time.perf_counter() - t0, 3),
+            )
         if n_bad:
-            raise RowpairRefused(f"ROWPAIR_CONF_REDUCER=both: FastContextReducer differs from ContextReducer on this rank — {dict(self.mismatch)}; first: {self._notes[:3]}")
+            raise RowpairRefused(
+                "ROWPAIR_CONF_REDUCER=both: FastContextReducer and ContextReducer results differ on this rank. "
+                f"Mismatches: {dict(self.mismatch)}. First: {self._notes[:3]}"
+            )
         return out
 
 
-def context_reducer_for_layout(contexts: Sequence[object], layout: Layout, *, form: str = "auto", labels=None, reducer: Optional[str] = None,
-                               gather_bytes: Optional[int] = None, cpu_threads=None, allow_unsharded: bool = False):
-    """The ONE factory a kit's confidence head calls for its TM-context reducer: ``reducer`` (else ``ROWPAIR_CONF_REDUCER``, default
-    ``classic``) selects :class:`ContextReducer` (``classic`` — today's object, verbatim), :class:`FastContextReducer` (``fast`` — needs
-    structured contexts: ``labels=`` + ``ctx.chains`` / core kinds; refused by name otherwise) or :class:`BothContextReducer` (``both`` — the
-    in-model identity check). ``gather_bytes`` (else ``ROWPAIR_CONF_GATHER_MB``, default 512 MiB) and ``cpu_threads`` reach the fast reducer.
-    Census (P > 1 only): ``conf_reducer=<word> conf_ctx=<n contexts> conf_index_s=<index build seconds> rank_threads=<torch intra-op threads>``
-    (``rank_threads`` only when the launcher recorded none); the reducers add ``conf_gathers`` / ``conf_finalize_s`` (and ``conf_reducer_mismatch``
-    under ``both``) at ``finalize``."""
+def context_reducer_for_layout(
+    contexts: Sequence[object],
+    layout: Layout,
+    *,
+    form: str = "auto",
+    labels=None,
+    reducer: Optional[str] = None,
+    gather_bytes: Optional[int] = None,
+    cpu_threads=None,
+    allow_unsharded: bool = False,
+):
+    """Build the TM-context reducer named by `reducer` or ROWPAIR_CONF_REDUCER.
+
+    `classic` (default) is ContextReducer, `fast` is FastContextReducer, and `both` runs the two and
+    reports mismatches.
+    """
     import time
+
     word = conf_reducer_word(reducer)
     if gather_bytes is None:
         from .dist import env_float
+
         gather_bytes = int(env_float(ENV_CONF_GATHER_MB, 512.0) * (1 << 20))
     t0 = time.perf_counter()
     if word == "classic":
         red = ContextReducer.for_layout(contexts, layout, form=form, allow_unsharded=allow_unsharded)
     elif word == "fast":
-        red = FastContextReducer.for_layout(contexts, layout, form=form, allow_unsharded=allow_unsharded, labels=labels, gather_bytes=gather_bytes, cpu_threads=cpu_threads)
+        red = FastContextReducer.for_layout(
+            contexts,
+            layout,
+            form=form,
+            allow_unsharded=allow_unsharded,
+            labels=labels,
+            gather_bytes=gather_bytes,
+            cpu_threads=cpu_threads,
+        )
     else:
-        red = BothContextReducer(ContextReducer.for_layout(contexts, layout, form=form, allow_unsharded=allow_unsharded),
-                                 FastContextReducer.for_layout(contexts, layout, form=form, allow_unsharded=allow_unsharded, labels=labels, gather_bytes=gather_bytes,
-                                                               cpu_threads=cpu_threads))
+        red = BothContextReducer(
+            ContextReducer.for_layout(contexts, layout, form=form, allow_unsharded=allow_unsharded),
+            FastContextReducer.for_layout(
+                contexts,
+                layout,
+                form=form,
+                allow_unsharded=allow_unsharded,
+                labels=labels,
+                gather_bytes=gather_bytes,
+                cpu_threads=cpu_threads,
+            ),
+        )
     index_s = time.perf_counter() - t0
     if is_dist():
         from .evidence import record_schedule, schedule
+
         facts = {"conf_reducer": word, "conf_ctx": len(red.ctxs), "conf_index_s": round(index_s, 3)}
         if "rank_threads" not in schedule():
             facts["rank_threads"] = int(torch.get_num_threads())
@@ -1229,25 +1284,38 @@ def context_reducer_for_layout(contexts: Sequence[object], layout: Layout, *, fo
     return red
 
 
-# ----------------------------------------------------------------------------- reducer
 class RowBlockReducer:
-    """Per-sample accumulator of row-block statistics on the rank owning global rows [r0, r1)."""
+    """Accumulate AF3-style confidence summaries from one sample's global rows [r0, r1)."""
 
-    def __init__(self, chains: ChainIndex, r0: int, r1: int, device, *,
-                 pae_bins=(0.0, 32.0, 64), pde_bins=(0.0, 32.0, 64),
-                 finish: str = "exact", eps: float = 1e-8,
-                 keep_value_rows: bool = True, stats: Optional[Sequence[str]] = None, allow_unsharded: bool = False,
-                 host_block_bytes: int = 64 << 20):
+    def __init__(
+        self,
+        chains: ChainIndex,
+        r0: int,
+        r1: int,
+        device,
+        *,
+        pae_bins=(0.0, 32.0, 64),
+        pde_bins=(0.0, 32.0, 64),
+        finish: str = "exact",
+        eps: float = 1e-8,
+        keep_value_rows: bool = True,
+        stats: Optional[Sequence[str]] = None,
+        allow_unsharded: bool = False,
+        host_block_bytes: int = 64 << 20,
+    ):
         if finish not in FINISHES:
             raise RowpairRefused(f"RowBlockReducer: finish={finish!r} not in {FINISHES}")
         if not allow_unsharded and not is_dist():
-            raise RowpairRefused("RowBlockReducer: refused at n_gpu=1 (no group): the adapter installs nothing at n_gpu=1; a kit that ships the "
-                                 "reducer as its own single-device memory lever says so (allow_unsharded=True) and names that lever in its line")
+            raise RowpairRefused(
+                "RowBlockReducer: requires n_gpu > 1 (no process group found). Pass "
+                "allow_unsharded=True to run on a single GPU."
+            )
         self.stats = tuple(AF3_SUMMARIES if stats is None else stats)
         bad = [s for s in self.stats if s not in AF3_SUMMARIES]
         if bad:
             raise RowpairRefused(f"RowBlockReducer: stats {bad} are not in the AF3-family summary set {AF3_SUMMARIES}")
         from .evidence import record_schedule
+
         record_schedule(conf_finish=finish)
         self.chains, self.r0, self.r1, self.R = chains, int(r0), int(r1), int(r1 - r0)
         self.N, self.finish, self.eps = chains.N, finish, eps
@@ -1259,13 +1327,13 @@ class RowBlockReducer:
         self.centers_pde = self.centers_pde_cpu.to(self.device)
         self.ctxs = chains.contexts(self.centers_pae_cpu, self.device)
         self.keep_value_rows = keep_value_rows
-        self.host_block_bytes = int(host_block_bytes)                          # rank 0's device transient per column block of the f16 collect
+        self.host_block_bytes = int(host_block_bytes)
         N, R = self.N, self.R
         if keep_value_rows:
             self.pae_rows_f16 = torch.empty((R, N), dtype=torch.float16, device=self.device)
             self.pde_rows_f16 = torch.empty((R, N), dtype=torch.float16, device=self.device)
             self.contact_rows_f16 = torch.empty((R, N), dtype=torch.float16, device=self.device)
-        # the TM-context pieces / gathers are the package's ONE mechanism (ContextReducer), with this head's statement order ("sub")
+        # The `sub` form follows the single-device head's order of operations.
         self._tm = ContextReducer(self.ctxs, self.r0, self.r1, form="sub", allow_unsharded=True)
         if finish == "exact":
             self.pde_rows_f32 = torch.empty((R, N), dtype=torch.float32, device=self.device)
@@ -1273,31 +1341,33 @@ class RowBlockReducer:
         else:
             C = chains.C
             self.rs_num: Dict[int, List[torch.Tensor]] = {k: [] for k in range(len(self.ctxs))}
-            self.rs_full_mean_num: List[torch.Tensor] = []     # sum_j TM_N[i, j]            (ptm)
-            self.gp_num = torch.zeros((R, C), dtype=torch.float32, device=self.device)  # sum_{j in x} pde*contact
-            self.gp_den = torch.zeros((R, C), dtype=torch.float32, device=self.device)  # sum_{j in x} contact
+            self.rs_full_mean_num: List[torch.Tensor] = []
+            self.gp_num = torch.zeros((R, C), dtype=torch.float32, device=self.device)
+            self.gp_den = torch.zeros((R, C), dtype=torch.float32, device=self.device)
         self._next = self.r0
 
-    # ------------------------------------------------------------------ consume one row block
     @_no_grad
-    def consume(self, c0: int, c1: int, pae_logits_rows: torch.Tensor, pde_logits_rows: torch.Tensor,
-                contact_rows: torch.Tensor) -> None:
-        """pae/pde logits rows [c, N, b] (fp32), contact rows [c, N] (fp32) for global rows [c0, c1)."""
+    def consume(
+        self, c0: int, c1: int, pae_logits_rows: torch.Tensor, pde_logits_rows: torch.Tensor, contact_rows: torch.Tensor
+    ) -> None:
+        """Process PAE/PDE logits [c, N, bins] and contacts [c, N] for global rows [c0, c1)."""
         if not (c0 == self._next and self.r0 <= c0 < c1 <= self.r1):
-            raise RowpairRefused("rowpair.confidence: violated: " + repr(((c0, c1, self._next, self.r0, self.r1))))
+            raise RowpairRefused("rowpair.confidence: check failed: " + repr(((c0, c1, self._next, self.r0, self.r1))))
         c = c1 - c0
         if not (pae_logits_rows.shape[0] == c and pae_logits_rows.shape[1] == self.N):
-            raise RowpairRefused(f"rowpair.confidence: violated: pae_logits_rows.shape[0] == c and pae_logits_rows.shape[1] == self.N")
-        if not (pae_logits_rows.numel() < 2 ** 31):
-            raise RowpairRefused("rowpair.confidence: violated: " + repr(("int32 rule: row block too large")))
+            raise RowpairRefused("rowpair.confidence: check failed: pae_logits_rows must have shape [c1 - c0, N, bins]")
+        if not (pae_logits_rows.numel() < 2**31):
+            raise RowpairRefused(
+                "rowpair.confidence: check failed: "
+                + repr(("row block too large for int32 indexing (c * N * bins must be < 2**31)"))
+            )
         lo, hi = c0 - self.r0, c1 - self.r0
         dev_type = "cuda" if pae_logits_rows.is_cuda else "cpu"
         with torch.autocast(device_type=dev_type, enabled=False):
             pae_logits_rows = pae_logits_rows.to(torch.float32)
             pde_logits_rows = pde_logits_rows.to(torch.float32)
             contact_rows = contact_rows.to(torch.float32)
-            # expected values (engine statement: prob = softmax(logits); score = prob @ centers)
-            pde_prob, pde_val = expected_value_rows(pde_logits_rows, self.centers_pde)   # [1,c,N,b], [1,c,N]
+            pde_prob, pde_val = expected_value_rows(pde_logits_rows, self.centers_pde)
             del pde_prob
             pae_prob, pae_val = expected_value_rows(pae_logits_rows, self.centers_pae)
             if self.keep_value_rows:
@@ -1308,18 +1378,17 @@ class RowBlockReducer:
                 self.pde_rows_f32[lo:hi] = pde_val[0]
                 self.contact_rows_f32[lo:hi] = contact_rows
             else:
-                pc = pde_val[0] * contact_rows                                  # [c, N]
+                pc = pde_val[0] * contact_rows
                 for x in range(self.chains.C):
                     m = self.chains.masks[x]
                     self.gp_num[lo:hi, x] = pc[:, m].sum(dim=-1)
                     self.gp_den[lo:hi, x] = contact_rows[:, m].sum(dim=-1)
-            # TM contexts: T = (pae_prob[:, rows_D][:, :, cols_D] * w_D).sum(-1)  [1, n, N_d]  (engine statement; ContextReducer form "sub")
             if self.finish == "exact":
-                self._tm.consume(lo, hi, pae_prob)                              # pieces kept per context; gathered in finalize
+                self._tm.consume(lo, hi, pae_prob)
             else:
                 for k, rows, T in self._tm.pieces(lo, hi, pae_prob):
                     ctx = self.ctxs[k]
-                    grow = torch.tensor(rows, dtype=torch.long, device=self.chains.asym.device) + self.r0   # the piece's GLOBAL rows
+                    grow = torch.tensor(rows, dtype=torch.long, device=self.chains.asym.device) + self.r0
                     if ctx.kind == FULL:
                         rows_asym, cols_asym = self.chains.asym_raw[grow], self.chains.asym_raw
                     else:
@@ -1328,22 +1397,21 @@ class RowBlockReducer:
                         self.rs_full_mean_num.append(T[0].sum(dim=-1))
                     if ctx.kind == CHAIN:
                         self.rs_num[k].append(T[0].sum(dim=-1))
-                    else:  # FULL (iptm) and PAIR: different-chain columns only
-                        is_diff = cols_asym[None, :] != rows_asym[:, None]      # [n, N_d]
+                    else:
+                        is_diff = cols_asym[None, :] != rows_asym[:, None]
                         self.rs_num[k].append((T[0] * is_diff).sum(dim=-1))
                     del T
             del pae_prob, pae_val, pde_val
         self._next = c1
 
-    # ------------------------------------------------------------------ helpers
     def _cat_or_empty(self, lst: List[torch.Tensor], tail_shape: Tuple[int, ...]) -> torch.Tensor:
         if len(lst):
             return torch.cat(lst, dim=0)
         return torch.empty((0,) + tuple(tail_shape), dtype=torch.float32, device=self.device)
 
-    # ------------------------------------------------------------------ single-device finishing statements
+    # The next two methods reproduce Protenix's single-device finishing statements.
     def _finish_ptm_T(self, T: torch.Tensor, has_frame: torch.Tensor) -> torch.Tensor:
-        """T [1, N_d, N_d] -> ptm  (T.mean(-1)[..., has_frame].max(-1))"""
+        """Reduce T [1, N_d, N_d] -> ptm (T.mean(-1)[..., has_frame].max(-1))."""
         if int(has_frame.sum()) == 0:
             return torch.zeros(size=T.shape[:-2], device=T.device)
         return T.mean(dim=-1)[..., has_frame].max(dim=-1).values
@@ -1356,32 +1424,24 @@ class RowBlockReducer:
         return iptm[..., has_frame].max(dim=-1).values
 
     def _finish_rowsum(self, num: torch.Tensor, den, has_frame: torch.Tensor) -> torch.Tensor:
-        """num [N_d] per-row sums, den scalar or [N_d] -> max over framed rows of num/den (TIER-2 order)."""
         if int(has_frame.sum()) == 0 or num.numel() == 0:
             return torch.zeros((1,), device=self.device)
         v = (num / den).unsqueeze(0)
         return v[..., has_frame].max(dim=-1).values
 
-    # ------------------------------------------------------------------ finalize (collective)
     @_no_grad
     def _selected(self, out: dict) -> dict:
-        """The finished dict restricted to the requested summaries (``stats``): non-summary keys (full matrices, per-row pieces) pass."""
         return {k: v for k, v in out.items() if k not in AF3_SUMMARIES or k in self.stats}
 
     def finalize(self, bounds: Sequence[Tuple[int, int]], *, collect_full: bool = True) -> Optional[dict]:
-        """Collective over all ranks (each holding the reducer of its own shard, same sample).
+        """Finish the summaries on rank 0 and return None elsewhere. Collective.
 
-        bounds: per-rank (q0, q1) global row ranges in rank order (contiguous, ascending).
-        Returns on rank 0 a dict with batch-dim-1 tensors:
-          ptm [1], iptm [1], chain_ptm [1,C], chain_iptm [1,C], chain_pair_iptm [1,C,C],
-          chain_pair_iptm_global [1,C,C], gpde [1], chain_gpde [1,C], chain_pair_gpde [1,C,C],
-          and (exact) token_pair_pde_f32 [1,N,N], contact_probs_f32 [N,N] on device,
-          and (collect_full) token_pair_pae_f16 / token_pair_pde_f16 / contact_probs_f16 [N,N] in (pinned) HOST memory, assembled in
-          column blocks of ``host_block_bytes`` (:func:`opt_core.mem.rowpair.dist.gather_cat_to_rank0_host`; never whole on a device).
-        Other ranks return None.
+        `bounds` lists each rank's (q0, q1) global rows in rank order, contiguous and ascending.
         """
         if not (self._next == self.r1):
-            raise RowpairRefused("rowpair.confidence: violated: " + repr((f"rows [{self._next},{self.r1}) were never consumed")))
+            raise RowpairRefused(
+                "rowpair.confidence: check failed: " + repr((f"rows [{self._next},{self.r1}) were never consumed"))
+            )
         P, rank = world() if is_dist() else (1, 0)
         ch, dev = self.chains, self.device
         C = ch.C
@@ -1392,9 +1452,10 @@ class RowBlockReducer:
         chain_ptm = torch.zeros(size=batch + (C,)).to(dev)
         full_counts = [q1 - q0 for (q0, q1) in bounds]
         if sum(full_counts) != self.N or (P > 1 and len(full_counts) != P):
-            raise RowpairRefused(f"RowBlockReducer.finalize: bounds {list(bounds)} do not cover N={self.N} once over P={P} ranks")
+            raise RowpairRefused(
+                f"RowBlockReducer.finalize: bounds {list(bounds)} do not cover N={self.N} once over P={P} ranks"
+            )
 
-        # ---- TM family, one context at a time
         for k, ctx in enumerate(self.ctxs):
             counts = self._tm.counts(k, bounds)
             if ctx.kind == FULL:
@@ -1402,7 +1463,7 @@ class RowBlockReducer:
             else:
                 hf, asym_sub = ch.has_frame[ctx.mask], ch.asym[ctx.mask]
             if self.finish == "exact":
-                Tm = self._tm.gather(k, bounds)                                  # [1, N_d, N_d] on rank 0 == single-device token_token_ptm; pieces freed everywhere
+                Tm = self._tm.gather(k, bounds)
                 if is0:
                     if ctx.kind == FULL:
                         out["ptm"] = self._finish_ptm_T(Tm, hf)
@@ -1420,7 +1481,7 @@ class RowBlockReducer:
                     if ctx.kind == FULL:
                         out["ptm"] = self._finish_rowsum(mnum, float(ctx.N_d), hf)
                         sizes = torch.tensor(ch.sizes, device=dev)
-                        nd = ctx.N_d - sizes[ch.asym]                       # different-chain column count per row
+                        nd = ctx.N_d - sizes[ch.asym]
                         out["iptm"] = self._finish_rowsum(num, self.eps + nd, hf)
                     elif ctx.kind == CHAIN:
                         chain_ptm[:, ctx.a] = self._finish_rowsum(num, float(ctx.N_d), hf)
@@ -1429,15 +1490,19 @@ class RowBlockReducer:
                         nd = ctx.N_d - sizes[asym_sub]
                         chain_pair_iptm[:, ctx.a, ctx.b] = self._finish_rowsum(num, self.eps + nd, hf)
         if is0:
-            # symmetric fill, chain_iptm, chain_pair_iptm_global: single-device loops verbatim
+            # The loops below follow the single-device loops verbatim.
             for a1 in range(C):
                 for a2 in range(C):
                     if a1 > a2:
                         chain_pair_iptm[:, a1, a2] = chain_pair_iptm[:, a2, a1]
             chain_iptm = torch.zeros(size=batch + (C,)).to(dev)
             for aid in range(C):
-                pairs = [(i, j) for i in range(C) for j in range(C)
-                         if (i == aid or j == aid) and (i != j) and ch.chain_has_frame[i]]
+                pairs = [
+                    (i, j)
+                    for i in range(C)
+                    for j in range(C)
+                    if (i == aid or j == aid) and (i != j) and ch.chain_has_frame[i]
+                ]
                 vals = [chain_pair_iptm[:, i, j] for (i, j) in pairs]
                 if len(vals) > 0:
                     chain_iptm[:, aid] = torch.stack(vals, dim=-1).mean(dim=-1)
@@ -1452,20 +1517,25 @@ class RowBlockReducer:
                         chain_pair_iptm_global[:, a1, a2] = chain_iptm[:, a2]
                     else:
                         chain_pair_iptm_global[:, a1, a2] = (chain_iptm[:, a1] + chain_iptm[:, a2]) * 0.5
-            out.update({"chain_ptm": chain_ptm, "chain_iptm": chain_iptm,
-                        "chain_pair_iptm": chain_pair_iptm, "chain_pair_iptm_global": chain_pair_iptm_global})
+            out.update(
+                {
+                    "chain_ptm": chain_ptm,
+                    "chain_iptm": chain_iptm,
+                    "chain_pair_iptm": chain_pair_iptm,
+                    "chain_pair_iptm_global": chain_pair_iptm_global,
+                }
+            )
 
-        # ---- gpde family
         if self.finish == "exact":
             pde_full = gather_cat_to_rank0(self.pde_rows_f32, full_counts)
             contact_full = gather_cat_to_rank0(self.contact_rows_f32, full_counts)
             if is0:
-                pde_full = pde_full.unsqueeze(0)                                 # [1, N, N]
+                pde_full = pde_full.unsqueeze(0)
                 out["token_pair_pde_f32"] = pde_full
-                out["contact_probs_f32"] = contact_full                          # [N, N]
+                out["contact_probs_f32"] = contact_full
                 out.update(gpde_from_full(pde_full, contact_full, ch, self.eps))
         else:
-            num = gather_cat_to_rank0(self.gp_num, full_counts)                  # [N, C]
+            num = gather_cat_to_rank0(self.gp_num, full_counts)
             den = gather_cat_to_rank0(self.gp_den, full_counts)
             if is0:
                 out["gpde"] = (num.sum() / den.sum()).reshape(1)
@@ -1483,10 +1553,12 @@ class RowBlockReducer:
                         chain_pair_gpde[:, a, b] = num[ra, b].sum() / (den[ra, b].sum() + self.eps)
                 out["chain_gpde"], out["chain_pair_gpde"] = chain_gpde, chain_pair_gpde
 
-        # ---- full matrices for the full_data replacement (fp16, HOST on rank 0 — assembled in column blocks, never whole on a device)
         if collect_full and self.keep_value_rows:
-            for name, rows in (("token_pair_pae_f16", self.pae_rows_f16), ("token_pair_pde_f16", self.pde_rows_f16),
-                               ("contact_probs_f16", self.contact_rows_f16)):
+            for name, rows in (
+                ("token_pair_pae_f16", self.pae_rows_f16),
+                ("token_pair_pde_f16", self.pde_rows_f16),
+                ("contact_probs_f16", self.contact_rows_f16),
+            ):
                 g = gather_cat_to_rank0_host(rows, full_counts, block_bytes=self.host_block_bytes)
                 if is0:
                     out[name] = g
@@ -1494,9 +1566,13 @@ class RowBlockReducer:
         return self._selected(out) if is0 else None
 
 
-# ----------------------------------------------------------------------------- gpde on full matrices
-def gpde_from_full(token_pair_pde: torch.Tensor, contact_probs: torch.Tensor, ch: ChainIndex, eps: float = 1e-8) -> dict:
-    """Single-device gpde statements on full matrices: token_pair_pde [1,N,N], contact_probs [N,N]."""
+def gpde_from_full(
+    token_pair_pde: torch.Tensor, contact_probs: torch.Tensor, ch: ChainIndex, eps: float = 1e-8
+) -> dict:
+    """Single-device gpde statements applied to full matrices.
+
+    `token_pair_pde` is [1, N, N] and `contact_probs` is [N, N].
+    """
     out = {"gpde": (token_pair_pde * contact_probs).sum(dim=[-1, -2]) / contact_probs.sum(dim=[-1, -2])}
     C = ch.C
     batch_shape = token_pair_pde.shape[:-2]
@@ -1524,22 +1600,21 @@ def gpde_from_full(token_pair_pde: torch.Tensor, contact_probs: torch.Tensor, ch
 
 
 def max_row_chunk(N: int, bins: int = 64, cap: int = 128) -> int:
-    """Largest row block <= cap honouring the int32 rule (c * N * bins < 2**31) on a 128-grid divisor."""
-    c = min(cap, max(1, (2 ** 31 - 1) // (N * bins)))
+    """Return the largest power-of-two row block c <= min(cap, 128) with c * N * bins < 2**31."""
+    c = min(cap, max(1, (2**31 - 1) // (N * bins)))
     for d in (128, 64, 32, 16, 8, 4, 2, 1):
         if d <= c:
             return d
     return 1
 
 
-# ----------------------------------------------------------------------------- output seams of the head
 def per_row_outputs_to_rank0(rows_shard, layout: Layout):
-    """Per-row head outputs (plddt rows, per-token PAE rows an engine writes) ``[R, ...] -> [N, ...]`` on rank 0, None elsewhere."""
+    """Gather per-row head outputs [R, ...] to [N, ...] on rank 0."""
     return gather_rows_to_rank0(rows_shard.contiguous(), layout)
 
 
 def gather_single_rows(s_shard, layout: Layout):
-    """A row-sharded single-representation update ``[R, c]`` (or ``[*, R, c]`` with rows on dim -2) back to replicated ``[N, c]`` on every rank."""
+    """All-gather a row-sharded single representation [R, c] to [N, c] on every rank."""
     if s_shard.dim() == 2:
         return all_gather_rows(s_shard.contiguous(), layout)
     return all_gather_rows(s_shard.movedim(-2, 0).contiguous(), layout).movedim(0, -2)

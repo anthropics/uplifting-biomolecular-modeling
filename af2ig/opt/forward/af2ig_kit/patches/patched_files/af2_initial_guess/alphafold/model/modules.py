@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Modified by Anthropic PBC (first published 2026-09-17, last changed
+# 2026-12-10): adds optional flash attention to Attention.
+
 """Modules and code used in the core part of AlphaFold.
 
 The structure generation code is in 'folding.py'.
@@ -591,12 +594,7 @@ class Attention(hk.Module):
     v = jnp.einsum('bka,ahc->bkhc', m_data, v_weights)
     weighted_avg = None
     if self.global_config.use_flash_attention:
-      # Tier-2 lever L8 (kit): the attention core (logits + mask/pair bias,
-      # softmax, weighted sum) computed by the kit's flash-attention adapter
-      # (af2ig_opt.flash_attn.core -> the tree's shared Pallas kernel) without
-      # materialising the [b, h, q, k] logits; None = a call the kernel does not
-      # take (counted with its reason there), which runs the stock ops below.
-      # Not bitwise vs the stock ops (re-associated softmax reductions).
+      # Added by the kit. Flash attention is not bit-identical to the ops below.
       from af2ig_opt import flash_attn as _flash_attn
       weighted_avg = _flash_attn.core(q, k, v, bias, nonbatched_bias, key_dim, value_dim)
     if weighted_avg is None:

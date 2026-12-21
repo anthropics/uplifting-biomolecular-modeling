@@ -1,4 +1,5 @@
-"""CPU, no torch needed: the import surface is light; recipes render into the core's shape with the words the kits qualify under."""
+"""CPU tests for opt_core.precision imports and determinism recipes."""
+
 from __future__ import annotations
 
 import ast
@@ -15,12 +16,19 @@ PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def test_importing_the_package_imports_no_framework():
-    code = ("import sys; import opt_core.precision as p; import opt_core.precision.policy, opt_core.precision.recipe, opt_core.precision.xla, "
-            "opt_core.precision.det_scatter, opt_core.precision.cast_cache; "
-            "bad = [m for m in ('torch', 'triton', 'jax', 'numpy') if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)")
+    code = (
+        "import sys; import opt_core.precision as p; import opt_core.precision.policy, opt_core.precision.recipe, "
+        "opt_core.precision.xla, opt_core.precision.det_scatter, opt_core.precision.cast_cache; bad = [m for m in "
+        "('torch', 'triton', 'jax', 'numpy') if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)"
+    )
     import opt_core
-    root = os.path.dirname(os.path.dirname(os.path.abspath(opt_core.__file__)))          # the source tree or site-packages holding opt_core
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([root] + [e for e in os.environ.get("PYTHONPATH", "").split(os.pathsep) if e]))
+
+    # Directory that contains the opt_core package.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(opt_core.__file__)))
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([root] + [e for e in os.environ.get("PYTHONPATH", "").split(os.pathsep) if e]),
+    )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stdout + r.stderr
 
@@ -44,7 +52,10 @@ def test_torch_recipe_level1_words():
     assert r.env == {"CUBLAS_WORKSPACE_CONFIG": ":4096:8", "KIT_DETERMINISTIC": "1"}
     assert r.pythonpath == ("/opt/det_site",)
     assert det.describe(r).startswith("det=1 env=CUBLAS_WORKSPACE_CONFIG,KIT_DETERMINISTIC unset=none pythonpath=1")
-    assert det.stock_exception(r) == {"env": {"CUBLAS_WORKSPACE_CONFIG": ":4096:8", "KIT_DETERMINISTIC": "1"}, "pythonpath": ["/opt/det_site"]}
+    assert det.stock_exception(r) == {
+        "env": {"CUBLAS_WORKSPACE_CONFIG": ":4096:8", "KIT_DETERMINISTIC": "1"},
+        "pythonpath": ["/opt/det_site"],
+    }
 
 
 def test_torch_recipe_without_cublas_and_with_extra_env():
@@ -62,9 +73,13 @@ def test_apply_env_round_trip():
 
 
 def test_xla_recipe_prepends_and_dedups():
-    r = xla.xla_recipe(1, flags=("--xla_gpu_autotune_level=0",), environ={"XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"})
+    r = xla.xla_recipe(
+        1, flags=("--xla_gpu_autotune_level=0",), environ={"XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false"}
+    )
     assert r.env == {"XLA_FLAGS": "--xla_gpu_autotune_level=0 --xla_gpu_enable_triton_gemm=false"}
-    r2 = xla.xla_recipe(1, flags=("--a=1", "--b=2"), environ={"XLA_FLAGS": "--b=2 --c=3"}, extra_env={"JAX_CACHE": "/c"})
+    r2 = xla.xla_recipe(
+        1, flags=("--a=1", "--b=2"), environ={"XLA_FLAGS": "--b=2 --c=3"}, extra_env={"JAX_CACHE": "/c"}
+    )
     assert r2.env == {"XLA_FLAGS": "--a=1 --b=2 --c=3", "JAX_CACHE": "/c"}
     assert xla.xla_recipe(0) is det.PRODUCTION
     assert xla.xla_recipe(1, environ={}).env == {"XLA_FLAGS": "--xla_gpu_autotune_level=0"}
@@ -74,7 +89,11 @@ def test_level_check_is_named():
     assert recipe.level("1") == 1
     with pytest.raises(recipe.RecipeLevelError) as ei:
         recipe.level(2, levels=(0, 1))
-    assert isinstance(ei.value, PrecisionError) and ei.value.event == "det_level_refused" and ei.value.record()["levels"] == (0, 1)
+    assert (
+        isinstance(ei.value, PrecisionError)
+        and ei.value.event == "det_level_refused"
+        and ei.value.record()["levels"] == (0, 1)
+    )
     with pytest.raises(recipe.RecipeLevelError):
         recipe.level("warn")
 
@@ -83,6 +102,7 @@ def test_require_torch_refusal_is_named(monkeypatch):
     import builtins
 
     from opt_core.precision import FrameworkMissing, require_torch
+
     if "torch" in sys.modules:
         pytest.skip("torch already imported in this interpreter")
     real_import = builtins.__import__
@@ -91,6 +111,7 @@ def test_require_torch_refusal_is_named(monkeypatch):
         if name == "torch" or name.startswith("torch."):
             raise ImportError("no torch here")
         return real_import(name, *a, **k)
+
     monkeypatch.setattr(builtins, "__import__", fake)
     with pytest.raises(FrameworkMissing) as ei:
         require_torch()
@@ -98,4 +119,5 @@ def test_require_torch_refusal_is_named(monkeypatch):
 
     class FakeTorch:
         pass
+
     assert require_torch(FakeTorch) is FakeTorch

@@ -1,26 +1,13 @@
 #!/usr/bin/env python
-"""
-predict_pdb.py -- PyRosetta-free PDB-directory front end for af2_initial_guess/predict.py
-(dl_binder_design, Bennett et al. 2023).
+# From dl_binder_design's af2_initial_guess/predict.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-12): reads and writes
+# PDB files without PyRosetta, builds missing atoms, and adds options for speed and memory.
+"""Run AlphaFold2 initial guess on a directory of PDB files, without PyRosetta.
 
-The AlphaFold2 "initial guess + target template" computation is the one of predict.py, unchanged:
-same vendored alphafold package (this directory), model_1_ptm, num_ensemble 1, max_msa_clusters 5,
-max_extra_msa 5, num_recycle (default 3), template features for the target residues
-(af2_util.generate_template_features), all-atom initial guess of the whole complex
-(af2_util.parse_initial_guess), +200 residue-index offset at every chain break detected by
-af2_util.check_residue_distances, TF feature pipeline with random_seed=0, model call with
-jax.random.PRNGKey(0), scores exactly as predict.py computes them (pLDDT / PAE slices, Ca RMSDs).
-
-What differs from predict.py (I/O only):
-  * structures are read from PDB files with a small numpy parser instead of PyRosetta poses
-    (chain 1 = binder, all following chains = target; a one-chain file is a monomer);
-    residues are taken in file order (predict.py renumbers poses with non-unique numbering, which
-    gives the same order); atoms not present in the file are simply absent (PyRosetta would add
-    e.g. terminal OXT atoms when it builds a pose -- this front end does not invent coordinates);
-  * the predicted model is written with a plain PDB writer (heavy atoms in alphafold atom order,
-    per-residue pLDDT in the B-factor column, binder = chain A, target = chain B) instead of a
-    Rosetta pose dump; silent files are not supported (no Rosetta license needed or used).
-The score file (-scorefilename) and checkpoint file have predict.py's exact format.
+Predicts and scores structures as in af2_initial_guess/predict.py (dl_binder_design, Bennett et al.
+2023), though some optimization flags change numerics slightly. The first chain is the binder and
+later chains are the target. Residues are taken in file order. Missing O, CB and target side-chain
+atoms are built from ideal geometry. There is no Rosetta license needed or used.
 """
 
 import os
@@ -34,19 +21,21 @@ import glob
 import uuid
 import argparse
 import collections
+import functools
+import itertools
 import threading
 
 import numpy as np
 
 script_dir = os.path.dirname(os.path.realpath(__file__))
-# The vendored alphafold package (with the initial-guess modification) must win over any
-# pip-installed alphafold: put this directory first on sys.path.
+# Import the vendored alphafold, not a pip-installed copy.
 if sys.path[0] != script_dir:
     sys.path.insert(0, script_dir)
 
 from timeit import default_timer as timer
 
 import jax
+from Bio.Data import PDBData
 
 from alphafold.common import residue_constants
 from alphafold.common import protein
@@ -72,13 +61,13 @@ def range1(size): return range(1, size+1)
 
 parser = argparse.ArgumentParser()
 
-# I/O Arguments (same names and defaults as predict.py where they exist)
+# I/O Arguments (same names and defaults as predict.py where they exist).
 parser.add_argument( "-pdbdir", type=str, default="", help='The name of a directory of pdbs to run through the model' )
 parser.add_argument( "-outpdbdir", type=str, default="outputs", help='The directory to which the output PDB files will be written' )
 parser.add_argument( "-runlist", type=str, default='', help="The path of a list of pdb tags to run (default: ''; Run all PDBs)" )
 parser.add_argument( "-checkpoint_name", type=str, default='check.point', help="The name of a file where tags which have finished will be written (default: check.point)" )
 parser.add_argument( "-scorefilename", type=str, default='out.sc', help="The name of a file where scores will be written (default: out.sc)" )
-parser.add_argument( "-maintain_res_numbering", action="store_true", default=False, help='Accepted for command-line compatibility; this front end always uses file order (see module docstring)' )
+parser.add_argument( "-maintain_res_numbering", action="store_true", default=False, help='Ignored (kept for compatibility with predict.py). Residues are always read in file order' )
 
 parser.add_argument( "-debug", action="store_true", default=False, help='When active, errors will cause the script to crash and the error message to be printed out (default: False)')
 
@@ -88,108 +77,89 @@ parser.add_argument( "-recycle", type=int, default=3, help='The number of AF2 re
 parser.add_argument( "-no_initial_guess", action="store_true", default=False, help='When active, the model will not use an initial guess (default: False)' )
 parser.add_argument( "-force_monomer", action="store_true", default=False, help='When active, the model will predict the structure of a monomer (default: False)' )
 
-# Front-end arguments (new)
 parser.add_argument( "-af2_dir", type=str, default=os.path.join(script_dir, 'model_weights'),
                      help='Directory that contains params/params_model_1_ptm.npz (default: <this dir>/model_weights, as predict.py)' )
-parser.add_argument( "-timers", type=str, default='', help='Optional path of a JSONL file receiving per-design wall-clock timers (does not change any computation)' )
+parser.add_argument( "-timers", type=str, default='', help='The name of a JSONL file where timings for each design will be written (default: none)' )
 parser.add_argument( "-sort_by_length", action="store_true", default=False, help='Process inputs sorted by total length instead of by file name' )
 
-# Fast-inference kit levers (all opt-in; unset = the computation and scheduling of predict.py)
-parser.add_argument( "-device_params", action="store_true", default=False, help='L1: put the model parameters on the GPU once at start-up instead of passing host numpy arrays to every model call (stock re-uploads ~370 MB of weights per design)' )
-parser.add_argument( "-host_outputs", action="store_true", default=False, help='L6: copy the model outputs to host NumPy arrays in one transfer (jax.device_get) before post-processing, instead of letting numpy/scipy pull each device array lazily op by op; the arrays (float32 values) are the same' )
-parser.add_argument( "-precompile", type=int, default=0, help='L7: before the prediction loop, featurize one input per distinct length and trigger the XLA compilations of the jitted model for all of them from N host threads in parallel (0 = off). The compiled executables are the ones the loop would have compiled serially; outputs unchanged' )
-parser.add_argument( "-program_cache", type=str, default='', help='L13 (exact): DIR — keep every model program this process compiles (one per distinct residue count and lever set) under DIR as a serialized XLA executable and LOAD it in later processes instead of tracing, lowering and compiling the model again (af2ig_opt.programs: the key names the code, the levers, the stack and the device; a file that does not load is named and the program is traced). The executable is the one this stack compiled: bitwise-identical outputs. Empty = off (stock: every process traces and compiles each new length)' )
-parser.add_argument( "-flash_attn", action="store_true", default=False, help='L8 (changes numerics slightly, see CHANGES.md): the attention core (logits + bias, softmax, weighted sum) of every eligible alphafold Attention call computed by the kit adapter af2ig_opt.flash_attn over the shared Pallas flash-attention kernel of the model-opt tree (opt_core.kernels.pallas_attn) instead of the three XLA ops; ineligible calls run the stock ops and are counted in the flash_attn timer record' )
-parser.add_argument( "-fused_triattn", action="store_true", default=False, help='L10 (changes numerics slightly, see CHANGES.md): every TriangleAttention module (starting / ending node; Evoformer and template pair stack) computed by the model-opt tree\'s fused triangle-attention block (opt_core.kernels.fpf_pallas_serve.tri_attn_block via af2ig_opt.triattn: LayerNorm + pair bias + q|k|v|gate projections + flash core + gating + output projection in one Pallas program, float32 with TF32 products) instead of the stock body; calls the block refuses run the stock body and are counted by reason' )
-parser.add_argument( "-fused_trimul", action="store_true", default=False, help='L11 (changes numerics slightly, see CHANGES.md): every TriangleMultiplication module (outgoing / incoming; Evoformer and template pair stack) computed by the model-opt tree\'s fused triangle-multiplication block (opt_core.kernels.fpf_pallas_serve.trimul_block via af2ig_opt.fused_trimul: input LayerNorm + left|right projections and gates + mask in a Pallas prologue, one batched TF32 GEMM, centre LayerNorm + output projection + gate in a Pallas epilogue, float32) instead of the stock body; calls the block refuses run the stock body and are counted by reason' )
-parser.add_argument( "-opm_reassoc", action="store_true", default=False, help='L12 (changes numerics slightly, see CHANGES.md): every OuterProductMean module (Evoformer and extra-MSA stacks) computed re-associated by the kit adapter af2ig_opt.opm: the output weight folded into the right projection, then one GEMM over (MSA row, channel) — no [N, N, 32x32] outer-product intermediate and ~6.6x fewer FLOPs at this model\'s 5-row MSA (pure JAX, float32, XLA default-precision products as stock\'s einsums); an input the body does not expect runs the stock body, counted by reason' )
-parser.add_argument( "-subbatch", type=int, default=0, help='L9: the row sub-batch of every Attention module and every Transition (alphafold global_config.subbatch_size, run through mapping.inference_subbatch; stock 4 rows, sized for 16 GB cards) set to N rows: the same per-row math in N-row chunks, N/rows scan iterations of large GEMMs instead of many small ones; the decision record is the model-opt tree\'s shared sub-batch policy (opt_core.jax_design.subbatch_policy via af2ig_opt.subbatch). 0 = stock' )
-parser.add_argument( "-tmpl_pointwise_sub", type=int, default=0, help='L18 (changes numerics slightly, see CHANGES.md): the row sub-batch of the template point-wise attention (alphafold template.subbatch_size; stock 128 rows of the N*N-row attention over the templates); 0 = stock' )
-parser.add_argument( "-prefetch", type=int, default=0, help='L15 (exact): N > 0 — the inputs of the next N designs are read and featurised (PDB parse, template / single-sequence MSA features, chain-break detection, the TensorFlow feature pipeline: host CPU work) on one background worker thread while the current design runs on the GPU, and taken by the loop when their turn comes (af2ig_opt.prefetch). The featurisation, its one-at-a-time order and its results are unchanged — only when it runs moves — so the outputs, the scores and the order of every record are those of N = 0; a featurisation error surfaces at the design\'s turn as before. Host memory: at most N featurised inputs queued. 0 = off (stock: read, featurise, predict, write, serially per design)' )
-parser.add_argument( "-overlap_output", type=int, default=0, help='L16 (exact): N > 0 — each design\'s output step (confidence metrics, RMSDs, the PDB file, the score line, then the checkpoint line) runs on one background writer thread, in the loop\'s order, while the next design\'s forward runs; at most N outputs wait behind the writer (af2ig_opt.prefetch.OutputWriter). The step\'s code and inputs are unchanged, so every file, score and line order is that of N = 0; a failing step is reported as the loop reports it and the design is still checkpointed. Host memory: up to N+1 designs\' outputs alive. 0 = off (stock: the loop writes each design\'s outputs before it reads the next)' )
-parser.add_argument( "-fast", action="store_true", default=False, help='Recommended exact stack: -host_outputs -device_params -sort_by_length (all exact: the stock output bytes)' )
-parser.add_argument( "-trimul_chunk", type=str, default='', help='M1 memory lever (changes numerics slightly, see CHANGES.md): "<rows>:<min residues>" — TriangleMultiplication evaluated in row chunks of <rows> pair rows once the compiled length reaches <min residues>, through the model-opt tree\'s shared row-chunk producer (opt_core.mem.rowpair_jax.rowchunk via af2ig_opt.pairstack); shorter lengths run the stock body' )
+parser.add_argument( "-device_params", action="store_true", default=False, help='L1: copy the weights to the GPU once instead of for each design' )
+parser.add_argument( "-host_outputs", action="store_true", default=False, help='L6: copy the model outputs from the GPU in one transfer' )
+parser.add_argument( "-precompile", type=int, default=0, metavar='N', help='L7: compile the model for up to N input lengths in parallel' )
+parser.add_argument( "-program_cache", type=str, default='', help='L13: directory in which to cache compiled models' )
+parser.add_argument( "-flash_attn", action="store_true", default=False, help='L8: use flash attention in Attention layers with a pair bias (changes results slightly)' )
+parser.add_argument( "-fused_triattn", action="store_true", default=False, help='L10: use fused kernels for TriangleAttention (changes results slightly)' )
+parser.add_argument( "-fused_trimul", action="store_true", default=False, help='L11: use fused kernels for TriangleMultiplication (changes results slightly)' )
+parser.add_argument( "-opm_reassoc", action="store_true", default=False, help='L12: reorder the sums in OuterProductMean to do less work (changes results slightly)' )
+parser.add_argument( "-subbatch", type=int, default=0, help='L9: rows per chunk in Attention and Transition layers (changes results slightly). 0 keeps the original value of 4' )
+parser.add_argument( "-tmpl_pointwise_sub", type=int, default=0, help='L18: rows per chunk in template attention (changes results slightly). 0 keeps the original value of 128' )
+parser.add_argument( "-prefetch", type=int, default=0, metavar='N', help='L15: read and featurize the next N inputs while a design runs' )
+parser.add_argument( "-overlap_output", type=int, default=0, metavar='N', help='L16: write outputs in a background thread, with at most N designs waiting' )
+parser.add_argument( "-fast", action="store_true", default=False, help='Shorthand for -host_outputs -device_params -sort_by_length (does not change results)' )
+parser.add_argument( "-trimul_chunk", type=str, default='', help='ROWS:MIN_RESIDUES. Compute TriangleMultiplication in chunks of ROWS rows for inputs with at least MIN_RESIDUES residues (changes results slightly)' )
 
 args = parser.parse_args()
+VERBOSE = os.environ.get('MODEL_OPT_VERBOSE') == '1'
+status = print if VERBOSE else lambda *_, **__: None
 if args.fast:
     args.device_params = True; args.host_outputs = True; args.sort_by_length = True
 SUBBATCH = None
 if args.subbatch:
-    # L9: the inference sub-batch (rows per Attention / Transition chunk), decided and recorded through the tree's shared policy.
     from af2ig_opt import subbatch as SUBBATCH
     _sb = SUBBATCH.setup(args.subbatch)
-    print(f"subbatch: {_sb['rows']} rows per Attention/Transition chunk (stock {_sb['stock_rows']}; {_sb['policy']})")
+    status(f"subbatch: {_sb['rows']} rows per Attention/Transition chunk (stock {_sb['stock_rows']}; {_sb['policy']})")
 
 FLASH_ATTN = None
 if args.flash_attn:
-    # L8: the kit's adapter over the model-opt tree's shared Pallas flash-attention kernel. The kernel is
-    # resolved here, before any design: a core without it, a jax below its floor or a CPU backend stops the
-    # run with the reason named instead of falling back to the stock ops silently.
     from af2ig_opt import flash_attn as FLASH_ATTN
     _probe = FLASH_ATTN.setup()
-    print(f"flash_attn: kernel {FLASH_ATTN.census()['impl']} origin={FLASH_ATTN.census()['origin']} jax={_probe.get('jax')} tested={_probe.get('tested')} min_tokens={_probe.get('min_tokens')} scope={'all' if _probe.get('all_calls') else 'pair_bias'}")
+    status(f"flash_attn: kernel {FLASH_ATTN.census()['impl']} origin={FLASH_ATTN.census()['origin']} jax={_probe.get('jax')} tested={_probe.get('tested')} min_tokens={_probe.get('min_tokens')} scope={'all' if _probe.get('all_calls') else 'pair_bias'}")
 FUSED_TRIATTN = None
 if args.fused_triattn:
-    # L10: the kit's adapter over the model-opt tree's fused triangle-attention block. Resolved here, before any design (a core without the
-    # block, a jax below its floor, a CPU backend or a GPU without a tile table stops the run with the reason named), then installed as
-    # TriangleAttention's __call__: refused calls run the stock body and are counted by reason, never silently.
     from af2ig_opt import triattn as FUSED_TRIATTN
     _tprobe = FUSED_TRIATTN.setup()
-    print(f"fused_triattn: block {FUSED_TRIATTN.IMPL} origin=core jax={_tprobe.get('jax')} cc={_tprobe.get('cc')} tiles={_tprobe.get('tiles')} precision={_tprobe.get('precision')} key_mask={_tprobe.get('key_mask')}")
+    status(f"fused_triattn: block {FUSED_TRIATTN.IMPL} origin=core jax={_tprobe.get('jax')} cc={_tprobe.get('cc')} tiles={_tprobe.get('tiles')} precision={_tprobe.get('precision')} key_mask={_tprobe.get('key_mask')}")
 FUSED_TRIMUL = None
 if args.fused_trimul:
-    # L11: the kit's adapter over the model-opt tree's fused triangle-multiplication block, resolved before any design (named refusal otherwise)
-    # and installed as TriangleMultiplication's __call__: refused calls run the stock body and are counted by reason, never silently.
     from af2ig_opt import fused_trimul as FUSED_TRIMUL
     _mprobe = FUSED_TRIMUL.setup()
-    print(f"fused_trimul: block {FUSED_TRIMUL.IMPL} origin=core jax={_mprobe.get('jax')} cc={_mprobe.get('cc')} tiles={_mprobe.get('tiles')} precision={_mprobe.get('precision')}")
+    status(f"fused_trimul: block {FUSED_TRIMUL.IMPL} origin=core jax={_mprobe.get('jax')} cc={_mprobe.get('cc')} tiles={_mprobe.get('tiles')} precision={_mprobe.get('precision')}")
 OPM = None
 if args.opm_reassoc:
-    # L12: the kit's re-associated OuterProductMean (pure JAX: no kernel, no card rule), installed as OuterProductMean's __call__ before any design;
-    # a call on an input the body does not expect runs the stock body and is counted by reason, never silently.
     from af2ig_opt import opm as OPM
     _oprobe = OPM.setup()
-    print(f"opm_reassoc: impl {OPM.IMPL} origin=kit jax={_oprobe.get('jax')} backend={_oprobe.get('backend')} matmul_precision={_oprobe.get('matmul_precision')} dtype={_oprobe.get('dtype')}")
+    status(f"opm_reassoc: impl {OPM.IMPL} origin=kit jax={_oprobe.get('jax')} backend={_oprobe.get('backend')} matmul_precision={_oprobe.get('matmul_precision')} dtype={_oprobe.get('dtype')}")
 PAIRSTACK = None
 if args.trimul_chunk:
-    # M1: the memory line's pair-stack lever, installed ONCE here, before the model runner is built: the kit's
-    # adapter rebinds the stock alphafold TriangleMultiplication class in this process to its row-chunked form.
-    # A core without the shared producer stops the run with the reason named instead of running the stock body silently.
+    # Patch TriangleMultiplication before the model runner is built.
     from af2ig_opt import pairstack as PAIRSTACK
     _ps = PAIRSTACK.install(trimul=PAIRSTACK.parse_trimul(args.trimul_chunk))
-    print(f"pairstack: trimul_chunk={_ps['trimul_chunk']}")
+    status(f"pairstack: trimul_chunk={_ps['trimul_chunk']}")
 
-#################################
-# Timers (pure instrumentation)
-#################################
-
-PREFETCHLIB = None   # af2ig_opt.prefetch: the inputs of the next designs featurised ahead of the loop on a worker thread (L15 -prefetch)
-PREFETCH = None      # L15: the Prefetcher of this process (built after the precompile pass, before the loop)
-WRITER = None        # L16: the OutputWriter of this process (built before the loop)
+PREFETCHLIB = None
+PREFETCH = None
+WRITER = None
 if args.prefetch > 0 or args.overlap_output > 0:
     from af2ig_opt import prefetch as PREFETCHLIB
-PRECOMP = None       # L7 (0.7.7): the streaming precompile scheduler of this process (af2ig_opt.precompile.Streaming) — the loop waits on its own length only
-PROGLIB = None       # af2ig_opt.programs: the model program prepared ahead of its call (L7 -precompile) and kept across processes (L13 -program_cache)
-PROGRAMS = None      # L13: the serialized-program store (af2ig_opt.programs.Store)
+PRECOMP = None
+PROGLIB = None
+PROGRAMS = None
 if args.precompile > 0 or args.program_cache:
     from af2ig_opt import programs as PROGLIB
-PRECOMPLIB = None    # af2ig_opt.precompile: the streaming scheduler (L7, 0.7.7)
+PRECOMPLIB = None
 if args.precompile > 0:
     from af2ig_opt import precompile as PRECOMPLIB
 
 def _census_snapshot():
-    # the trace-time censuses of the kernel levers of this process (cumulative), read around a model trace (af2ig_opt.programs census_delta)
+    # Return the trace-time kernel counters of the enabled optimizations.
     snap = {}
     if FLASH_ATTN is not None: snap['flash_attn'] = FLASH_ATTN.census()
     if FUSED_TRIATTN is not None: snap['fused_triattn'] = FUSED_TRIATTN.census()
     if FUSED_TRIMUL is not None: snap['fused_trimul'] = FUSED_TRIMUL.census()
-    if OPM is not None: snap['opm_reassoc'] = OPM.census()             # L12's trace-time census travels with the program too
+    if OPM is not None: snap['opm_reassoc'] = OPM.census()
     return snap
 
 def _census_replay(census, L, key):
-    # L13: a LOADED program was traced in an earlier process — replay the kernel calls its trace served / left on the stock ops into this
-    # process's ledgers (shape key 'replayed:L<n>'), so the run's census names the kernels inside the executables it ran (never invented:
-    # the counts are the ones recorded around that trace, stored with the program)
+    # Add the kernel counts saved with a loaded program to this process's counters.
     adapters = {'flash_attn': FLASH_ATTN, 'fused_triattn': FUSED_TRIATTN, 'fused_trimul': FUSED_TRIMUL, 'opm_reassoc': OPM}
     for kind, c in (census or {}).items():
         ad = adapters.get(kind)
@@ -198,17 +168,16 @@ def _census_replay(census, L, key):
         for reason, n in (c.get('fallback_by') or {}).items():
             for _ in range(int(n)): led.fallback(reason)
         for _ in range(int(c.get('served') or 0)): led.serve(f'replayed:L{L}')
-    print(f'program_cache: program {key} (L={L}) loaded; trace-time kernel census replayed: ' + ', '.join(f"{k}: served {v.get('served')} fallback {v.get('fallback')}" for k, v in (census or {}).items()))
+    status(f'program_cache: program {key} (L={L}) loaded; trace-time kernel census replayed: ' + ', '.join(f"{k}: served {v.get('served')} fallback {v.get('fallback')}" for k, v in (census or {}).items()))
 
 if args.program_cache:
-    # L13: the store is opened before any design; its key part that does not depend on the inputs (code, levers, stack, device, flags) is computed once here
-    _plocal = None                                               # 0.7.0: with L10's bridge provider on, this process's programs launch triangle attention through FFI specs registered here at trace time — on a core older than 0.5.39.0 (per-process launch specs) not runnable elsewhere: then the store traces, never loads / stores them (named); on a self-describing core they travel (0.7.5)
+    _plocal = None  # If set, programs are neither loaded from nor saved to the cache.
     if FUSED_TRIATTN is not None and getattr(FUSED_TRIATTN, 'bridge_on', lambda: False)():
-        _plocal = (getattr(FUSED_TRIATTN, 'process_local_word', None) or (lambda: getattr(FUSED_TRIATTN, 'PROCESS_LOCAL', 'triattn_xla_ffi_specs')))()   # 0.7.5: None on a core whose bridge launches are self-describing (opt_core >= 0.5.39.0): stored / loaded like any program
+        _plocal = (getattr(FUSED_TRIATTN, 'process_local_word', None) or (lambda: getattr(FUSED_TRIATTN, 'PROCESS_LOCAL', 'triattn_xla_ffi_specs')))()
     PROGRAMS = PROGLIB.Store(args.program_cache, vars(args), script_dir, census_snapshot=_census_snapshot, census_replay=_census_replay, process_local=_plocal)
-    if _plocal: print(f'program_cache: process-local programs ({_plocal}): the L10 bridge launches through FFI specs registered at trace time in this process — programs are traced here, not loaded or stored')
+    if _plocal: status(f'program_cache: process-local programs ({_plocal}): the L10 bridge launches through FFI specs registered at trace time in this process — programs are traced here, not loaded or stored')
     _pp = PROGRAMS.probe()
-    print(f"program_cache: dir {_pp['dir']} key {_pp['static_key'][:16]} (code files {_pp['n_code_files']}, jax {_pp['jax']}, device {_pp['device']}, keyed in {_pp['t_key']} s) entries={_pp['entries']}")
+    status(f"program_cache: dir {_pp['dir']} key {_pp['static_key'][:16]} (code files {_pp['n_code_files']}, jax {_pp['jax']}, device {_pp['device']}, keyed in {_pp['t_key']} s) entries={_pp['entries']}")
 
 class Timers:
     def __init__(self, path):
@@ -216,7 +185,7 @@ class Timers:
         if path:
             d = os.path.dirname(os.path.abspath(path))
             os.makedirs(d, exist_ok=True)
-    _lock = threading.Lock()     # L16: the writer thread appends records too
+    _lock = threading.Lock()  # The output writer thread also appends records.
     def emit(self, kind, **kw):
         if not self.path: return
         kw.update(kind=kind, t=time.time(), pid=os.getpid())
@@ -225,30 +194,94 @@ class Timers:
 
 timers = Timers(args.timers)
 
-#################################
-# PDB reading / writing (replaces the PyRosetta pose I/O of predict.py)
-#################################
+def are_target_copies(models):
+    """Return whether only the first MODEL has the binder, and no two MODELs' targets overlap."""
+    models = [model for model in models if "\nATOM" in "\n" + model]
+    if len(models) < 2:
+        return False
+    cas = [[l for l in model.split("\n") if l[:4] == "ATOM" and l[12:16] == ' CA '] for model in models]
+    if not all(cas) or any(l[21] == cas[0][0][21] for later in cas[1:] for l in later):
+        return False
+    xyz = [np.array([[float(l[i:i + 8]) for i in (30, 38, 46)] for l in lines if l[21] != cas[0][0][21]]) for lines in cas]
+    return not any((np.linalg.norm(b - atom, axis=1) < 3).any() for a, b in itertools.combinations(xyz, 2) for atom in a)
+
+
+def split_chromophores(lines):
+    """Yield the atom lines, with each chromophore (as in GFP) replaced by three glycines."""
+    for _, residue in itertools.groupby((l for l in lines if l.startswith(("ATOM", "HETATM"))), lambda l: l[17:27]):
+        residue = list(residue)
+        atoms = {l[12:16].strip(): l for l in residue if l[:6] == "HETATM" and l[16:17] in (' ', 'A')}
+        if atoms.keys() >= {'CA1', 'CA2', 'CA3'} and 'CA' not in atoms:
+            atoms = {'N1': atoms.get('N'), 'C3': atoms.get('C'), 'O3': atoms.get('O'), **atoms}
+            residue = [f"{l[:12]} {name:<4}GLY{l[20:]}" for i in '123' if atoms.get('N' + i) for name in ('N', 'CA', 'C', 'O') if (l := atoms.get(name + i))]
+        yield from residue
+
+
+@functools.lru_cache(None)
+def warn_once(text):
+    print(f"WARNING: {text}", file=sys.stderr)
+
+
+def atom_records(fn):
+    """Yield (residue key, line) for ATOM records and modified residues within chains."""
+    joined = lambda a, b: a and b and a[-1][21] == b[0][21] and int(b[0][22:26]) - int(a[-1][22:26]) in (0, 1)
+    apart = lambda a, b: sum((float(a[i:i + 8]) - float(b[i:i + 8])) ** 2 for i in (30, 38, 46)) > 2 ** 2
+    jumps = lambda lines: sum(a[0] != b[0] or int(b[1:]) - int(a[1:]) != 1 for a, b in itertools.pairwise(dict.fromkeys(l[21:26] for l in lines if l[22:26].strip(' -').isdigit())))
+    with open(fn) as fh:
+        models = fh.read().split("\nEND")
+    for model in ["\n".join(models)] if are_target_copies(models) else models:
+        # The backbone of an unknown HETATM amino acid is read as glycine.
+        as_glycine = lambda l: l[:6] == "HETATM" and l[12:16] in (' N  ', ' CA ', ' C  ', ' O  ') and l[17:20] != 'HOH' and l[17:20] not in AMINO_ACIDS
+        lines = [l[:17] + 'GLY' + l[20:] if as_glycine(l) else l for l in split_chromophores(model.split("\n"))] if "HETATM" in model else model.split("\n")
+        lines = [l for l in lines if (l[:4] == "ATOM" or (l[:6] == "HETATM" and l[17:20] in AMINO_ACIDS)) and l[16] in (' ', 'A')]
+        # HETATM amino acids can be free ligands, so all but the common modified residues need a
+        # path of peptide bonds to an ATOM residue.
+        bonded = set()
+        if "HETATM" in model:
+            residues = [{l[12:16].strip(): l for l in residue} for _, residue in itertools.groupby(lines, lambda l: l[17:27])]
+            bonds = [(a['C'], b['N']) for a, b in zip(residues, residues[1:]) if a.keys() & b.keys() >= {'N', 'CA', 'C'} and 'H' in a['C'][0] + b['N'][0]]
+            for c, n in bonds + bonds[::-1]:
+                if c[21] == n[21] and any(l[:4] == "ATOM" or l[17:27] in bonded for l in (c, n)) and not apart(c, n):
+                    bonded |= {c[17:27], n[17:27]}
+            lines = [l for l in lines if l[:4] == "ATOM" or l[17:20] in COMMON_MODIFIED or l[17:27] in bonded]
+        runs = [list(run) for _, run in itertools.groupby(lines, lambda l: l[0] + l[21])]
+        lines = [l for before, run, after in zip([None] + runs, runs, runs[1:] + [None]) for l in run if l[:4] == "ATOM" or joined(before, run) or joined(run, after) or l[17:27] in bonded]
+        chains = [chain for chain, _ in itertools.groupby(l[21] for l in lines if l[12:16] == ' CA ')]
+        if chains and chains[0] in chains[1:]:
+            raise Exception(f"{fn}: the binder's chain ID ({chains[0]}) appears again after another chain. Keep the binder's residues together, and use different IDs for the other chains")
+        atoms, uses = collections.defaultdict(dict), collections.Counter()
+        # Skip hydrogens, which may be out of order. Keep them if any line has an insertion code, or if
+        # the residue numbers jump much less with them, since they can then give the true order.
+        heavy = [l for l in lines if l[12:16].lstrip(' 123')[:1] != 'H']
+        coded = any(l[26:27].strip() for l in lines)
+        if displaced := not coded and 0 < len(heavy) < len(lines) and heavy[0][21] == lines[0][21] and (n := jumps(heavy)) > 2 and n - jumps(lines) >= 2:
+            warn_once(f"the heavy atoms in {fn} seem out of order, so residues follow the hydrogens' order. Check the predicted sequence.")
+        for l in lines if coded or displaced else heavy:
+            key, name = (l[21], l[22:27]), l[12:16].strip()
+            # Start a new residue when a residue number is reused.
+            if name in ('N', 'CA') and atoms[key].keys() >= {'N', 'CA', 'C'} and apart(l, atoms[key][name]):
+                atoms[key], uses[key] = {}, uses[key] + 1
+            atoms[key][name] = l
+            yield (*key, uses[key]), l
+
+
+STANDARD_RESIDUES = {**residue_constants.restype_3to1, **dict.fromkeys(('HID', 'HIE', 'HIP', 'HSD', 'HSE', 'HSP'), 'H'), 'CYX': 'C', 'CYM': 'C', 'ASH': 'D', 'GLH': 'E', 'LYN': 'K'}
+MODIFIED_RESIDUES = {name: aa for name, aa in PDBData.protein_letters_3to1_extended.items() if name not in STANDARD_RESIDUES}
+# Common modified residues need no peptide bond, which a cropped file may lack.
+COMMON_MODIFIED = 'ALY CAS CGU CME CSD CSO CSS CSX FME HIC HYP KCX LLP M3L MLY MLZ MSE OCS PCA PTR SEP SMC TPO TYS YCM'.split()
+AMINO_ACIDS = STANDARD_RESIDUES | MODIFIED_RESIDUES
+
 
 def read_pdb_structure(fn):
-    '''
-    Parse the ATOM records of a PDB file.
+    """Return (seq, chain_lengths, positions [L, 37, 3], mask [L, 37]) from a PDB file.
 
-    Returns (seq, chain_lengths, all_positions [L,37,3] float64, all_positions_mask [L,37] int64).
-    Residues are taken in file order; a residue is identified by (chain id, residue number, insertion code).
-    Atom parsing mirrors af2_util.af2_get_atom_positions (atom37 names; first altloc kept).
-    '''
+    Atom parsing mirrors af2_util.af2_get_atom_positions.
+    """
     residues = collections.OrderedDict()
-    with open(fn) as fh:
-        for l in fh:
-            if l[:4] != "ATOM":
-                continue
-            altloc = l[16]
-            if altloc not in (' ', 'A'):
-                continue
-            key = (l[21], l[22:26], l[26])
-            if key not in residues:
-                residues[key] = [l[17:20], []]
-            residues[key][1].append((l[12:16].strip(), [float(l[30:38]), float(l[38:46]), float(l[46:54])]))
+    for key, l in atom_records(fn):
+        if key not in residues:
+            residues[key] = [l[17:20], []]
+        residues[key][1].append((l[12:16].strip(), [float(l[30:38]), float(l[38:46]), float(l[46:54])]))
 
     num_res = len(residues)
     all_positions = np.zeros([num_res, residue_constants.atom_type_num, 3])
@@ -258,12 +291,13 @@ def read_pdb_structure(fn):
     chain_lengths = collections.OrderedDict()
     for idx, (key, (resname, atoms)) in enumerate(residues.items()):
         chain_lengths[key[0]] = chain_lengths.get(key[0], 0) + 1
-        seq.append(residue_constants.restype_3to1.get(resname, 'X'))
+        seq.append(AMINO_ACIDS.get(resname, 'X'))
 
-        # same dtype path as af2_util.af2_get_atom_positions: float32 staging arrays copied into float64
+        # Stage in float32 before copying, as af2_util does.
         pos = np.zeros([residue_constants.atom_type_num, 3], dtype=np.float32)
         mask = np.zeros([residue_constants.atom_type_num], dtype=np.float32)
         for atom_name, xyz in atoms:
+            atom_name = 'CD1' if (resname, atom_name) == ('ILE', 'CD') else atom_name
             if atom_name in residue_constants.atom_order.keys():
                 pos[residue_constants.atom_order[atom_name]] = xyz
                 mask[residue_constants.atom_order[atom_name]] = 1.0
@@ -271,18 +305,102 @@ def read_pdb_structure(fn):
                 # Put the coordinates of the selenium atom in the sulphur column.
                 pos[residue_constants.atom_order['SD']] = xyz
                 mask[residue_constants.atom_order['SD']] = 1.0
+        if resname in MODIFIED_RESIDUES:
+            mask[:36] *= residue_constants.restype_atom37_mask[residue_constants.restype_order[seq[-1]], :36]
+            pos[mask == 0] = 0
         all_positions[idx] = pos
         all_positions_mask[idx] = mask
 
     return ''.join(seq), list(chain_lengths.values()), all_positions, all_positions_mask
 
 
+def residues_left_out(fn):
+    """Count modified residues dropped or read as unmodified, except MSE residues that are kept."""
+    count = lambda lines: sum(l[12:17] in (' CA  ', ' CA A', ' CA1 ', ' CA1A') and l[17:20].strip() != 'CA' for l in lines if l[:6] == 'HETATM' or (l[:4] == 'ATOM' and l[17:20] in MODIFIED_RESIDUES))
+    with open(fn) as fh:
+        in_file = count(fh)
+    return in_file and in_file - count(l for _, l in atom_records(fn) if l[17:20] == 'MSE')
+
+
+def has_bad_atoms(positions, mask, binderlen):
+    """Return whether any residue lacks N, CA or C, or has misplaced atoms."""
+    distance = np.linalg.norm(positions - positions[:, 1:2], axis=-1)
+    unread = distance[:binderlen if binderlen >= 0 else None, 5:]
+    unread[unread < 1] = 1  # The model ignores binder side chains past CB, so don't flag them for overlapping the CA.
+    fine = (mask == 0) | (distance >= 1) & (distance <= 10)
+    return not (mask[:, :3].all() and np.delete(fine, 1, axis=1).all())
+
+
+@functools.lru_cache(None)
+def ideal_residues(kind):
+    """Return [rotamers, 37, 3] ideal atom positions of a residue type in its backbone frame.
+
+    Don't use the returned O positions.
+    """
+    # Chi angles to try for a missing side chain, likeliest first. Keep this order, since scoring
+    # prefers earlier entries.
+    rotamers = {'A': [()], 'C': [(-60,), (180,), (60,)], 'S': [(60,), (-60,), (180,)], 'T': [(-60,), (60,)], 'V': [(180,), (-60,), (60,)], 'P': [(30, -30), (-30, 30)],
+                'I': [(-60, 180), (-60, -60), (60, 180)], 'L': [(-60, 180), (180, 60)], 'DN': [(-60, -30), (180, 0), (60, 0)], 'FHY': [(-60, -90), (180, 90), (60, -90)],
+                'W': [(-60, 90), (180, -90), (180, 90), (60, -90)], 'EQ': [(-60, 180, 0), (180, 180, 0), (-60, -60, -30)], 'M': [(-60, -60, -60), (-60, 180, 60), (180, 180, 60)],
+                'KR': [(-60, 180, 180, 180), (180, 180, 180, 180), (-60, -60, 180, 180)]}
+    rc = residue_constants
+    forms, = (chis for letters, chis in rotamers.items() if rc.restypes[kind] in letters)
+    residues = np.array([rc.restype_atom37_rigid_group_positions[kind]] * len(forms), float)
+    for atoms, chis in zip(residues, np.radians(forms)):
+        frame = np.eye(4)
+        for group, (c, s) in enumerate(zip(np.cos(chis), np.sin(chis)), 4):
+            frame = frame @ rc.restype_rigid_group_default_frame[kind, group] @ [[1, 0, 0, 0], [0, c, -s, 0], [0, s, c, 0], [0, 0, 0, 1]]
+            moved = rc.restype_atom37_to_rigid_group[kind] == group
+            atoms[moved] = atoms[moved] @ frame[:3, :3].T + frame[:3, 3]
+    return residues
+
+
+def build_side_chains(seq, positions, mask, target_start):
+    """Add missing O atoms, CB atoms and the target's side chains in place."""
+    # Atom 36 is OXT, not a side-chain atom, so leave it out of `past_cb`.
+    rc, (N, CA, C, CB, O), past_cb = residue_constants, range(5), slice(5, 36)
+    at_origin = (mask > 0) & ~positions.any(-1)
+    at_origin[:, [N, CA, C, O]] = False
+    if at_origin.sum() > 1:  # (0, 0, 0) marks an unplaced atom, but a single one may be real.
+        mask[at_origin] = 0
+    # Without O, the model ignores all of a residue's angles.
+    for i in np.flatnonzero((mask[:-1, O] == 0) & mask[:-1, CA] & mask[:-1, C] & mask[1:, N]):
+        bonds = positions[i, C] - [positions[i, CA], positions[i + 1, N]]
+        lengths = np.linalg.norm(bonds, axis=1)
+        if lengths.max() < 2 and np.cross(*bonds).any():
+            away = (1 / lengths) @ bonds
+            positions[i, O], mask[i, O] = positions[i, C] + 1.23 * away / np.linalg.norm(away), 1
+    kinds = [rc.restype_order.get(aa, 0) for aa in seq]
+    wanted = rc.restype_atom37_mask[kinds] > 0
+    wanted[:target_start, past_cb] = False
+    missing, choices = wanted & (mask == 0), {}
+    for i in np.flatnonzero((missing[:, CB] | missing[:, past_cb].any(1)) & mask[:, :CB].all(1)):
+        chis = ([rc.atom_order[name] for name in chi] for chi in rc.chi_angles_atoms[rc.restype_1to3[rc.restypes[kinds[i]]]])
+        *_, a, b, c = [(N, CA, C), *itertools.takewhile(lambda chi: mask[i, chi].all(), chis)][-1]
+        atoms = np.concatenate([ideal_residues(kinds[i]), positions[i, None]])
+        x = atoms[:, c] - atoms[:, b]
+        z = np.cross(x, atoms[:, a] - atoms[:, b])
+        if z[-1].any():
+            axes = np.stack([v / np.linalg.norm(v, axis=1, keepdims=True) for v in (x, np.cross(z, x), z)], 1)
+            choices[i] = ((atoms - atoms[:, [b]]) @ axes.swapaxes(1, 2) @ axes[-1])[:-1] + positions[i, b]
+            if missing[i, CB]:
+                positions[i, CB], mask[i, CB] = choices[i][0, CB], 1
+    given = mask > 0
+    for i in filter(missing[:, past_cb].any(1).__getitem__, choices):
+        new = past_cb.start + np.flatnonzero(missing[i, past_cb])
+        near = given & (np.linalg.norm(positions[:, CA] - positions[i, CA], axis=1) < 14)[:, None]
+        near[i, :CB + 1] = False
+        overlap = np.maximum(3.7 - np.linalg.norm(choices[i][:, new, None] - positions[near], axis=-1), 0)
+        # Pick the rotamer that best avoids clashes and fits the backbone, favoring likelier ones.
+        best = np.argmin((overlap ** 2).sum((1, 2)) + ((choices[i][:, N] - positions[i, N]) ** 2).sum(1) + 0.3 * np.arange(len(overlap)))
+        positions[i, new], mask[i, new] = choices[i][best, new], 1
+
+
 def write_pdb(fn, aatype, atom_positions, atom_mask, binderlen, plddt):
-    '''
-    Minimal PDB writer (format of alphafold.common.protein.to_pdb): heavy atoms in atom37 order,
-    B-factor = per-residue pLDDT, chain A = binder (or the monomer), chain B = target,
-    residues numbered 1..L continuously (as the Rosetta pose dump of predict.py numbers them).
-    '''
+    """Write heavy atoms to a PDB file, as in alphafold.common.protein.to_pdb.
+
+    Chain A is the binder or monomer, chain B the target, and B-factors hold pLDDT.
+    """
     restypes = residue_constants.restypes + ['X']
     res_1to3 = lambda r: residue_constants.restype_1to3.get(restypes[r], 'UNK')
     atom_types = residue_constants.atom_types
@@ -351,7 +469,7 @@ class FeatureHolder():
 class AF2_runner():
     '''
     This class handles generating features, running the model, and parsing outputs
-    (predict.py's AF2_runner; only the pose I/O calls are replaced)
+    (adapted from predict.py's AF2_runner)
     '''
 
     def __init__(self, args, struct_manager):
@@ -384,40 +502,33 @@ class AF2_runner():
         timers.emit('params_loaded', dt=time.time() - t, params_dir=params_dir)
 
         if SUBBATCH is not None:
-            # L9: rows per chunk of every inference_subbatch call (Attention modules, Transitions): mapping.inference_subbatch reads global_config.subbatch_size at trace time
             model_config.model.global_config.subbatch_size = SUBBATCH.rows()
         if args.tmpl_pointwise_sub:
-            # L18: rows per chunk of the template point-wise attention (TemplateEmbedding, template.subbatch_size; stock 128 over N*N rows)
             model_config.model.embeddings_and_evoformer.template.subbatch_size = int(args.tmpl_pointwise_sub)
-            print(f"tmpl_pointwise_sub: template.subbatch_size={int(args.tmpl_pointwise_sub)} (stock 128)")
-            timers.emit('tmpl_pointwise_sub', value=int(args.tmpl_pointwise_sub), stock_value=128)   # the lever's record (af2ig_opt evidence: value == the mode's rows)
+            status(f"tmpl_pointwise_sub: template.subbatch_size={int(args.tmpl_pointwise_sub)} (stock 128)")
+            timers.emit('tmpl_pointwise_sub', value=int(args.tmpl_pointwise_sub), stock_value=128)
         if FLASH_ATTN is not None:
-            # L8: the attention core of eligible Attention calls on the flash-attention kernel (modules.py Attention, patch 05)
             model_config.model.global_config.use_flash_attention = True
         self.model_config = model_config
 
         self.model_runner = model.RunModel(model_config, model_params)
         if args.device_params:
-            # L1: one host->device transfer of the weights for the whole campaign instead of one per design.
-            # jax.device_put of a numpy-backed tree yields arrays with the same values/dtypes; the jitted
-            # program is the same (bitwise-identical outputs).
+            # Upload the weights to the GPU once, not per design.
             t = time.time()
             self.model_runner.params = jax.device_put(self.model_runner.params)
             timers.emit('params_on_device', dt=time.time() - t)
 
         self.seen_lengths = set()
-        self.prepared = {}                   # L7: inputs featurized by the precompile pass, taken by process_struct (each input is featurized once)
-        self.programs = {}                   # L7/L13: input signature -> the compiled model program (af2ig_opt.programs), for the rest of the process
+        self.prepared = {}
+        self.programs = {}
         self.programs_lock = threading.Lock()
 
     def model_program(self, model_args, L):
-        # L7/L13: the compiled program for these arguments — prepared ahead of the call by jax's AOT path (trace -> lower -> compile: the
-        # executable jit itself would run, so the same output bytes), one per input signature for the rest of the process; with
-        # -program_cache DIR loaded from / stored to DIR (af2ig_opt.programs.Store). Returns (callable, record-or-None for a signature
-        # already prepared in this process).
-        if PRECOMP is not None and L in PRECOMP and threading.current_thread().name.split('_')[0] != 'precompile':   # 0.7.7: a design waits on ITS OWN length's background prepare only (never on the other lengths'); a failed prepare raises here = this design's named failure
+        # Return (compiled program, timing record). The record is None if the program was already in memory.
+        # Wait only for this length's background compile.
+        if PRECOMP is not None and L in PRECOMP and threading.current_thread().name.split('_')[0] != 'precompile':
             _, waited = PRECOMP.wait(L)
-            _precompile_emit()                                                          # records of the programs that became ready meanwhile (main thread)
+            _precompile_emit()
             if waited >= 0.5:
                 print(f'precompile: waited {waited:.1f} s for length {L}')
         sig = PROGLIB.signature(model_args)
@@ -469,6 +580,11 @@ class AF2_runner():
                             feat_holder.initial_all_atom_masks,
                             self.max_amide_dist
                         )
+            # Also find breaks at residues missing N or C, using CA-CA distance. CA-CA is about 2.5
+            # A longer than C-N, hence the offset.
+            has, ca = feat_holder.initial_all_atom_masks[:, :3] > 0, feat_holder.initial_all_atom_positions[:, 1]
+            pairs = has[:-1] & has[1:]
+            breaks += list(1 + np.flatnonzero(pairs[:, 1] & ~pairs.all(1) & (np.linalg.norm(np.diff(ca, axis=0), axis=1) > self.max_amide_dist + 2.5)))
 
         feature_dict['residue_index'] = af2_util.insert_truncations(feature_dict['residue_index'], breaks)
 
@@ -509,7 +625,7 @@ class AF2_runner():
             pae_target = np.mean( pae[binderlen:,binderlen:] )
             pae_interaction_total = ( pae_interaction1 + pae_interaction2 ) / 2
 
-        time_ = timer() - self.t0
+        time_ = timer() - feat_holder.t0  # Not self.t0, which may belong to a later design with -overlap_output.
 
         score_dict = {
                 "plddt_total" : plddt,
@@ -561,33 +677,31 @@ class AF2_runner():
 
         feat_holder.plddt_array = confidences['plddt']
 
-        # Calculate the RMSDs
-        if feat_holder.monomer:
-            # predict.py computes these with binderlen = -1 for monomers; keep the same call
-            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
-            target_mask[feat_holder.binderlen:] = True
-        else:
-            target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
-            target_mask[feat_holder.binderlen:] = True
+        # Now we can finally write the scores and the predicted structure to disk
+        self.generate_scoredict(feat_holder, confidences, feat_holder.rmsds or self.calculate_rmsds(feat_holder, this_protein.atom_positions))
+        self.struct_manager.dump_structure(feat_holder, this_protein, confidences)
 
-        # stock hands the device (jax) array to calculate_rmsds -> float32 SVD through jax; keep that path
-        pred_for_rmsd = structure_module.get('final_atom_positions_device', this_protein.atom_positions)
-        rmsds = af2_util.calculate_rmsds(
+    def calculate_rmsds(self, feat_holder, pred_for_rmsd):
+        """Return the binder- and target-aligned RMSDs.
+
+        Runs mostly in float32 on the GPU if `pred_for_rmsd` is a JAX array, else in NumPy.
+        """
+        target_mask = np.zeros(len(feat_holder.seq), dtype=bool)
+        target_mask[feat_holder.binderlen:] = True  # For a monomer binderlen is -1, as in predict.py.
+
+        return af2_util.calculate_rmsds(
             feat_holder.initial_all_atom_positions,
             pred_for_rmsd,
             target_mask
         )
 
-        # Now we can finally write the scores and the predicted structure to disk
-        self.generate_scoredict(feat_holder, confidences, rmsds)
-        self.struct_manager.dump_structure(feat_holder, this_protein, confidences)
-
     def prepare_struct(self, tag):
-        '''CPU part of process_struct: read the PDB file and build the model inputs (may run on a worker thread)'''
+        """Read a PDB file and build the model inputs. May run on a worker thread."""
         t_start = time.time()
         seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag = self.struct_manager.load_structure(tag)
         t_loaded = time.time()
         feat_holder = FeatureHolder(seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag)
+        feat_holder.left_out = residues_left_out(tag)
         print(f'Processing struct with tag: {feat_holder.tag}')
         feature_dict, initial_guess = self.featurize(feat_holder)
         t_feat = time.time()
@@ -604,14 +718,13 @@ class AF2_runner():
         pre = self.prepared.pop(tag, None)
         t_prefetch_wait = None
         if pre is not None:
-            # L7: featurized by the precompile pass — the same inputs, built once
+            # Already featurized by the precompile pass.
             feat_holder, feature_dict, initial_guess = pre
         elif PREFETCH is not None:
-            # L15: featurized ahead of its turn by the prefetch worker (the same prepare_struct, one input at a time, in this loop's order);
-            # blocks only if the worker is still on it; a featurization error re-raises here, where stock's would surface
+            # Errors from the prefetch worker are re-raised here.
             pre, t_prefetch_wait = PREFETCH.take(tag)
             if pre is None:
-                # not scheduled on the worker (or featurized by the precompile pass meanwhile): prepared here, as stock
+                # Not prefetched, so featurize here.
                 pre = self.prepared.pop(tag, None) or self.prepare_struct(tag)
             feat_holder, feature_dict, initial_guess = pre
         else:
@@ -631,32 +744,29 @@ class AF2_runner():
         model_args = (self.model_runner.params, jax.random.PRNGKey(0), feature_dict, initial_guess)
         prog_rec = None
         if PROGLIB is not None:
-            # L7/L13: the program prepared ahead of the call (loaded, or traced+lowered+compiled once per signature), then run — the
-            # executable and the arguments are the ones apply() would use: the same output bytes
+            # Same as apply(), but can reuse a precompiled or cached program.
             prog_fn, prog_rec = self.model_program(model_args, L)
             prediction_result = prog_fn(*model_args)
         else:
             prediction_result = self.model_runner.apply(*model_args)
-        # block so that the model timer is meaningful (process_output pulls these arrays to the host next anyway)
+        # Block so that the model timing is accurate.
         jax.tree_util.tree_map(lambda x: x.block_until_ready(), prediction_result)
-        if args.host_outputs:
-            # L6: one device->host transfer of the whole output tree instead of many implicit per-op transfers
-            # inside numpy/scipy post-processing. np.asarray of a jax Array yields the same float32 values.
-            # EXCEPTION kept on purpose: predict.py feeds the *device* array of final atom positions to
-            # af2_util.calculate_rmsds, whose numpy Kabsch/SVD then executes through jax in float32; with a host
-            # float32 array numpy would promote to float64 (the reference coordinates are float64) and the two
-            # RMSD columns would change in the 3rd decimal. The device array is therefore kept for that one call
-            # (see process_output) so that every written number stays bitwise identical to stock.
-            dev_final_atom_positions = prediction_result['structure_module']['final_atom_positions']
+        dev_final_atom_positions = prediction_result['structure_module']['final_atom_positions']
+        if args.host_outputs or WRITER is not None:  # The output writer thread needs NumPy arrays.
+            # Copy all outputs to the host in one transfer. Except in `fast` and `big`, the RMSDs
+            # use the GPU copy of the positions to match upstream's precision.
             prediction_result = jax.device_get(prediction_result)
-            prediction_result['structure_module']['final_atom_positions_device'] = dev_final_atom_positions
         t_model = time.time()
 
         print(f'Tag: {feat_holder.tag} finished AF2 prediction in {timer() - start} seconds')
 
+        # `fast` and `big` compute RMSDs later, in the output step.
+        # Other modes compute them here because the output writer thread must not use the GPU.
+        feat_holder.rmsds = None if os.environ.get('AF2IG_OPT_TIER') in ('fast', 'big') else self.calculate_rmsds(feat_holder, dev_final_atom_positions)
+        feat_holder.t0 = self.t0
+
         if WRITER is not None:
-            # L16: the output step below (and this design's records, then its checkpoint line) runs on the writer thread, in order, while the
-            # loop moves on; the closure holds this design's outputs (host memory) until it has run
+            # Run the output step and checkpoint on the writer thread, in order.
             t_submit = time.time()
             def _output_job():
                 self._finish_struct(feat_holder, feature_dict, prediction_result, prog_rec, new_shape, L, usetag, binderlen, monomer, t_start, t_feat, t_model, t_submit)
@@ -665,47 +775,39 @@ class AF2_runner():
         self._finish_struct(feat_holder, feature_dict, prediction_result, prog_rec, new_shape, L, usetag, binderlen, monomer, t_start, t_feat, t_model, None)
 
     def _finish_struct(self, feat_holder, feature_dict, prediction_result, prog_rec, new_shape, L, usetag, binderlen, monomer, t_start, t_feat, t_model, t_submit):
-        '''The output step of process_struct and the design's records (runs on the loop's thread, or on the L16 writer thread)'''
+        """Write a design's outputs and timer records. May run on the writer thread."""
         t_out0 = time.time()
         # Process outputs
         self.process_output(feat_holder, feature_dict, prediction_result)
         t_out = time.time()
 
         if prog_rec is not None:
-            # L7/L13 evidence per new signature: where the first call's seconds went (trace / lower / compile-or-cache-load / store, or load)
             timers.emit('program', tag=usetag, **prog_rec)
         if FLASH_ATTN is not None and new_shape:
-            # L8 evidence: the adapter's trace-time census of Attention calls routed to the kernel / left on the stock ops (cumulative over the shapes compiled so far)
             timers.emit('flash_attn', L_compiled=L, **FLASH_ATTN.census())
         if FUSED_TRIATTN is not None and new_shape:
-            # L10 evidence: the adapter's trace-time census of TriangleAttention calls served by the fused block / left on the stock body, by reason
             timers.emit('fused_triattn', L_compiled=L, **FUSED_TRIATTN.census())
         if FUSED_TRIMUL is not None and new_shape:
-            # L11 evidence: the same census for the TriangleMultiplication calls
             timers.emit('fused_trimul', L_compiled=L, **FUSED_TRIMUL.census())
         if OPM is not None and new_shape:
-            # L12 evidence: the same census for the OuterProductMean calls (served shapes name the MSA depth per stack)
             timers.emit('opm_reassoc', L_compiled=L, **OPM.census())
         if PAIRSTACK is not None and new_shape:
-            # M1 evidence: the pair-stack install's census (trimul_chunk traces engaged / disengaged)
             timers.emit('pairstack', L_compiled=L, **PAIRSTACK.census())
         if SUBBATCH is not None and new_shape:
-            # L9 evidence: the shared policy's decision record for this compiled length (rows, source, stock value)
             timers.emit('subbatch', L_compiled=L, **SUBBATCH.record(L))
         timers.emit('design', tag=usetag, L=L, L_compiled=L, binderlen=binderlen, monomer=monomer, new_shape=new_shape,
                     t_load=feat_holder.t_load, t_feat=feat_holder.t_feat, t_tf=feat_holder.t_tf,
                     t_wait_inputs=t_feat - t_start, t_model=t_model - t_feat, t_output=t_out - t_out0, t_total=t_out - t_start,
                     t_prefetch_wait=getattr(feat_holder, 't_prefetch_wait', None),
                     t_main=(t_submit or t_out) - t_start, t_output_lag=(t_out0 - t_submit) if t_submit else None, output_overlapped=t_submit is not None,
+                    unknown_residues=feat_holder.seq.count('X'), residues_left_out=feat_holder.left_out,
+                    bad_atoms=has_bad_atoms(feat_holder.initial_all_atom_positions, feat_holder.initial_all_atom_masks, feat_holder.binderlen),
                     pae_interaction=float(feat_holder.score_dict['pae_interaction']),
                     plddt_total=float(feat_holder.score_dict['plddt_total']), peak_bytes_in_use=_peak_bytes_in_use())
 
 
 class StructManager():
-    '''
-    This class handles all of the input and output for the AF2 model: a directory of PDB files in,
-    PDB files + score file out, with predict.py's checkpointing.
-    '''
+    """This class handles all of the input and output for the AF2 model, with predict.py's checkpointing."""
 
     def __init__(self, args):
         self.args = args
@@ -732,11 +834,11 @@ class StructManager():
 
         if args.sort_by_length:
             def nres(fn):
-                n = 0
-                with open(fn) as fh:
-                    for l in fh:
-                        if l[:4] == 'ATOM' and l[12:16].strip() == 'CA': n += 1
-                return n
+                try:
+                    with open(fn) as fh:
+                        return sum(l[:4] == 'ATOM' and l[12:16].strip() == 'CA' for l in fh)
+                except (OSError, UnicodeError):
+                    return 0
             self.struct_iterator = sorted(self.struct_iterator, key=lambda fn: (nres(fn), fn))
 
         # Setup checkpointing
@@ -784,9 +886,7 @@ class StructManager():
         af2_util.add2scorefile(tag, self.score_fn, write_header, score_dict, string_dict)
 
     def dump_structure(self, feat_holder, this_protein, confidences):
-        '''
-        Write the predicted structure as a PDB file (binder = chain A, target = chain B, pLDDT as B-factor)
-        '''
+        """Write the predicted structure as a PDB file, with pLDDT as B-factor."""
         if not os.path.exists(self.outpdbdir):
             os.makedirs(self.outpdbdir, exist_ok=True)
 
@@ -796,9 +896,7 @@ class StructManager():
 
 
     def load_structure(self, fn):
-        '''
-        Load a structure from a PDB file. Chain 1 is the binder, every following chain is target.
-        '''
+        """Load a PDB file. The first chain is the binder, later chains the target."""
         usetag = '.'.join(os.path.basename(fn).split('.')[:-1])
 
         seq, chain_lengths, all_atom_positions, all_atom_masks = read_pdb_structure(fn)
@@ -812,8 +910,7 @@ class StructManager():
 
         else:
             if len(chain_lengths) > 2:
-                print( f"Structure {usetag} has {len(chain_lengths)} chains: chain 1 ({chain_lengths[0]} residues) is the binder, "
-                       f"the remaining {len(chain_lengths)-1} chains are treated as the target (chain breaks are detected from amide distances, as predict.py does)" )
+                print( f"Structure {usetag} has {len(chain_lengths)} chains. The first ({chain_lengths[0]} residues) is the binder, and the others are the target." )
             if self.force_monomer:
                 print( "/" * 60 )
                 print( f"Structure {usetag} has several chains. But force_monomer is set to True. Treating as monomer.")
@@ -830,6 +927,7 @@ class StructManager():
                 monomer   = False
                 binderlen = chain_lengths[0]
 
+        build_side_chains(seq, all_atom_positions, all_atom_masks, len(seq) if monomer else binderlen)
         return seq, all_atom_positions, all_atom_masks, monomer, binderlen, usetag
 
 ####################
@@ -837,9 +935,10 @@ class StructManager():
 ####################
 
 def _peak_bytes_in_use():
-    """Report only (the `design` record's peak_bytes_in_use): the JAX allocator's peak bytes in use on the first local device,
-    read after the design's outputs are written; process-cumulative (JAX has no peak reset). None where the backend keeps no
-    memory statistics (CPU). nvidia-smi shows the preallocated pool (XLA_PYTHON_CLIENT_MEM_FRACTION), not this."""
+    """Return the allocator's peak bytes in use on the first device, or None.
+
+    The peak is cumulative over the process, since JAX cannot reset it.
+    """
     try:
         stats = jax.local_devices()[0].memory_stats() or {}
     except Exception:
@@ -874,53 +973,48 @@ af2_runner     = AF2_runner(args, struct_manager)
 timers.emit('runner_ready', dt=time.time() - t, t_since_proc0=time.time() - T_PROC0, n_inputs=len(struct_manager.struct_iterator))
 
 def precompile_shapes(paths, num_threads):
-    '''
-    L7: XLA compiles one program per host thread; stock compiles each new input length lazily inside the loop
-    (~130-165 s each on H100 for this model). Featurize one representative input per distinct compiled length and
-    prepare its program (af2ig_opt.programs: jax AOT trace -> lower -> compile, or a load from -program_cache) from a
-    thread pool so the compilations overlap; no forward is run and the featurized inputs are kept for the loop, which
-    calls the prepared executables (AF2_runner.model_program).
-    '''
+    """Compile one model program per distinct input length in the background.
+
+    The featurized inputs are kept for the main loop.
+    """
     import concurrent.futures
-    from opt_core.oom import is_oom                                  # an out-of-memory is never a skipped input: it propagates (the model-opt tree's one OOM classifier)
+    from opt_core.oom import is_oom
     t0 = time.time()
     reps = {}
     for pth in paths:
         try:
             seq, chl, _, _ = read_pdb_structure(pth)
+            L = len(seq) if (len(chl) > 1 and not args.force_monomer) else chl[0]
         except Exception as e:
             if is_oom(e): raise
             print(f'precompile: skipping {pth}: {e!r}'); continue
-        L = len(seq) if (len(chl) > 1 and not args.force_monomer) else chl[0]
         if L not in reps: reps[L] = pth
-    todo = list(reps.items())                                        # 0.7.7: the LOOP's order (first appearance; U1 sorts the inputs by length), not sorted() — the first design's length is prepared first
+    todo = list(reps.items())  # Keep the input order so the first design's length compiles first.
     print(f'precompile: {len(todo)} distinct compiled lengths over {len(paths)} inputs: {[l for l, _ in todo]} with {num_threads} threads')
     prepared = []
     def _featurize(L, pth):
         try:
             item = af2_runner.prepare_struct(pth)
-            af2_runner.prepared[pth] = item                          # kept for the loop: the input is featurized once
+            af2_runner.prepared[pth] = item  # Keep the inputs so each is featurized once.
             prepared.append((L, pth, item)); return item
         except Exception as e:
             if is_oom(e): raise
             print(f'precompile: featurization failed for {pth}: {e!r}'); return None
+    key0 = jax.random.PRNGKey(0)      # created in the main thread because it uses the GPU. The other threads only need its shape and dtype
     def _compile(item):
         L, (pth, (fh, feat, ig)) = item
         t = time.time()
-        # AOT: the program is traced, lowered and compiled (or loaded, -program_cache) WITHOUT running a forward — nothing is discarded and no
-        # activation memory is taken here; the loop runs the prepared executable
-        _, rec = af2_runner.model_program((af2_runner.model_runner.params, jax.random.PRNGKey(0), feat, ig), L)
+        # Compile ahead of time without running a forward pass.
+        _, rec = af2_runner.model_program((af2_runner.model_runner.params, key0, feat, ig), L)
         af2_runner.seen_lengths.add(L)
         return rec
-    # 0.7.7 — STREAMING: the first length of the loop's order is prepared first and ALONE, the others on the N threads once it is ready; the loop
-    # starts now and each design waits only on its own length (AF2_runner.model_program). Records are emitted as programs become ready
-    # (_precompile_emit, main thread) and the precompile_done record at exit (precompile_finish).
+    # Compile the first length alone, then the rest in the background. Each design waits only for its own length.
     global PRECOMP
-    bg = PRECOMPLIB.background_threads(num_threads)                   # the background concurrency for the lengths after the first, sized to the host (min(N, (cpus-2)//4)); the first is always alone
+    bg = PRECOMPLIB.background_threads(num_threads)
     PRECOMP = PRECOMPLIB.Streaming(_compile, threads=bg)
     PRECOMP.t_enter = t0; PRECOMP.requested = num_threads; PRECOMP.host_cpus = PRECOMPLIB.host_cpus()
     started = False
-    for L, pth in todo:                                              # 0.7.7: the FIRST length is featurized and its compile started before the other lengths are even featurized
+    for L, pth in todo:
         item = _featurize(L, pth)
         if item is None: continue
         if not started:
@@ -930,18 +1024,17 @@ def precompile_shapes(paths, num_threads):
     if not started:
         PRECOMP.start([])
     PRECOMP.close()
-    print(f'precompile: streaming — length {prepared[0][0] if prepared else None} first and alone, then {[l for l, _, _ in prepared[1:]]} on {bg} background thread(s) (requested {num_threads}, host cpus {PRECOMP.host_cpus}); the loop starts now (each design waits on its own length only)')
+    if prepared: print(f'precompile: starting with length {prepared[0][0]}. Any other lengths will be prepared in the background, up to {bg} at a time.')
 
 _PRECOMP_EMIT_LOCK = threading.Lock()
 def _precompile_emit():
-    # the records of every program that became ready since the last call (same kinds as before 0.7.7: precompile_shape, program, the kernel censuses)
     if PRECOMP is None: return
     with _PRECOMP_EMIT_LOCK:
         for L, dt, rec, exc in PRECOMP.drain():
             if exc is not None:
-                print(f'precompile: length {L} program FAILED after {dt:.1f} s: {exc!r} (its designs fail by name in the loop)')
+                print(f'precompile: length {L} FAILED after {dt:.1f} s: {exc!r}. Designs of this length will fail.')
                 timers.emit('precompile_shape', L_compiled=L, dt=dt, source='failed', err=repr(exc)); continue
-            print(f"precompile: length {L} program ready in {dt:.1f} s ({(rec or {}).get('source', 'in memory')}), {PRECOMP.ready_at.get(L, 0):.1f} s after the pass began")
+            print(f"precompile: length {L} ready in {dt:.1f} s ({'loaded from cache' if (rec or {}).get('source') == 'loaded' else 'compiled'})")
             timers.emit('precompile_shape', L_compiled=L, dt=dt, source=(rec or {}).get('source', 'memory'), ready_at=PRECOMP.ready_at.get(L), began_at=PRECOMP.began_at.get(L))
             if rec is not None:
                 timers.emit('program', tag=None, **rec)
@@ -959,31 +1052,23 @@ def _precompile_emit():
                 timers.emit('subbatch', L_compiled=L, **SUBBATCH.record(L))
 
 def precompile_finish():
-    # at exit (or before the exit records): wait for the stragglers, emit their records and the precompile_done record (n_shapes, threads, dt = pass
-    # start -> last program ready; dt_first = -> first program ready; streaming=1)
     if PRECOMP is None: return
     summ = PRECOMP.finish()
     _precompile_emit()
     dt_all = (summ.get('dt_all') or 0.0) + (PRECOMP.t0 - PRECOMP.t_enter if PRECOMP.t0 else 0.0)
     timers.emit('precompile_done', n_shapes=summ.get('n'), threads=summ.get('threads'), requested=getattr(PRECOMP, 'requested', None), host_cpus=getattr(PRECOMP, 'host_cpus', None), dt=dt_all, dt_first=summ.get('dt_first'), hold_s=summ.get('hold_s'), streaming=1, order=summ.get('order'), failed=summ.get('failed'))
-    print(f"precompile: done — {summ.get('n')} program(s), first ready {summ.get('dt_first') or 0:.1f} s / all {dt_all:.1f} s after the pass began (streaming; failed: {summ.get('failed') or 'none'})")
+    print(f"precompile: done in {dt_all:.1f} s" + (f" (errors: {summ['failed']})" if summ.get('failed') else ''))
 
 if args.precompile > 0:
     precompile_shapes(list(struct_manager.iterate()), args.precompile)
 
-if PREFETCHLIB is not None:
-    # L15: one worker thread featurizes the next -prefetch N inputs of the loop's order ahead of their turn (inputs the precompile pass
-    # featurized are skipped, not featurized twice); built here, after the precompile pass, so no two featurizations ever run at once
+if args.prefetch > 0:
+    # Start prefetching after the precompile pass has featurized its inputs.
     _todo = list(struct_manager.iterate())
     try:
-        # the worker's featurization keeps OFF the GPU: its only device work is af2_util.parse_initial_guess's jax.numpy array construction
-        # (zeros that are discarded, then one array built from host coordinates: a dtype conversion and a copy, no arithmetic), which on the
-        # GPU device would queue behind the running program (PjRt admits a bounded number of computations in flight per device and parks the
-        # thread that exceeds it until the program ends — the worker would wait for the very forward it is meant to overlap). On jax's CPU
-        # device the same calls run at once; the initial guess is handed over as host memory holding the same float32 values, and the model
-        # call puts it on the GPU as it does any host input (the feature dict already is host memory). Bytes out are unchanged.
+        # Featurize on the CPU device so the worker does not wait behind the model running on the GPU.
         _PREFETCH_CPU = jax.devices('cpu')[0]
-    except Exception:      # no CPU backend in this process (JAX_PLATFORMS without cpu): the worker featurizes as the loop would, on the default device
+    except Exception:  # No CPU backend, so featurize on the default device.
         _PREFETCH_CPU = None
     def _prepare_ahead(tag):
         if _PREFETCH_CPU is None:
@@ -993,14 +1078,14 @@ if PREFETCHLIB is not None:
         return feat_holder, feature_dict, np.asarray(initial_guess)
     PREFETCH = PREFETCHLIB.Prefetcher(_prepare_ahead, _todo, depth=args.prefetch, skip=lambda p: p in af2_runner.prepared,
                                       info={'offdevice': _PREFETCH_CPU is not None})
-    print(f"prefetch: {PREFETCHLIB.IMPL} depth={args.prefetch} workers=1 offdevice={_PREFETCH_CPU is not None} inputs={len(_todo)} (already featurized by the precompile pass: {len(af2_runner.prepared)})")
+    status(f"prefetch: {PREFETCHLIB.IMPL} depth={args.prefetch} workers=1 offdevice={_PREFETCH_CPU is not None} inputs={len(_todo)} (already featurized by the precompile pass: {len(af2_runner.prepared)})")
 
 if PREFETCHLIB is not None and args.overlap_output > 0:
     def _output_failed(tag, exc):
         print( "Struct with tag %s failed in its output step with error: %s"%( tag, type(exc) ) )
         timers.emit('failed', tag=tag, err=repr(exc))
     WRITER = PREFETCHLIB.OutputWriter(depth=args.overlap_output, on_error=_output_failed)
-    print(f"overlap_output: thread_writer depth={args.overlap_output}")
+    status(f"overlap_output: thread_writer depth={args.overlap_output}")
 
 n_done = 0
 
@@ -1016,7 +1101,8 @@ def _run_one(pdb):
 
         except:
             if WRITER is not None:
-                WRITER.drain()      # L16: earlier designs' outputs and checkpoint lines land before this failure is recorded, as in the serial loop
+                # Wait for earlier designs' outputs and checkpoints to be written before recording this failure.
+                WRITER.drain()
             seconds = int(timer() - t0)
             print( "Struct with tag %s failed in %i seconds with error: %s"%( pdb, seconds, sys.exc_info()[0] ) )
             timers.emit('failed', tag=pdb, err=repr(sys.exc_info()[1]))
@@ -1024,53 +1110,46 @@ def _run_one(pdb):
     # We are done with one pdb, record that we finished
     tagbase = '.'.join(os.path.basename(pdb).split('.')[:-1])
     if WRITER is not None and WRITER.submitted(tagbase):
-        return              # L16: the writer records the checkpoint right after it writes this design's outputs (order kept)
+        return  # The writer records the checkpoint after writing the outputs.
     struct_manager.record_checkpoint(tagbase)
 
 for pdb in struct_manager.iterate():
     _run_one(pdb)
     n_done += 1
-    if n_done == 1 and PRECOMP is not None:      # L7 (0.7.7): the first design is written (its outputs drained from the writer thread first) — only now may the other lengths' compiles start
+    if n_done == 1 and PRECOMP is not None:  # Let the other lengths compile once the first design is written.
         if WRITER is not None:
             WRITER.drain()
         PRECOMP.release()
-        print(f'precompile: first design done {time.time() - T_PROC0:.1f} s after process start — background compiles released')
+        print(f'precompile: first design done after {time.time() - T_PROC0:.1f} s. Preparing any remaining lengths in the background.')
 
-precompile_finish()      # L7 (0.7.7): stragglers + the precompile_done record before the exit records
+precompile_finish()
 
 if WRITER is not None:
-    # L16: every queued output is written before the exit records; then the writer's census as the output_writer record and its LEVER line
+    # Flush queued outputs before writing the final timer records.
     _ow = WRITER.close()
     timers.emit('output_writer', **_ow)
-    print(PREFETCHLIB.writer_line(_ow), file=sys.stderr, flush=True)
+    status(PREFETCHLIB.writer_line(_ow), file=sys.stderr, flush=True)
 if PREFETCH is not None:
-    # L15 evidence at exit: the prefetcher's census (queued / taken / ready-without-waiting / wait and worker seconds) as the prefetch record, and its LEVER line on stderr
     _pf = PREFETCH.close()
     timers.emit('prefetch', **_pf)
-    print(PREFETCHLIB.line(_pf), file=sys.stderr, flush=True)
+    status(PREFETCHLIB.line(_pf), file=sys.stderr, flush=True)
 
 if FLASH_ATTN is not None:
-    # L8 evidence at exit: the whole run's census as the last flash_attn record, and the tree's per-lever line on stderr
     timers.emit('flash_attn', L_compiled=None, final=True, **FLASH_ATTN.census())
-    FLASH_ATTN.emit()
+    if VERBOSE: FLASH_ATTN.emit()
 if FUSED_TRIATTN is not None:
-    # L10 evidence at exit: the whole run's census as the last fused_triattn record, and the tree's per-lever line on stderr
     timers.emit('fused_triattn', L_compiled=None, final=True, **FUSED_TRIATTN.census())
-    FUSED_TRIATTN.emit()
+    if VERBOSE: FUSED_TRIATTN.emit()
 if FUSED_TRIMUL is not None:
-    # L11 evidence at exit, likewise
     timers.emit('fused_trimul', L_compiled=None, final=True, **FUSED_TRIMUL.census())
-    FUSED_TRIMUL.emit()
+    if VERBOSE: FUSED_TRIMUL.emit()
 if OPM is not None:
-    # L12 evidence at exit, likewise
     timers.emit('opm_reassoc', L_compiled=None, final=True, **OPM.census())
-    OPM.emit()
+    if VERBOSE: OPM.emit()
 if PAIRSTACK is not None:
-    # M1 evidence at exit: the whole run's pair-stack census as the last pairstack record, and the per-lever lines on stderr
     timers.emit('pairstack', L_compiled=None, final=True, **PAIRSTACK.census())
-    PAIRSTACK.print_lines()
+    if VERBOSE: PAIRSTACK.print_lines()
 if PROGRAMS is not None:
-    # L13 evidence at exit: the store's census as the last program_store record, and its per-lever line on stderr
     timers.emit('program_store', **PROGRAMS.census())
-    print(PROGLIB.line(PROGRAMS), file=sys.stderr, flush=True)
+    status(PROGLIB.line(PROGRAMS), file=sys.stderr, flush=True)
 timers.emit('proc_end', n_done=n_done, t_since_proc0=time.time() - T_PROC0)

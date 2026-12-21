@@ -1,11 +1,11 @@
 {
  "abi_version": 1,
  "arch": "sm_90a",
- "build_s": 80.7,
- "built_utc": "2026-09-12T06:52:46Z",
- "bytes": 2200072,
+ "build_s": 94.0,
+ "built_utc": "2026-12-11T06:09:10Z",
+ "bytes": 2200080,
  "cudart": "static",
- "cutlass_tag": "v4.7.1",
+ "cutlass_tag": "v4.2.0",
  "entry": "triattn_m1_xla_fwd",
  "file": "bin/cuda/sm_90a/libtriattn_m1_xla.so",
  "instantiations": [
@@ -56,11 +56,11 @@
   "GLIBC_max": "2.34"
  },
  "role": "m1_fwd",
- "sha256": "9f9970752196c0c81d222a3790b10fa81e1976158212ac9f3e39ac9a33bb9dae",
+ "sha256": "6e08ed6ddad2793c5d853b25ad73932bb0383e03b4c30e13c9153cae5ce44581",
  "sources_sha256": {
   "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/fa3_utils.h": "776172706a741081ba0a32058ca6d0ce94bea976a5689d0965b162eaf7f5d9cc",
-  "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/m1/triattn_m1_sm90.cuh": "55f5262071d0a26e74e6831610252d7795e81a06ca852bd6a92f5f555d3a1c75",
-  "triattn_m1_abi.h": "6eb838c95f7e1687ad6718ca79648c6f5605d0340229bf33bdf35f9a91a42e79",
-  "triattn_m1_xla.cu": "769bd4a7a2691de63867aec9165c4be9907863c56ff202ab8cda0f918737c782"
+  "kernels/triattn/triattn_native/pkg/v11/triattn_pkg/cuda_b/csrc/m1/triattn_m1_sm90.cuh": "f19bc861a5b732e7ed96cb79e60e5a660caf88b1a2d674108eee59efb4e45b19",
+  "triattn_m1_abi.h": "43f828c4b31db0de1dacb7d3f9d1de201d384bb3dd63fb92caecb8eceab853ee",
+  "triattn_m1_xla.cu": "4d0b073f7a6e19e08d6c11dab3c215aeb3b7f9cd73e826b943ab95ef09466903"
  }
 }

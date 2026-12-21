@@ -3,8 +3,7 @@
  "version": "1.1",
  "inputs": {
   "generator": "ops._closed_form_inputs(N, device)",
-  "N": 160,
-  "description": "closed-form (no RNG): z[i,j,c] = bf16(3 sin(0.37 i + 0.11 c) + 2 cos(0.23 j - 0.07 c) + 0.5 sin(0.013 i j + 0.5 c)); mask[i,j] = ((7 i + 3 j) mod 11 != 0); weights = sin lattices scaled 1/16; LayerNorm gamma = 1 + 0.25 sin(a c), beta = 0.1 cos(a c) (a = 0.09 in / 0.07 out)"
+  "N": 160
  },
  "cases": [
   {
@@ -44,7 +43,7 @@
    "must_match": false
   }
  ],
- "digest": "sha256 over the output tensor's raw bytes (contiguous, bf16 viewed as uint8), first 32 hex digits; computed by ops._digest; the same cases run at every load (ops._loadcheck) against prebuilt/manifest.json 'loadcheck'",
+ "digest": "the first 32 hex digits of the sha256 of the output's bytes",
  "real_shape_evidence": "bitwise identities on recorded 400/800/1400-token activations were checked at development time (not shippable as bytes: 40-500 M elements per tensor)",
  "package_version": "1.2"
 }

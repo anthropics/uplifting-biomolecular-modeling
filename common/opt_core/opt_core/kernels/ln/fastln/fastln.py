@@ -1,15 +1,26 @@
-# Row LayerNorm forward over the last dimension: one Triton kernel per row class, fp32 statistics, output in the input dtype.
+# Triton LayerNorm forward over the trailing dimensions.
 import torch
 import triton
 import triton.language as tl
 
 
-SURFACE = ("LNPolicy", "patch_flat", "shim_of")   # the names this package's callers reach (a kit's lever-surface test checks they exist, statically)
+SURFACE = ("LNPolicy", "patch_flat", "shim_of")
+
 
 @triton.jit
-def _ln_rows_kernel(X, W, B, Y, M, eps,
-                    N: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_M: tl.constexpr,
-                    HAS_W: tl.constexpr, HAS_B: tl.constexpr):
+def _ln_rows_kernel(
+    X,
+    W,
+    B,
+    Y,
+    M,
+    eps,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_B: tl.constexpr,
+):
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_N)
@@ -56,23 +67,42 @@ def fast_layer_norm_triton(x, normalized_shape, weight=None, bias=None, eps=1e-5
     b = bias.contiguous() if bias is not None else xc
     BLOCK_N, BLOCK_M, nw = _cfg(N)
     grid = (triton.cdiv(M, BLOCK_M),)
-    _ln_rows_kernel[grid](xc, w, b, y, M, float(eps), N=N, BLOCK_N=BLOCK_N, BLOCK_M=BLOCK_M,
-                          HAS_W=weight is not None, HAS_B=bias is not None, num_warps=nw)
+    _ln_rows_kernel[grid](
+        xc,
+        w,
+        b,
+        y,
+        M,
+        float(eps),
+        N=N,
+        BLOCK_N=BLOCK_N,
+        BLOCK_M=BLOCK_M,
+        HAS_W=weight is not None,
+        HAS_B=bias is not None,
+        num_warps=nw,
+    )
     return y.view(x.shape)
 
 
 class LNPolicy:
-    """which torch.layer_norm calls go to the Triton kernel.
-    mode='big' : fp32 CUDA, single normalized dim N <= 64 and M >= 16384 rows (PyTorch's one-block-per-row kernel is pathological there)
-    mode='off' : never"""
+    """Decide which torch.layer_norm calls use the Triton kernel."""
+
     def __init__(self, mode="big"):
         self.mode = mode
-        self.n_fast = 0; self.n_slow = 0
+        self.n_fast = 0
+        self.n_slow = 0
 
     def want(self, x, normalized_shape):
-        if self.mode == "off" or not torch.is_tensor(x) or not x.is_cuda or x.dtype != torch.float32 or len(normalized_shape) != 1:
+        if (
+            self.mode == "off"
+            or not torch.is_tensor(x)
+            or not x.is_cuda
+            or x.dtype != torch.float32
+            or len(normalized_shape) != 1
+        ):
             return False
-        N = int(normalized_shape[0]); M = x.numel() // max(N, 1)
+        N = int(normalized_shape[0])
+        M = x.numel() // max(N, 1)
         if self.mode == "big":
             return N <= 64 and M >= 16384
         raise ValueError(self.mode)
@@ -85,15 +115,14 @@ class LNPolicy:
         return torch.layer_norm(x, normalized_shape, weight, bias, eps, cudnn_enable)
 
 
-# ---- binding into the ts2eager flat module ---------------------------------------------------------------------------------
 def shim_of(flat):
-    """the TorchShim instance bound to the name `torch` inside the transpiled methods of this flat component."""
+    """Return the `torch` shim used by the transpiled module `flat`."""
     rt = object.__getattribute__(flat, "_rt")
     return rt.globals["torch"]
 
 
 def patch_flat(flat, mode="big"):
-    """rebind torch.layer_norm inside `flat`'s transpiled namespace (instance attribute on its TorchShim; other components untouched)."""
+    """Rebind torch.layer_norm in `flat` to an LNPolicy."""
     shim = shim_of(flat)
     pol = LNPolicy(mode)
     shim.__dict__["layer_norm"] = pol

@@ -1,50 +1,64 @@
-"""Stock's own knobs pass through; nothing is preset. The package writes no model-shape flag in any mode: ``--num_recycles``,
-``--num_diffusion_samples``, ``--flash_attention_implementation`` (run_alphafold.py's own names and defaults: STOCK_FLAG_NAMES, read from the
-stock source by upstream_defaults), ``--buckets`` and every other flag of the stock command line go on the model process's command line exactly
-as the caller states them, after the composed flags (absl: the last occurrence of a flag wins), or stay at the fork's own defaults when
-unstated. What the package composes itself (stock_pred.compose): the COMMON row's input flags (modes.common_flags), the variant's weights
-flags, the mode's padding flag (modes.pad_flags) and the cache class — on ``off`` the EMPTY class ``--cache_dir=`` (tokamax autotune skipped,
-the JAX cache at ./jax under the pass's output directory) unless the caller names a ``--cache_dir`` of their own, which is then the only one
-on the line; under the kit modes ``--cache_dir=$CACHE`` (the levers' class: autotune results, featurisation memo, serialized executables) —
-the mode's class directory, or the caller's own ``--cache_dir`` when they name one (the levers then read and write that directory). No stock
-flag is refused in any mode."""
+"""Parse run_alphafold.py flags and read their defaults from the upstream source."""
+
 from __future__ import annotations
 
 import os
 import re
 from typing import Dict, List, Optional, Tuple
 
-FLASH_FLAG_NAME = "flash_attention_implementation"                     # upstream's accelerator switch (run_alphafold.py:389-402: triton | cudnn | xla, default triton)
-STOCK_FLAG_NAMES = ("num_recycles", "num_diffusion_samples", FLASH_FLAG_NAME)   # the model shape, in the stock CLI's own names and defaults (run_alphafold.py:402-407 num_recycles 10, :408-413 num_diffusion_samples 5, :389-401 flash_attention_implementation triton)
-CACHE_FLAG_NAME = "cache_dir"                                        # the fork's cache flag; its default is where the pass-through caches
-EMPTY_CACHE_FLAG = f"--{CACHE_FLAG_NAME}="                             # the EMPTY cache class, mode off's composition when the caller names no --cache_dir (autotune skipped; JAX cache ./jax under the process cwd)
-CWD_JAX_CACHE = "<output_dir>/jax"                                   # where that JAX cache lands: the model process runs with cwd = the pass's output directory (cli.pred)
-FIXED_SEEDS = (1,)                                             # a fixed seed; the kit's own inputs carry seeds 1-5 (its tested shape)
+# Upstream's attention implementation flag, as in run_alphafold.py:389-402.
+FLASH_FLAG_NAME = "flash_attention_implementation"
+# Model configuration flags, as in upstream's run_alphafold.py:402-407, 408-413 and 389-401.
+STOCK_FLAG_NAMES = ("num_recycles", "num_diffusion_samples", FLASH_FLAG_NAME)
+BOOLEAN_FLAG_NAMES = (
+    "compress_large_output_files", "fix_standalone_glycans", "force_output_dir", "nojit", "of3_weights",
+    "output_writer", "resolve_msa_overlaps", "run_data_pipeline", "run_inference", "save_distogram", "save_embeddings",
+    "save_terms_of_use", "use_msa_server",
+)
+CACHE_FLAG_NAME = "cache_dir"
+EMPTY_CACHE_FLAG = f"--{CACHE_FLAG_NAME}="
+CWD_JAX_CACHE = "<output_dir>/jax"
+FIXED_SEEDS = (1,)
 STOCK_SOURCE_RELPATH = os.path.join("stock", "src", "run_alphafold.py")
-# flags.DEFINE_<kind>('name', <default> | default=<default>, ...): the default is the first value after the name (absl's positional form)
-_DEFINE_RX = re.compile(r"flags\.DEFINE_\w+\(\s*'(?P<name>\w+)'\s*,\s*(?:default\s*=\s*)?(?P<default>'[^']*'|[-\w.]+)", re.S)
+_DEFINE_RX = re.compile(
+    r"flags\.DEFINE_\w+\(\s*'(?P<name>\w+)'\s*,\s*(?:default\s*=\s*)?(?P<default>'[^']*'|[-\w.]+)", re.S
+)
 
 
 def upstream_defaults(tree: Optional[str] = None, names: Tuple[str, ...] = STOCK_FLAG_NAMES) -> Dict[str, str]:
-    """{flag name: default as written} for ``names`` (STOCK_FLAG_NAMES), read from the stock source's ``flags.DEFINE_*`` calls."""
     from .stack import tree_home
+
     path = os.path.join(tree or tree_home(), STOCK_SOURCE_RELPATH)
     with open(path, encoding="utf-8") as f:
         src = f.read()
-    found = {m.group("name"): m.group("default").strip("'") for m in _DEFINE_RX.finditer(src) if m.group("name") in names}
+    found = {
+        m.group("name"): m.group("default").strip("'") for m in _DEFINE_RX.finditer(src) if m.group("name") in names
+    }
     missing = [n for n in names if n not in found]
     if missing:
-        raise RuntimeError(f"{path}: flags {missing} not found (the stock source changed shape)")
+        raise RuntimeError(f"{path}: flags {missing} not found. The file may have been edited")
     return {n: found[n] for n in names}
 
 
-BUCKETS_FLAG_NAME = "buckets"                                        # the fork's token buckets (flags.DEFINE_list): an input pads to the first bucket that holds it
-_DEFINE_LIST_RX = re.compile(r"flags\.DEFINE_list\(\s*'(?P<name>\w+)'\s*,\s*(?:#[^\n]*\n\s*)*\[(?P<items>[^\]]*)\]", re.S)
+def default_in(argv: List[str], name: str) -> str:
+    """Return an int flag's default from the possibly edited script being run, else upstream's."""
+    for script in (word for word in argv[1:] if word.endswith(".py") and os.path.isfile(word)):
+        with open(script, encoding="utf-8") as f:
+            for found in _DEFINE_RX.finditer(f.read()):
+                if found["name"] == name and found["default"].isdigit():
+                    return found["default"]
+    return upstream_defaults()[name]
+
+
+BUCKETS_FLAG_NAME = "buckets"
+_DEFINE_LIST_RX = re.compile(
+    r"flags\.DEFINE_list\(\s*'(?P<name>\w+)'\s*,\s*(?:#[^\n]*\n\s*)*\[(?P<items>[^\]]*)\]", re.S
+)
 
 
 def upstream_buckets(tree: Optional[str] = None) -> List[int]:
-    """The fork's default ``--buckets`` (run_alphafold.py ``flags.DEFINE_list('buckets', [...])``), as integers in the written order."""
     from .stack import tree_home
+
     path = os.path.join(tree or tree_home(), STOCK_SOURCE_RELPATH)
     with open(path, encoding="utf-8") as f:
         src = f.read()
@@ -53,15 +67,20 @@ def upstream_buckets(tree: Optional[str] = None) -> List[int]:
             items = [t.strip().strip("'\"") for t in m.group("items").replace("\n", " ").split(",") if t.strip()]
             out = [int(t) for t in items]
             if not out or out != sorted(out):
-                raise RuntimeError(f"{path}: --{BUCKETS_FLAG_NAME} default {out} is empty or not increasing (the stock source changed shape)")
+                raise RuntimeError(
+                    f"{path}: --{BUCKETS_FLAG_NAME} default {out} is empty or not increasing. The "
+                    "file may have been edited"
+                )
             return out
-    raise RuntimeError(f"{path}: flags.DEFINE_list('{BUCKETS_FLAG_NAME}', [...]) not found (the stock source changed shape)")
+    raise RuntimeError(
+        f"{path}: flags.DEFINE_list('{BUCKETS_FLAG_NAME}', [...]) not found. The file may have been edited"
+    )
 
 
 def stated(tokens: List[str], names: Tuple[str, ...] = STOCK_FLAG_NAMES) -> List[str]:
-    """The caller's own tokens for ``names`` (``--<name>=<v>`` / ``--<name>``), in the order given — the model shape a process ran at when it
-    differs from the fork's defaults (they key the compiled programs of the class)."""
-    return [t for t in tokens if t.split("=", 1)[0] in {"--" + n for n in names}]
+    """Return the caller's tokens that set any of `names`, in order."""
+    flags = [t for t in tokens if t.split("=", 1)[0] in {"--" + n for n in names}]
+    return flags + ["--jax_backend=cpu"] * on_cpu(tokens)
 
 
 def flag_value(tokens: List[str], name: str) -> Optional[str]:
@@ -74,8 +93,10 @@ def flag_value(tokens: List[str], name: str) -> Optional[str]:
 
 
 def flag_false(tokens: List[str], name: str) -> bool:
-    """True when a BOOLEAN stock flag is switched OFF on the command line in any spelling absl accepts (``--noNAME``, ``--NAME=false|0|no|f|n``);
-    the last statement wins. ``name`` without dashes (e.g. ``run_inference``)."""
+    """Return True if the last setting of boolean flag `name` turns it off.
+
+    Pass `name` without leading dashes, unlike `flag_value` and `flag_int`.
+    """
     off = False
     for t in tokens:
         if t == f"--no{name}":
@@ -86,10 +107,64 @@ def flag_false(tokens: List[str], name: str) -> bool:
     return off
 
 
+def spelled_out(tokens, in_file: bool = False) -> List[str]:
+    """Expand --flagfile and normalize single-dash flags."""
+    plain, typed, tokens = [], [], (t for t in tokens if t != "--")
+    for token in tokens:
+        token = re.sub(r"^-(?=[a-z]\w+(=|$))", "--", token)
+        name, equals, file = token.partition("=")
+        if name == "--flagfile":
+            if not equals and (file := next(tokens, None)) is None:
+                raise OSError("no file was given")
+            with open(os.path.expanduser(file) or os.devnull) as f:
+                plain += spelled_out(
+                    (line.strip() for line in f if line.strip() and not line.startswith(("#", "//"))), True
+                )
+            plain += [word for word in typed if "use_msa_server" not in word] + ["--nouse_msa_server"] * flag_false(
+                typed, "use_msa_server"
+            )
+        else:
+            if not in_file and (
+                name in ("--use_msa_server", "--nouse_msa_server", "--msa_server_url")
+                or plain[-1:] == ["--msa_server_url"]
+            ):
+                typed.append(token)
+            plain.append(token)
+    return plain
+
+
+def refuse_stray_values(tokens: List[str]) -> None:
+    """Reject a stray argument after a boolean flag."""
+    for flag, word in zip(tokens, tokens[1:]):
+        if (found := re.fullmatch(f"--?(?:no)?({'|'.join(BOOLEAN_FLAG_NAMES)})", flag)) and not re.match(
+            "(?i)--?[a-z]|(true|yes|1)$", word
+        ):
+            raise ValueError(
+                f"unexpected {word!r} after {flag}. Write --{found[1]} alone to turn it on, or "
+                f"--no{found[1]} alone to turn it off"
+            )
+
+
+def on_cpu(tokens: List[str]) -> bool:
+    return re.findall(r"--jax_backend[= ](\w+)", " ".join(tokens).lower())[-1:] == ["cpu"]
+
+
+def uses_msa_server(tokens: List[str]) -> bool:
+    return not flag_false(["--nouse_msa_server", *tokens], "use_msa_server")
+
+
+def expected_levers(levers: List[str], tokens: List[str]) -> List[str]:
+    """Leave out optimizations these flags turn off, such as prefetching during MSA search."""
+    searches = uses_msa_server(tokens) or not flag_false(["--norun_data_pipeline", *tokens], "run_data_pipeline")
+    idle = {
+        "L1": searches or flag_int(tokens, "--featurisation_workers") == 0,
+        "WRITER": flag_false(tokens, "output_writer"),
+    }
+    return [lever for lever in levers if not idle.get(lever)]
+
+
 def flag_int(tokens: List[str], name: str) -> Optional[int]:
-    """The integer a VALUED stock flag states on the command line, in either spelling absl accepts (``--name=3`` or ``--name 3``);
-    None when the flag is absent. The last statement wins, as absl parses. A value that is not an integer is left to the stock
-    script to reject (None here: the wrapper never second-guesses upstream's own flag validation)."""
+    """Return the last value of flag `name` as an int, or None if absent or invalid."""
     val: Optional[str] = None
     for i, t in enumerate(tokens):
         if t.startswith(name + "="):

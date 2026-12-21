@@ -1,65 +1,93 @@
-"""trimul_native._driver -- the CUDA driver entry points this package calls, bound over ``libcuda.so.1`` with the standard library
-(ctypes), or over the ``cuda.bindings`` wheel when that is importable and asked for.  Both forms call the same driver functions and
-produce identical results; the ctypes form has no dependency beyond the driver library every CUDA image mounts.
+"""CUDA driver API bindings that use either ctypes or the cuda.bindings wheel.
 
-    from trimul_native import _driver as D
-    drv = D.get()                       # resolve once per process: env TRIMUL_NATIVE_DRIVER = auto (default) | ctypes | cuda_bindings
-    drv.word                            # "ctypes:libcuda.so.1" | "cuda.bindings:<version>"
-    drv.driver_version()                # e.g. 13000  (cuDriverGetVersion)
-    mod = drv.module_load_data(cubin_bytes); fn = drv.module_get_function(mod, "kernel_name")
-    drv.func_get_attribute(D.FUNC_ATTR["NUM_REGS"], fn)
-    drv.func_set_attribute(fn, D.FUNC_ATTR["MAX_DYNAMIC_SHARED_SIZE_BYTES"], nbytes)
-    drv.launch_kernel(fn, (gx, gy, gz), (bx, by, bz), smem_bytes, stream_handle, kernel_params_void_pp)
-    tm = drv.tensor_map_encode_tiled(dtype, rank, global_address, dims, strides_bytes, box, elem_strides, interleave, swizzle, l2, oob)  # -> 128 bytes
-
-Every driver call is checked; a non-zero CUresult raises ``DriverError`` carrying the decoded error NAME (``cuGetErrorName``), the numeric
-code and the entry point.  Nothing here imports torch; the caller (``launch.py``) makes the framework's primary context current before a
-module load and passes the framework's stream handle to a launch.  Standard library at import; ``libcuda.so.1`` (or the wheel) is opened at
-the first ``get()``.
+Both bindings expose the same methods. The caller makes the primary context current before loading
+a cubin.
 """
+
 import ctypes
 import os
 import threading
 
-__all__ = ["get", "driver", "reset", "DriverError", "Unresolvable", "FUNC_ATTR", "TMAP_DTYPE", "TMAP_SWIZZLE", "TMAP_INTERLEAVE", "TMAP_L2",
-           "TMAP_OOB", "ERROR_NAMES"]
+__all__ = [
+    "get", "driver", "reset", "DriverError", "Unresolvable", "FUNC_ATTR", "TMAP_DTYPE", "TMAP_SWIZZLE",
+    "TMAP_INTERLEAVE", "TMAP_L2", "TMAP_OOB", "ERROR_NAMES",
+]
 
-# ---------------------------------------------------------------------------------------------------------------- cuda.h enumerators
-FUNC_ATTR = {"MAX_THREADS_PER_BLOCK": 0, "SHARED_SIZE_BYTES": 1, "CONST_SIZE_BYTES": 2, "LOCAL_SIZE_BYTES": 3, "NUM_REGS": 4, "PTX_VERSION": 5,
-             "BINARY_VERSION": 6, "CACHE_MODE_CA": 7, "MAX_DYNAMIC_SHARED_SIZE_BYTES": 8, "PREFERRED_SHARED_MEMORY_CARVEOUT": 9}
-DEVICE_ATTR = {"COMPUTE_CAPABILITY_MAJOR": 75, "COMPUTE_CAPABILITY_MINOR": 76, "MULTIPROCESSOR_COUNT": 16, "MAX_SHARED_MEMORY_PER_BLOCK_OPTIN": 97}
-TMAP_DTYPE = {"uint8": 0, "uint16": 1, "uint32": 2, "int32": 3, "uint64": 4, "int64": 5, "float16": 6, "float32": 7, "float64": 8, "bfloat16": 9,
-              "float32_ftz": 10, "tfloat32": 11, "tfloat32_ftz": 12}
+# Enumerator values from cuda.h.
+FUNC_ATTR = {
+    "MAX_THREADS_PER_BLOCK": 0,
+    "SHARED_SIZE_BYTES": 1,
+    "CONST_SIZE_BYTES": 2,
+    "LOCAL_SIZE_BYTES": 3,
+    "NUM_REGS": 4,
+    "PTX_VERSION": 5,
+    "BINARY_VERSION": 6,
+    "CACHE_MODE_CA": 7,
+    "MAX_DYNAMIC_SHARED_SIZE_BYTES": 8,
+    "PREFERRED_SHARED_MEMORY_CARVEOUT": 9,
+}
+DEVICE_ATTR = {
+    "COMPUTE_CAPABILITY_MAJOR": 75,
+    "COMPUTE_CAPABILITY_MINOR": 76,
+    "MULTIPROCESSOR_COUNT": 16,
+    "MAX_SHARED_MEMORY_PER_BLOCK_OPTIN": 97,
+}
+TMAP_DTYPE = {
+    "uint8": 0, "uint16": 1, "uint32": 2, "int32": 3, "uint64": 4, "int64": 5, "float16": 6, "float32": 7, "float64": 8,
+    "bfloat16": 9, "float32_ftz": 10, "tfloat32": 11, "tfloat32_ftz": 12,
+}
 TMAP_INTERLEAVE = {"none": 0, "16B": 1, "32B": 2}
 TMAP_SWIZZLE = {"none": 0, "32B": 1, "64B": 2, "128B": 3, 0: 0, 32: 1, 64: 2, 128: 3}
 TMAP_L2 = {"none": 0, "64B": 1, "128B": 2, "256B": 3}
 TMAP_OOB = {"none": 0, "nan_request_zero_fma": 1}
 STREAM_CAPTURE_STATUS = {0: "none", 1: "active", 2: "invalidated"}
-ERROR_NAMES = {0: "CUDA_SUCCESS", 1: "CUDA_ERROR_INVALID_VALUE", 2: "CUDA_ERROR_OUT_OF_MEMORY", 3: "CUDA_ERROR_NOT_INITIALIZED", 4: "CUDA_ERROR_DEINITIALIZED",
-               100: "CUDA_ERROR_NO_DEVICE", 101: "CUDA_ERROR_INVALID_DEVICE", 200: "CUDA_ERROR_INVALID_IMAGE", 201: "CUDA_ERROR_INVALID_CONTEXT",
-               209: "CUDA_ERROR_NO_BINARY_FOR_GPU", 218: "CUDA_ERROR_INVALID_PTX", 220: "CUDA_ERROR_NVLINK_UNCORRECTABLE", 221: "CUDA_ERROR_JIT_COMPILER_NOT_FOUND",
-               222: "CUDA_ERROR_UNSUPPORTED_PTX_VERSION", 225: "CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC", 300: "CUDA_ERROR_INVALID_SOURCE", 301: "CUDA_ERROR_FILE_NOT_FOUND",
-               400: "CUDA_ERROR_INVALID_HANDLE", 500: "CUDA_ERROR_NOT_FOUND", 600: "CUDA_ERROR_NOT_READY", 700: "CUDA_ERROR_ILLEGAL_ADDRESS",
-               701: "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES", 702: "CUDA_ERROR_LAUNCH_TIMEOUT", 719: "CUDA_ERROR_LAUNCH_FAILED", 801: "CUDA_ERROR_NOT_SUPPORTED",
-               900: "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED", 901: "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED", 999: "CUDA_ERROR_UNKNOWN"}
+ERROR_NAMES = {
+    0: "CUDA_SUCCESS",
+    1: "CUDA_ERROR_INVALID_VALUE",
+    2: "CUDA_ERROR_OUT_OF_MEMORY",
+    3: "CUDA_ERROR_NOT_INITIALIZED",
+    4: "CUDA_ERROR_DEINITIALIZED",
+    100: "CUDA_ERROR_NO_DEVICE",
+    101: "CUDA_ERROR_INVALID_DEVICE",
+    200: "CUDA_ERROR_INVALID_IMAGE",
+    201: "CUDA_ERROR_INVALID_CONTEXT",
+    209: "CUDA_ERROR_NO_BINARY_FOR_GPU",
+    218: "CUDA_ERROR_INVALID_PTX",
+    220: "CUDA_ERROR_NVLINK_UNCORRECTABLE",
+    221: "CUDA_ERROR_JIT_COMPILER_NOT_FOUND",
+    222: "CUDA_ERROR_UNSUPPORTED_PTX_VERSION",
+    225: "CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC",
+    300: "CUDA_ERROR_INVALID_SOURCE",
+    301: "CUDA_ERROR_FILE_NOT_FOUND",
+    400: "CUDA_ERROR_INVALID_HANDLE",
+    500: "CUDA_ERROR_NOT_FOUND",
+    600: "CUDA_ERROR_NOT_READY",
+    700: "CUDA_ERROR_ILLEGAL_ADDRESS",
+    701: "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES",
+    702: "CUDA_ERROR_LAUNCH_TIMEOUT",
+    719: "CUDA_ERROR_LAUNCH_FAILED",
+    801: "CUDA_ERROR_NOT_SUPPORTED",
+    900: "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED",
+    901: "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
+    999: "CUDA_ERROR_UNKNOWN",
+}
 TENSOR_MAP_BYTES = 128
 TENSOR_MAP_ALIGN = 64
 
 
 class Unresolvable(ImportError):
-    """No driver binding resolves (neither libcuda.so.1 nor the wheel); the message is the named reason."""
+    """Raised when the requested driver binding cannot be resolved."""
 
 
 class DriverError(RuntimeError):
-    """A driver call returned a non-zero CUresult.  ``.code`` the number, ``.name`` the decoded enumerator, ``.call`` the entry point."""
+    """Raised when a driver call fails."""
 
     def __init__(self, call, code, name, detail=""):
         RuntimeError.__init__(self, "%s -> %s (%d)%s" % (call, name, code, (": " + detail) if detail else ""))
         self.call, self.code, self.name = call, int(code), name
 
 
-# ---------------------------------------------------------------------------------------------------------------- the ctypes form
-_SIGS = {   # entry point -> argtypes; restype is CUresult (c_int) everywhere
+_SIGS = {  # Maps driver function names to ctypes argtypes. All return CUresult.
     "cuInit": [ctypes.c_uint],
     "cuDriverGetVersion": [ctypes.POINTER(ctypes.c_int)],
     "cuGetErrorName": [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)],
@@ -77,13 +105,18 @@ _SIGS = {   # entry point -> argtypes; restype is CUresult (c_int) everywhere
     "cuModuleUnload": [ctypes.c_void_p],
     "cuFuncGetAttribute": [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_void_p],
     "cuFuncSetAttribute": [ctypes.c_void_p, ctypes.c_int, ctypes.c_int],
-    "cuLaunchKernel": [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+    "cuLaunchKernel": [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ],
     "cuStreamIsCapturing": [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)],
 }
-_OPTIONAL_SIGS = {   # present on drivers with the tensor-map API (CUDA 12.0+); absence is reported by name at the first tensor-map call, not at load
-    "cuTensorMapEncodeTiled": [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
-                               ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int],
+_OPTIONAL_SIGS = {  # Functions added in CUDA 12.0. A missing one raises when called, not when libcuda.so.1 is loaded.
+    "cuTensorMapEncodeTiled": [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ],
 }
 
 
@@ -113,7 +146,6 @@ class _CtypesDriver(object):
         self._lib = lib
         self._check("cuInit", lib.cuInit(0))
 
-    # -- errors
     def error_name(self, code):
         code = int(code)
         s = ctypes.c_char_p()
@@ -128,7 +160,6 @@ class _CtypesDriver(object):
         if rc != 0:
             raise DriverError(call, rc, self.error_name(rc), detail)
 
-    # -- version / devices / contexts
     def driver_version(self):
         v = ctypes.c_int(0)
         self._check("cuDriverGetVersion", self._cuDriverGetVersion(ctypes.byref(v)))
@@ -172,11 +203,10 @@ class _CtypesDriver(object):
     def ctx_set_current(self, ctx):
         self._check("cuCtxSetCurrent", self._cuCtxSetCurrent(ctypes.c_void_p(int(ctx))))
 
-    # -- modules / functions
     def module_load_data(self, image):
         if isinstance(image, (bytearray, memoryview)):
             image = bytes(image)
-        buf = ctypes.create_string_buffer(image, len(image))          # keeps a NUL-safe copy alive for the call
+        buf = ctypes.create_string_buffer(image, len(image))
         m = ctypes.c_void_p(0)
         self._check("cuModuleLoadData", self._cuModuleLoadData(ctypes.byref(m), buf))
         return int(m.value)
@@ -184,7 +214,11 @@ class _CtypesDriver(object):
     def module_get_function(self, module, name):
         f = ctypes.c_void_p(0)
         nm = name if isinstance(name, bytes) else str(name).encode()
-        self._check("cuModuleGetFunction", self._cuModuleGetFunction(ctypes.byref(f), ctypes.c_void_p(int(module)), nm), nm.decode())
+        self._check(
+            "cuModuleGetFunction",
+            self._cuModuleGetFunction(ctypes.byref(f), ctypes.c_void_p(int(module)), nm),
+            nm.decode(),
+        )
         return int(f.value)
 
     def module_unload(self, module):
@@ -192,17 +226,24 @@ class _CtypesDriver(object):
 
     def func_get_attribute(self, attr, func):
         v = ctypes.c_int(0)
-        self._check("cuFuncGetAttribute", self._cuFuncGetAttribute(ctypes.byref(v), int(attr), ctypes.c_void_p(int(func))))
+        self._check(
+            "cuFuncGetAttribute", self._cuFuncGetAttribute(ctypes.byref(v), int(attr), ctypes.c_void_p(int(func)))
+        )
         return int(v.value)
 
     def func_set_attribute(self, func, attr, value):
         self._check("cuFuncSetAttribute", self._cuFuncSetAttribute(ctypes.c_void_p(int(func)), int(attr), int(value)))
 
     def launch_kernel(self, func, grid, block, smem_bytes, stream, kernel_params):
-        """``kernel_params``: a ctypes array of c_void_p (one pointer per kernel argument, each at host memory holding that argument's bytes)."""
+        """Launch a kernel.
+
+        `kernel_params` is a ctypes array of c_void_p, one per kernel argument.
+        """
         kp = ctypes.cast(kernel_params, ctypes.c_void_p) if kernel_params is not None else ctypes.c_void_p(0)
-        rc = self._cuLaunchKernel(ctypes.c_void_p(int(func)), int(grid[0]), int(grid[1]), int(grid[2]), int(block[0]), int(block[1]), int(block[2]),
-                                  int(smem_bytes), ctypes.c_void_p(int(stream)), kp, ctypes.c_void_p(0))
+        rc = self._cuLaunchKernel(
+            ctypes.c_void_p(int(func)), int(grid[0]), int(grid[1]), int(grid[2]), int(block[0]), int(block[1]),
+            int(block[2]), int(smem_bytes), ctypes.c_void_p(int(stream)), kp, ctypes.c_void_p(0),
+        )
         self._check("cuLaunchKernel", rc)
 
     def stream_is_capturing(self, stream):
@@ -210,54 +251,85 @@ class _CtypesDriver(object):
         self._check("cuStreamIsCapturing", self._cuStreamIsCapturing(ctypes.c_void_p(int(stream)), ctypes.byref(v)))
         return STREAM_CAPTURE_STATUS.get(int(v.value), str(v.value))
 
-    # -- tensor maps
     def has_tensor_maps(self):
         return "cuTensorMapEncodeTiled" not in self._missing
 
-    def tensor_map_encode_tiled(self, dtype, rank, global_address, global_dim, global_strides, box_dim, element_strides,
-                                interleave=0, swizzle=0, l2_promotion=0, oob_fill=0):
-        """Returns the 128 descriptor bytes.  ``global_dim``/``box_dim``/``element_strides``: rank entries, innermost dimension first;
-        ``global_strides``: rank-1 byte strides of dimensions 1..rank-1 (multiples of 16)."""
+    def tensor_map_encode_tiled(
+        self, dtype, rank, global_address, global_dim, global_strides, box_dim, element_strides,
+        interleave=0,
+        swizzle=0,
+        l2_promotion=0,
+        oob_fill=0,
+    ):
+        """Encode a tiled TMA descriptor and return its 128 bytes.
+
+        Dimension lists are innermost first. `global_strides` holds `rank - 1` byte strides,
+        multiples of 16.
+        """
         if not self.has_tensor_maps():
-            raise DriverError("cuTensorMapEncodeTiled", 500, "CUDA_ERROR_NOT_FOUND", "libcuda.so.1 lacks the tensor-map API (driver older than CUDA 12.0)")
+            raise DriverError(
+                "cuTensorMapEncodeTiled",
+                500,
+                "CUDA_ERROR_NOT_FOUND",
+                "libcuda.so.1 lacks the tensor-map API (driver older than CUDA 12.0)",
+            )
         rank = int(rank)
         gd = (ctypes.c_uint64 * rank)(*[int(v) for v in global_dim])
-        gs = (ctypes.c_uint64 * max(rank - 1, 1))(*([int(v) for v in global_strides][:rank - 1] or [0]))
+        gs = (ctypes.c_uint64 * max(rank - 1, 1))(*([int(v) for v in global_strides][: rank - 1] or [0]))
         bd = (ctypes.c_uint32 * rank)(*[int(v) for v in box_dim])
         es = (ctypes.c_uint32 * rank)(*[int(v) for v in element_strides])
         raw = (ctypes.c_uint8 * (TENSOR_MAP_BYTES + TENSOR_MAP_ALIGN))()
         addr = (ctypes.addressof(raw) + TENSOR_MAP_ALIGN - 1) & ~(TENSOR_MAP_ALIGN - 1)
-        rc = self._cuTensorMapEncodeTiled(ctypes.c_void_p(addr), int(dtype), rank, ctypes.c_void_p(int(global_address)), gd, gs, bd, es,
-                                          int(interleave), int(swizzle), int(l2_promotion), int(oob_fill))
-        self._check("cuTensorMapEncodeTiled", rc, "dtype=%d rank=%d dim=%s strides=%s box=%s" % (int(dtype), rank, list(global_dim), list(global_strides), list(box_dim)))
+        rc = self._cuTensorMapEncodeTiled(
+            ctypes.c_void_p(addr), int(dtype), rank, ctypes.c_void_p(int(global_address)), gd, gs, bd, es,
+            int(interleave), int(swizzle), int(l2_promotion), int(oob_fill),
+        )
+        self._check(
+            "cuTensorMapEncodeTiled",
+            rc,
+            "dtype=%d rank=%d dim=%s strides=%s box=%s"
+            % (int(dtype), rank, list(global_dim), list(global_strides), list(box_dim)),
+        )
         return ctypes.string_at(addr, TENSOR_MAP_BYTES)
 
 
-# ---------------------------------------------------------------------------------------------------------------- the cuda.bindings form
 class _WheelDriver(object):
-    """The same entry points through the ``cuda.bindings`` wheel (12.0+: it must carry the tensor-map API).  Return conventions of the wheel
-    (``(CUresult, value...)`` tuples) are unwrapped here so both forms present one interface."""
+    """Driver binding through the cuda.bindings wheel, which must provide the tensor-map API.
+
+    The wheel's (CUresult, value) tuples are unwrapped to match the ctypes binding.
+    """
 
     def __init__(self):
         try:
             from cuda.bindings import driver as d
         except ImportError as e:
             raise Unresolvable("cuda.bindings not importable (%s)" % str(e).split("\n")[0][:120])
-        for need in ("cuTensorMapEncodeTiled", "cuLaunchKernel", "cuModuleLoadData", "cuFuncGetAttribute", "cuStreamIsCapturing"):
+        for need in (
+            "cuTensorMapEncodeTiled",
+            "cuLaunchKernel",
+            "cuModuleLoadData",
+            "cuFuncGetAttribute",
+            "cuStreamIsCapturing",
+        ):
             if not hasattr(d, need):
                 raise Unresolvable("cuda.bindings lacks %s" % need)
         ver = "?"
         try:
-            from cuda.bindings import __version__ as ver          # type: ignore
+            from cuda.bindings import __version__ as ver  # type: ignore
         except ImportError:
             try:
                 import cuda as _c
+
                 ver = getattr(_c, "__version__", "?")
             except ImportError:
                 pass
         self.d = d
         self.word = "cuda.bindings:%s" % ver
-        self._unwrap("cuInit", d.cuInit(0))
+        try:
+            r = d.cuInit(0)
+        except RuntimeError as e:  # The wheel raises this when libcuda.so.1 cannot be loaded.
+            raise Unresolvable("cuda.bindings: cuInit: %s" % str(e).split("\n")[0][:120])
+        self._unwrap("cuInit", r)
 
     def _unwrap(self, call, r, detail=""):
         rc = r[0] if isinstance(r, tuple) else r
@@ -290,7 +362,12 @@ class _WheelDriver(object):
         return (r.decode() if isinstance(r, bytes) else str(r)).split("\x00")[0]
 
     def device_attribute(self, attr, dev):
-        return int(self._unwrap("cuDeviceGetAttribute", self.d.cuDeviceGetAttribute(self.d.CUdevice_attribute(int(attr)), self.d.CUdevice(int(dev)))))
+        return int(
+            self._unwrap(
+                "cuDeviceGetAttribute",
+                self.d.cuDeviceGetAttribute(self.d.CUdevice_attribute(int(attr)), self.d.CUdevice(int(dev))),
+            )
+        )
 
     def ctx_get_current(self):
         return int(self._unwrap("cuCtxGetCurrent", self.d.cuCtxGetCurrent()) or 0)
@@ -299,7 +376,9 @@ class _WheelDriver(object):
         return int(self._unwrap("cuCtxGetDevice", self.d.cuCtxGetDevice()))
 
     def primary_ctx_retain(self, dev):
-        return int(self._unwrap("cuDevicePrimaryCtxRetain", self.d.cuDevicePrimaryCtxRetain(self.d.CUdevice(int(dev)))) or 0)
+        return int(
+            self._unwrap("cuDevicePrimaryCtxRetain", self.d.cuDevicePrimaryCtxRetain(self.d.CUdevice(int(dev)))) or 0
+        )
 
     def ctx_set_current(self, ctx):
         self._unwrap("cuCtxSetCurrent", self.d.cuCtxSetCurrent(self.d.CUcontext(int(ctx))))
@@ -311,21 +390,38 @@ class _WheelDriver(object):
 
     def module_get_function(self, module, name):
         nm = name if isinstance(name, bytes) else str(name).encode()
-        return int(self._unwrap("cuModuleGetFunction", self.d.cuModuleGetFunction(self.d.CUmodule(int(module)), nm), nm.decode()))
+        return int(
+            self._unwrap(
+                "cuModuleGetFunction", self.d.cuModuleGetFunction(self.d.CUmodule(int(module)), nm), nm.decode()
+            )
+        )
 
     def module_unload(self, module):
         self._unwrap("cuModuleUnload", self.d.cuModuleUnload(self.d.CUmodule(int(module))))
 
     def func_get_attribute(self, attr, func):
-        return int(self._unwrap("cuFuncGetAttribute", self.d.cuFuncGetAttribute(self.d.CUfunction_attribute(int(attr)), self.d.CUfunction(int(func)))))
+        return int(
+            self._unwrap(
+                "cuFuncGetAttribute",
+                self.d.cuFuncGetAttribute(self.d.CUfunction_attribute(int(attr)), self.d.CUfunction(int(func))),
+            )
+        )
 
     def func_set_attribute(self, func, attr, value):
-        self._unwrap("cuFuncSetAttribute", self.d.cuFuncSetAttribute(self.d.CUfunction(int(func)), self.d.CUfunction_attribute(int(attr)), int(value)))
+        self._unwrap(
+            "cuFuncSetAttribute",
+            self.d.cuFuncSetAttribute(self.d.CUfunction(int(func)), self.d.CUfunction_attribute(int(attr)), int(value)),
+        )
 
     def launch_kernel(self, func, grid, block, smem_bytes, stream, kernel_params):
         kp = ctypes.addressof(kernel_params) if kernel_params is not None else 0
-        self._unwrap("cuLaunchKernel", self.d.cuLaunchKernel(self.d.CUfunction(int(func)), int(grid[0]), int(grid[1]), int(grid[2]), int(block[0]), int(block[1]),
-                                                             int(block[2]), int(smem_bytes), self.d.CUstream(int(stream)), kp, 0))
+        self._unwrap(
+            "cuLaunchKernel",
+            self.d.cuLaunchKernel(
+                self.d.CUfunction(int(func)), int(grid[0]), int(grid[1]), int(grid[2]), int(block[0]), int(block[1]),
+                int(block[2]), int(smem_bytes), self.d.CUstream(int(stream)), kp, 0,
+            ),
+        )
 
     def stream_is_capturing(self, stream):
         v = self._unwrap("cuStreamIsCapturing", self.d.cuStreamIsCapturing(self.d.CUstream(int(stream))))
@@ -334,35 +430,62 @@ class _WheelDriver(object):
     def has_tensor_maps(self):
         return True
 
-    def tensor_map_encode_tiled(self, dtype, rank, global_address, global_dim, global_strides, box_dim, element_strides,
-                                interleave=0, swizzle=0, l2_promotion=0, oob_fill=0):
+    def tensor_map_encode_tiled(
+        self, dtype, rank, global_address, global_dim, global_strides, box_dim, element_strides,
+        interleave=0,
+        swizzle=0,
+        l2_promotion=0,
+        oob_fill=0,
+    ):
         d = self.d
         rank = int(rank)
-        tm = self._unwrap("cuTensorMapEncodeTiled",
-                          d.cuTensorMapEncodeTiled(d.CUtensorMapDataType(int(dtype)), rank, int(global_address),
-                                                   [d.cuuint64_t(int(v)) for v in global_dim], [d.cuuint64_t(int(v)) for v in list(global_strides)[:rank - 1]],
-                                                   [d.cuuint32_t(int(v)) for v in box_dim], [d.cuuint32_t(int(v)) for v in element_strides],
-                                                   d.CUtensorMapInterleave(int(interleave)), d.CUtensorMapSwizzle(int(swizzle)),
-                                                   d.CUtensorMapL2promotion(int(l2_promotion)), d.CUtensorMapFloatOOBfill(int(oob_fill))),
-                          "dtype=%d rank=%d dim=%s strides=%s box=%s" % (int(dtype), rank, list(global_dim), list(global_strides), list(box_dim)))
+        tm = self._unwrap(
+            "cuTensorMapEncodeTiled",
+            d.cuTensorMapEncodeTiled(
+                d.CUtensorMapDataType(int(dtype)),
+                rank,
+                int(global_address),
+                [d.cuuint64_t(int(v)) for v in global_dim],
+                [d.cuuint64_t(int(v)) for v in list(global_strides)[: rank - 1]],
+                [d.cuuint32_t(int(v)) for v in box_dim],
+                [d.cuuint32_t(int(v)) for v in element_strides],
+                d.CUtensorMapInterleave(int(interleave)),
+                d.CUtensorMapSwizzle(int(swizzle)),
+                d.CUtensorMapL2promotion(int(l2_promotion)),
+                d.CUtensorMapFloatOOBfill(int(oob_fill)),
+            ),
+            "dtype=%d rank=%d dim=%s strides=%s box=%s"
+            % (int(dtype), rank, list(global_dim), list(global_strides), list(box_dim)),
+        )
         words = [int(w) for w in tm.opaque]
         if len(words) != 16:
-            raise DriverError("cuTensorMapEncodeTiled", 999, "CUDA_ERROR_UNKNOWN", "unexpected CUtensorMap layout in cuda.bindings (%d words)" % len(words))
+            raise DriverError(
+                "cuTensorMapEncodeTiled",
+                999,
+                "CUDA_ERROR_UNKNOWN",
+                "unexpected CUtensorMap layout in cuda.bindings (%d words)" % len(words),
+            )
         buf = (ctypes.c_uint64 * 16)(*words)
         return ctypes.string_at(ctypes.addressof(buf), TENSOR_MAP_BYTES)
 
 
-# ---------------------------------------------------------------------------------------------------------------- resolution
 _LOCK = threading.Lock()
 _STATE = {"drv": None, "error": None}
 
 
 def get(binding=None):
-    """Resolve the binding once per process and return the driver object.  ``binding``: None -> env ``TRIMUL_NATIVE_DRIVER`` (``auto`` |
-    ``ctypes`` | ``cuda_bindings``; default ``auto`` = the wheel when importable with the tensor-map API, else ctypes).  A later call naming
-    the other form after one is resolved raises ``Unresolvable`` (one binding per process).  Raises ``Unresolvable`` with the reason when
-    nothing resolves."""
-    want = (binding or os.environ.get("TRIMUL_NATIVE_DRIVER", "auto") or "auto").strip().lower().replace(".", "_").replace("-", "_")
+    """Resolve the driver binding once per process and return it.
+
+    `binding` defaults to TRIMUL_NATIVE_DRIVER, else `auto`, which prefers the wheel. Requesting a
+    different binding after one is resolved raises Unresolvable.
+    """
+    want = (
+        (binding or os.environ.get("TRIMUL_NATIVE_DRIVER", "auto") or "auto")
+        .strip()
+        .lower()
+        .replace(".", "_")
+        .replace("-", "_")
+    )
     if want not in ("auto", "ctypes", "cuda_bindings", "wheel"):
         raise ValueError("binding must be auto | ctypes | cuda_bindings (got %r)" % (binding,))
     if want == "wheel":
@@ -392,14 +515,16 @@ def get(binding=None):
 
 
 def driver(binding=None, device=None):
-    """The parameter-block launch surface the op assembly uses (``launch.BlockDriver``: load / load_unit / function / attrs / launch /
-    encode_tiled over this binding, with the framework's primary context made current before loads).  Imports ``launch`` (and the framework)
-    lazily; this module itself stays framework-free."""
+    """Return the cached `launch.BlockDriver` for a device."""
     from . import launch
+
     return launch.block_driver(binding, device)
 
 
 def reset():
-    """Forget the resolved binding (tests only; handles obtained from the old binding must not be used afterwards)."""
+    """Forget the resolved binding.
+
+    Handles from the old binding must not be used afterwards.
+    """
     with _LOCK:
         _STATE["drv"] = None

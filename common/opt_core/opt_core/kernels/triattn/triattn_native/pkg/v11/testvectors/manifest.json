@@ -1,6 +1,5 @@
 {
  "schema": "triattn_pkg_testvectors/v2",
- "what": "Test vectors of triattn_pkg generation 11. Each case names the compute capabilities it is a vector for (`cc`); the 17 cc-9.0 cases are generation 10's (inputs, expected bytes, reference rows and error records identical), made with generation 10's package face and its shipped sm_90a binaries on H100 80GB HBM3; the a80_* cases are the cc-8.0 vectors of the sm_80 member, made on A100-SXM4-80GB with this generation's face and its shipped sm_80 binary. `made` holds the generating interpreter / device facts per cc.",
  "package": {
   "version": "11"
  },
@@ -54,8 +53,7 @@
         "version": "Build cuda_13.4.r13.4/compiler.38657139_0"
        },
        "TRIATTN_PTXAS": null
-      },
-      "built_by": "the kernel directory's own _build() (torch cpp_extension JIT) in a development image; harvested from TORCH_EXTENSIONS_DIR"
+      }
      }
     },
     "cuda_b": {
@@ -90,8 +88,7 @@
         "version": "Build cuda_13.4.r13.4/compiler.38657139_0"
        },
        "TRIATTN_PTXAS": null
-      },
-      "built_by": "the kernel directory's own _build() (torch cpp_extension JIT) in a development image; harvested from TORCH_EXTENSIONS_DIR"
+      }
      }
     },
     "cuda_c": {
@@ -126,12 +123,11 @@
         "version": "Build cuda_13.4.r13.4/compiler.38657139_0"
        },
        "TRIATTN_PTXAS": null
-      },
-      "built_by": "the kernel directory's own _build() (torch cpp_extension JIT) in a development image; harvested from TORCH_EXTENSIONS_DIR"
+      }
      }
     }
    },
-   "note": "cc 9.0 vectors of generation 10, made with that generation's package face and its shipped sm_90a prebuilt binaries (records below), H100 80GB HBM3"
+   "note": "Made with generation 10 of this package."
   },
   "8.0": {
    "torch": "2.12.0+cu130",
@@ -155,7 +151,6 @@
        "arch=compute_80,code=sm_80"
       ],
       "build_s": 53.6,
-      "built_by": "tools/build_prebuilt.py: the kernel directory's own _build() in the target stack",
       "built_utc": "2026-09-12T04:05:29Z",
       "cxx11abi": true,
       "device": "NVIDIA A100-SXM4-80GB",
@@ -200,7 +195,7 @@
      }
     }
    },
-   "note": "cc 8.0 vectors of generation 11, made with the shipped triattn_sm80_ext. The vectors were written with the cuda_80 build preceding two output-neutral source revisions (comment wording; the barrier form of the general routine) and regenerate byte-identically with the shipped binary recorded here (so_sha256 3652de0b..); prebuilt record restated to the shipped state, generation metadata (device, interpreter, time) as at generation.",
+   "note": "Made with an earlier build, whose outputs equal those of the binary recorded here.",
    "n_cases_written": 22
   }
  },

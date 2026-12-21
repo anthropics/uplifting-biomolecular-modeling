@@ -1,5 +1,5 @@
-"""The host-sync census: counts torch's sync warnings by call site under a stand-in torch, restores the previous debug mode, re-emits foreign
-warnings, and its at_most gate — CPU, no torch, no engine."""
+"""Tests for the host-sync counter, using a fake torch."""
+
 import warnings
 
 import pytest
@@ -24,7 +24,7 @@ class FakeTorch:
         self.cuda = FakeCuda()
 
 
-def _item():           # a stand-in for tensor.item(): torch warns at the call site
+def _item():  # Like tensor.item(), warn at the caller's line.
     warnings.warn("called a synchronizing CUDA operation (Triggered internally)", UserWarning, stacklevel=2)
     return 1.0
 
@@ -32,8 +32,8 @@ def _item():           # a stand-in for tensor.item(): torch warns at the call s
 def step():
     total = 0.0
     for _ in range(3):
-        total += _item()                       # site A, three times
-    total += _item()                           # site B, once
+        total += _item()
+    total += _item()
     warnings.warn("unrelated deprecation", DeprecationWarning)
     return total
 
@@ -47,7 +47,7 @@ def test_sync_census_counts_by_site_and_restores_mode():
     assert [s.count for s in census.sites] == [3, 1] and all(":" in s.where for s in census.sites)
     assert census.sites[0].text.startswith("called a synchronizing CUDA operation")
     assert fake.cuda.history == ["warn", "default"] and fake.cuda.mode == "default"
-    assert [str(w.message) for w in outer] == ["unrelated deprecation"]        # foreign warnings are re-emitted, not swallowed
+    assert [str(w.message) for w in outer] == ["unrelated deprecation"]
     assert census.evidence_fields() == {"syncs": 4, "sites": 2}
 
 
@@ -71,4 +71,4 @@ def test_at_most_gate():
     g = census.at_most(4)
     assert g.ok and g.details["syncs"] == 4 and g.details["limit"] == 4
     g = census.at_most(0, name="step0")
-    assert not g.ok and g.name == "step0" and "step made 4 host syncs > 0 allowed" in g.reason
+    assert not g.ok and g.name == "step0" and "step made 4 host syncs, expected at most 0" in g.reason

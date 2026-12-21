@@ -1,10 +1,11 @@
-"""Tests of the kit-local weights digest memo."""
+"""Tests for the on-disk cache of weight-file SHA-256 digests."""
+
 import json
 import os
 
 import pytest
 
-from af3_torch_opt import digest_memo as dm  # KIT: af3_torch_opt
+from af3_torch_opt import digest_memo as dm
 
 
 def _write(p, data):
@@ -47,7 +48,7 @@ def test_a_changed_stat_key_is_hashed_again(tmp_path):
 def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
     f = _write(tmp_path / "w.bin", b"x" * 100)
     memo = str(tmp_path / "memo")
-    dm.digest(f, memo, hasher=lambda p: "1" * 64)  # a stale entry
+    dm.digest(f, memo, hasher=lambda p: "1" * 64)
     calls = []
     h, c = dm.digest(f, memo, refresh=True, hasher=lambda p: calls.append(p) or dm.sha256_file(p))
     assert calls == [os.path.realpath(f)] and c is None and h == dm.sha256_file(f)
@@ -57,7 +58,7 @@ def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
 
 def test_the_digest_decides_not_the_stat_fields(tmp_path):
     a = _write(tmp_path / "a.bin", b"x" * 100)
-    b = _write(tmp_path / "b.bin", b"z" * 100)  # same size, other bytes
+    b = _write(tmp_path / "b.bin", b"z" * 100)  # Same size, different bytes.
     memo = str(tmp_path / "memo")
     ha, _ = dm.digest(a, memo)
     hb, cb = dm.digest(b, memo)
@@ -67,7 +68,7 @@ def test_the_digest_decides_not_the_stat_fields(tmp_path):
 def test_rank_processes_read_the_launchers_entry_or_fail_by_name(tmp_path):
     f = _write(tmp_path / "w.bin", b"x" * 100)
     memo = str(tmp_path / "memo")
-    with pytest.raises(RuntimeError, match="memo miss in a rank process"):
+    with pytest.raises(RuntimeError, match="no cached checksum"):
         dm.rank_digest(f, memo)
     h, _ = dm.digest(f, memo)
     assert dm.rank_digest(f, memo)[0] == h

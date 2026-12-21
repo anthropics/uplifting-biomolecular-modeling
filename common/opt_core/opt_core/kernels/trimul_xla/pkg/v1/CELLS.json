@@ -14,7 +14,6 @@
   "n_bucket"
  ],
  "cover_factor": 1.5,
- "policy": "nearest in N only within the same (cc, form, class, c_z, c_hidden, direction, residual); beyond cover_factor -> token UNCOVERED_CELL:<key>; no row -> refusal no_cell:<key>",
  "rows": [
   {
    "cc": "8.0",
@@ -32,7 +31,6 @@
    "ratio_vs_best": 0.594,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000132)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -51,7 +49,6 @@
    "ratio_vs_best": 1.02,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000169)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -70,7 +67,6 @@
    "ratio_vs_best": 0.865,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000152)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -89,7 +85,6 @@
    "ratio_vs_best": 1.032,
    "verdict": "behind 3%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000156)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -108,7 +103,6 @@
    "ratio_vs_best": 0.941,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000179)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -127,7 +121,6 @@
    "ratio_vs_best": 1.036,
    "verdict": "behind 4%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000162)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -146,7 +139,6 @@
    "ratio_vs_best": 0.953,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.00019)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -165,7 +157,6 @@
    "ratio_vs_best": 1.037,
    "verdict": "behind 4%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000168)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -184,7 +175,6 @@
    "ratio_vs_best": 1.032,
    "verdict": "behind 3%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000169)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -203,7 +193,6 @@
    "ratio_vs_best": 1.022,
    "verdict": "tie",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -222,7 +211,6 @@
    "ratio_vs_best": 1.029,
    "verdict": "tie",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -241,7 +229,6 @@
    "ratio_vs_best": 0.59,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000132)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -260,7 +247,6 @@
    "ratio_vs_best": 1.011,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.00017)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -279,7 +265,6 @@
    "ratio_vs_best": 0.929,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.00015)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -298,7 +283,6 @@
    "ratio_vs_best": 1.016,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000159)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -317,7 +301,6 @@
    "ratio_vs_best": 0.923,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000179)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -336,7 +319,6 @@
    "ratio_vs_best": 1.016,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000163)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -355,7 +337,6 @@
    "ratio_vs_best": 0.945,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000189)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -374,7 +355,6 @@
    "ratio_vs_best": 1.002,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000169)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -393,7 +373,6 @@
    "ratio_vs_best": 1.013,
    "verdict": "tie",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000168)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -412,7 +391,6 @@
    "ratio_vs_best": 1.019,
    "verdict": "tie",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -431,7 +409,6 @@
    "ratio_vs_best": 1.014,
    "verdict": "tie",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -450,7 +427,6 @@
    "ratio_vs_best": 0.971,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000213)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -469,7 +445,6 @@
    "ratio_vs_best": 0.977,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000227)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -488,7 +463,6 @@
    "ratio_vs_best": 0.929,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000224)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -507,7 +481,6 @@
    "ratio_vs_best": 0.952,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000229)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -526,7 +499,6 @@
    "ratio_vs_best": 0.934,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000217)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -545,7 +517,6 @@
    "ratio_vs_best": 0.955,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0312;relrms=0.000223)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -564,7 +535,6 @@
    "ratio_vs_best": 0.941,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000238)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -583,7 +553,6 @@
    "ratio_vs_best": 0.946,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0312;relrms=0.000207)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -602,7 +571,6 @@
    "ratio_vs_best": 0.937,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000213)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -621,7 +589,6 @@
    "ratio_vs_best": 0.959,
    "verdict": "win",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -640,7 +607,6 @@
    "ratio_vs_best": 0.978,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000213)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -659,7 +625,6 @@
    "ratio_vs_best": 0.97,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000227)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -678,7 +643,6 @@
    "ratio_vs_best": 0.921,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000226)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -697,7 +661,6 @@
    "ratio_vs_best": 0.946,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000229)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -716,7 +679,6 @@
    "ratio_vs_best": 0.913,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000218)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -735,7 +697,6 @@
    "ratio_vs_best": 0.942,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000222)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -754,7 +715,6 @@
    "ratio_vs_best": 0.931,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000238)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -773,7 +733,6 @@
    "ratio_vs_best": 0.934,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000209)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -792,7 +751,6 @@
    "ratio_vs_best": 0.936,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0312;relrms=0.000212)",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -811,7 +769,6 @@
    "ratio_vs_best": 0.962,
    "verdict": "win",
    "numerics_vs_reference": "",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -830,7 +787,6 @@
    "ratio_vs_best": 0.829,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000148);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -849,7 +805,6 @@
    "ratio_vs_best": 0.813,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000184);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -868,7 +823,6 @@
    "ratio_vs_best": 0.824,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000188);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -887,7 +841,6 @@
    "ratio_vs_best": 0.81,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000153);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -906,7 +859,6 @@
    "ratio_vs_best": 0.814,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000183);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -925,7 +877,6 @@
    "ratio_vs_best": 0.818,
    "verdict": "win",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000188);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -944,7 +895,6 @@
    "ratio_vs_best": 1.092,
    "verdict": "behind 9%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000259);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -963,7 +913,6 @@
    "ratio_vs_best": 1.08,
    "verdict": "behind 8%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000258);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -982,7 +931,6 @@
    "ratio_vs_best": 1.053,
    "verdict": "behind 5%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000259);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -1001,7 +949,6 @@
    "ratio_vs_best": 1.076,
    "verdict": "behind 8%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000254);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -1020,7 +967,6 @@
    "ratio_vs_best": 1.056,
    "verdict": "behind 6%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000258);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -1039,7 +985,6 @@
    "ratio_vs_best": 1.049,
    "verdict": "behind 5%",
    "numerics_vs_reference": "tol(maxabs=0.0156;relrms=0.000257);dtype float32 vs bfloat16",
-   "measured_at": "66d31e47cbd+tiles",
    "config": {}
   },
   {
@@ -1054,13 +999,12 @@
    "ms_median": 0.2487,
    "ms_iqr": 0.0327,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 0.3943,
    "ratio_vs_best": 0.6308,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1075,13 +1019,12 @@
    "ms_median": 0.7908,
    "ms_iqr": 0.0323,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 1.0147,
    "ratio_vs_best": 0.7794,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1102,7 +1045,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1123,7 +1065,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1144,7 +1085,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1159,13 +1099,12 @@
    "ms_median": 0.2533,
    "ms_iqr": 0.0099,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 0.3948,
    "ratio_vs_best": 0.6417,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1180,13 +1119,12 @@
    "ms_median": 0.8292,
    "ms_iqr": 0.0071,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 1.0423,
    "ratio_vs_best": 0.7955,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1201,13 +1139,12 @@
    "ms_median": 1.8345,
    "ms_iqr": 0.0448,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 2.1568,
    "ratio_vs_best": 0.8505,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1228,7 +1165,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1249,7 +1185,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1264,13 +1199,12 @@
    "ms_median": 0.2507,
    "ms_iqr": 0.0166,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 0.3963,
    "ratio_vs_best": 0.6325,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1285,13 +1219,12 @@
    "ms_median": 0.7846,
    "ms_iqr": 0.0198,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 1.021,
    "ratio_vs_best": 0.7685,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1312,7 +1245,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1333,7 +1265,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1354,7 +1285,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1369,13 +1299,12 @@
    "ms_median": 0.2563,
    "ms_iqr": 0.0118,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 0.399,
    "ratio_vs_best": 0.6424,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1390,13 +1319,12 @@
    "ms_median": 0.8278,
    "ms_iqr": 0.0159,
    "out_dtype": "bfloat16",
-   "best_covering_row": "boltz-2 fused trimul",
+   "best_covering_row": "covering row",
    "best_covering_ms": 1.0194,
    "ratio_vs_best": 0.8121,
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1417,7 +1345,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1438,7 +1365,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1459,7 +1385,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1480,7 +1405,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1501,7 +1425,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1522,7 +1445,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1543,7 +1465,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1564,7 +1485,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1585,7 +1505,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1606,7 +1525,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1627,7 +1545,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1648,7 +1565,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1669,7 +1585,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1690,7 +1605,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1711,7 +1625,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1732,7 +1645,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1753,7 +1665,6 @@
    "verdict": "loss",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1774,7 +1685,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1795,7 +1705,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1816,7 +1725,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1837,7 +1745,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1858,7 +1765,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1879,7 +1785,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1900,7 +1805,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1921,7 +1825,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1942,7 +1845,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1963,7 +1865,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -1984,7 +1885,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2005,7 +1905,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2026,7 +1925,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2047,7 +1945,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2068,7 +1965,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2089,7 +1985,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2110,7 +2005,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2131,7 +2025,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2152,7 +2045,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2173,7 +2065,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2194,7 +2085,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2215,7 +2105,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2236,7 +2125,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2257,7 +2145,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2278,7 +2165,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2299,7 +2185,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2320,7 +2205,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2341,7 +2225,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2362,7 +2245,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2383,7 +2265,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2404,7 +2285,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2425,7 +2305,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2446,7 +2325,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2467,7 +2345,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2488,7 +2365,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2509,7 +2385,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2530,7 +2405,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2551,7 +2425,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2572,7 +2445,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2593,7 +2465,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2614,7 +2485,6 @@
    "verdict": "tie",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2635,7 +2505,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2656,7 +2525,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2677,7 +2545,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2698,7 +2565,6 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   },
   {
@@ -2719,29 +2585,7 @@
    "verdict": "win",
    "precision": "allow_tf32=False f32prec=highest autocast=bf16",
    "z_protocol": "fresh",
-   "measured_at": "fdb4ca353d7+wip",
    "config": {}
   }
- ],
- "sources": [
-  {
-   "role": "sm_90a rows",
-   "csv_sha256": "61e5141922417594aef0b0a9de9cae03fe57656636801004b34325e7f6c13201",
-   "csv_commit": "c7ee768d368",
-   "measured_at": [
-    "fdb4ca353d7+wip"
-   ],
-   "protocol": "same-box interleaved race, CUDA events, >=2 warm-ups + >=3 timed repeats, allow_tf32 off, fresh-z rotation"
-  },
-  {
-   "role": "sm_80 rows",
-   "csv_sha256": "b30de62f366b98aa9f8726328c2933e476089c8380f6048a8a5c0366d02bb883",
-   "csv_commit": "642fe0120fb",
-   "measured_at": [
-    "66d31e47cbd+tiles"
-   ],
-   "protocol": "same-box race on the sm_80 member, CUDA events"
-  }
- ],
- "note": "the package's own evidence at sealing; the consuming provider re-measures same-box and flips cells where this row wins"
+ ]
 }

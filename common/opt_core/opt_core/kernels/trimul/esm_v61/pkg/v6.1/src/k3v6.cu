@@ -3,7 +3,8 @@ using namespace cute;
 
 struct __align__(64) TmaDesc { uint64_t w[16]; };
 
-// ------------------------------------------------------------------------------------------------ raw PTX helpers
+// This file implements the fused triangle multiplication output kernel for Hopper:
+//     out = residual + sigmoid(LN(z) Wg) * (LN(x) Wo)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void tma_load_3d(const TmaDesc* tm, uint64_t* bar, void* dst, int c0, int c1, int c2) {
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4, %5}], [%2];"
@@ -30,7 +31,8 @@ __device__ __forceinline__ void fence_async_smem() { asm volatile("fence.proxy.a
 __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smem_u32(bar)), "r"(count) : "memory"); }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(bar)), "r"(bytes) : "memory"); }
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(bar)) : "memory"); }
-__device__ __forceinline__ uint32_t zero_dep(uint32_t dep) {      // == 0 at run time for any dep; opaque to ptxas (dynamic smem size is a launch parameter)
+// Return 0 at run time in a way the compiler cannot fold away.
+__device__ __forceinline__ uint32_t zero_dep(uint32_t dep) {
   uint32_t ds; asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(ds)); return dep & (ds >> 20); }
 __device__ __forceinline__ void mbar_arrive_dep(uint64_t* bar, uint32_t dep_zero) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(bar) + dep_zero) : "memory"); }
 __device__ __forceinline__ bool mbar_try_wait(uint64_t* bar, uint32_t phase) {
@@ -44,7 +46,7 @@ __device__ __forceinline__ void named_bar_sync(int id, int nthreads) { asm volat
 template <int N> __device__ __forceinline__ void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" :: "n"(N)); }
 template <int N> __device__ __forceinline__ void setmaxnreg_dec() { asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" :: "n"(N)); }
 #ifndef SIGMODE
-#define SIGMODE 1      // 1: ex2.approx + rcp.approx (Triton tl.sigmoid class)  3: identity (profiling only)
+#define SIGMODE 1  // 1: approximate sigmoid, as in Triton tl.sigmoid. 3: identity, for profiling only.
 #endif
 __device__ __forceinline__ float ex2_approx(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float rcp_approx(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
@@ -59,21 +61,20 @@ __device__ __forceinline__ float sigmoid_tanh(float x) { float t; asm("tanh.appr
 __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) { __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<uint32_t*>(&v); }
 __device__ __forceinline__ float2 unpack_bf16x2(uint32_t u) { __nv_bfloat162 v = *reinterpret_cast<__nv_bfloat162*>(&u); return __bfloat1622float2(v); }
 
-// ------------------------------------------------------------------------------------------------ configuration
 #ifndef NSLOT
 #define NSLOT 4
 #endif
 #ifndef NRES
-#define NRES 2         // residual ring slots per consumer WG
+#define NRES 2  // Residual ring slots per consumer warpgroup.
 #endif
 #ifndef NOUT
-#define NOUT 1         // output staging tiles per consumer WG
+#define NOUT 1  // Output staging tiles per consumer warpgroup.
 #endif
 #ifndef EPIBAR
-#define EPIBAR 1       // 1: warpgroup-wide named barrier before the weight-slot release and before each TMA store (keeps the 4 warps of a consumer
-#endif                 //    warpgroup convergent around the warpgroup-collective wgmma instructions); 0 = per-warp epilogue (dev experiment)
+#define EPIBAR 1  // 1: sync the consumer warpgroup before releasing its weight slots.
+#endif
 #ifndef NACC
-#define NACC 1         // accumulator sets: 2 = block b+1's wgmma overlaps block b's epilogue (costs 32 registers), 1 = sequential
+#define NACC 1  // Accumulator sets. With 2, the next block's wgmma overlaps the current block's epilogue.
 #endif
 #ifndef PROD_REGS
 #define PROD_REGS 40
@@ -107,23 +108,23 @@ __device__ __forceinline__ float2 unpack_bf16x2(uint32_t u) { __nv_bfloat162 v =
 #define PACC(slot, t0, t1) do {} while (0)
 #endif
 
-constexpr int BT   = 128;   // tokens per CTA tile (2 consumer WGs x 64)
-constexpr int CH   = 256;   // channels of x (K of the out-projection)
-constexpr int CZ   = 256;   // pair channels (K of the gate projection; N of both projections)
-constexpr int BNO  = 32;    // out-channel block
+constexpr int BT   = 128;  // Tokens per CTA tile, 64 per consumer warpgroup.
+constexpr int CH   = 256;  // Channels of x, the K of the output projection.
+constexpr int CZ   = 256;  // Channels of z and of the output.
+constexpr int BNO  = 32;
 constexpr int NB   = CZ / BNO;
-constexpr int SLOT_BYTES = BNO * 256 * 2;        // weight block [32 x 256] bf16 = 16 KB
-constexpr int XT_BYTES   = CH * 64 * 2;          // one WG's x^T tile [256 ch x 64 tok] = 32 KB
-constexpr int Z_BYTES    = BT * CZ * 2;          // z tile [128 tok x 256 ch] = 64 KB
-constexpr int RB_BYTES   = 64 * BNO * 2;         // residual / output block [64 tok x 32 ch] bf16 = 4 KB
+constexpr int SLOT_BYTES = BNO * 256 * 2;  // [32, 256] bf16 weight block, 16 KB.
+constexpr int XT_BYTES   = CH * 64 * 2;
+constexpr int Z_BYTES    = BT * CZ * 2;
+constexpr int RB_BYTES   = 64 * BNO * 2;  // [64 tok, 32 ch] bf16 residual or output block.
 constexpr int OFF_XT   = 0;
 constexpr int OFF_Z    = OFF_XT + 2 * XT_BYTES;
 constexpr int OFF_RING = OFF_Z + Z_BYTES;
-constexpr int OFF_RES  = OFF_RING + NSLOT * SLOT_BYTES;          // [cw][NRES] residual tiles
-constexpr int OFF_OUT  = OFF_RES + 2 * NRES * RB_BYTES;          // [cw][NOUT] output staging tiles
-constexpr int OFF_LN   = OFF_OUT + 2 * NOUT * RB_BYTES;          // 4 x 256 fp32 (LN vectors, or bias_p | bias_g when LNFOLD)
+constexpr int OFF_RES  = OFF_RING + NSLOT * SLOT_BYTES;
+constexpr int OFF_OUT  = OFF_RES + 2 * NRES * RB_BYTES;
+// 4 x 256 fp32: LN weights and biases, or bias_p and bias_g if LNFOLD.
+constexpr int OFF_LN   = OFF_OUT + 2 * NOUT * RB_BYTES;
 constexpr int OFF_BAR  = OFF_LN + 4 * 256 * 4;
-// barriers: full_stage, empty_stage, full_w[NSLOT], empty_w[NSLOT], full_res[2][NRES], empty_res[2][NRES]
 constexpr int NBARS    = 2 + 2 * NSLOT + 4 * NRES;
 constexpr int SMEM_BYTES = OFF_BAR + NBARS * 8 + 1024;
 static_assert(SMEM_BYTES <= 232448, "smem budget (227 KB) exceeded");
@@ -132,10 +133,10 @@ using MmaRS  = decltype(make_tiled_mma(SM90_64x32x16_F32BF16BF16_RS<GMMA::Major:
 using SwK128 = GMMA::Layout_K_SW128_Atom<bfloat16_t>;
 using SwMN128 = GMMA::Layout_MN_SW128_Atom<bfloat16_t>;
 using SwK64  = GMMA::Layout_K_SW64_Atom<bfloat16_t>;
-using SLayZ  = decltype(tile_to_shape(SwK128{},  Shape<Int<BT>, Int<CZ>>{}));   // (128 tok, 256 ch): 4 slabs [128 x 64]
-using SLayXT = decltype(tile_to_shape(SwMN128{}, Shape<_64, Int<CH>>{}));       // (64 tok, 256 ch) tok-contiguous, per WG
-using SLayW  = decltype(tile_to_shape(SwK128{},  Shape<Int<BNO>, _256>{}));     // (32 out, 256 in): 4 slabs [32 x 64]
-using SLayRB = decltype(tile_to_shape(SwK64{},   Shape<_64, Int<BNO>>{}));      // (64 tok, 32 ch) ch-contiguous 64-B rows, SW64
+using SLayZ  = decltype(tile_to_shape(SwK128{},  Shape<Int<BT>, Int<CZ>>{}));
+using SLayXT = decltype(tile_to_shape(SwMN128{}, Shape<_64, Int<CH>>{}));
+using SLayW  = decltype(tile_to_shape(SwK128{},  Shape<Int<BNO>, _256>{}));
+using SLayRB = decltype(tile_to_shape(SwK64{},   Shape<_64, Int<BNO>>{}));
 
 extern "C" __global__ void __launch_bounds__(384, 1)
 k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z, const __grid_constant__ TmaDesc tm_wo, const __grid_constant__ TmaDesc tm_wg,
@@ -148,7 +149,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
   unsigned char* smem = reinterpret_cast<unsigned char*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
   uint64_t* bars = reinterpret_cast<uint64_t*>(smem + OFF_BAR);
   uint64_t* full_stage = bars + 0; uint64_t* empty_stage = bars + 1; uint64_t* full_w = bars + 2; uint64_t* empty_w = bars + 2 + NSLOT;
-  uint64_t* full_res = bars + 2 + 2 * NSLOT;            // [cw * NRES + slot]
+  uint64_t* full_res = bars + 2 + 2 * NSLOT;
   uint64_t* empty_res = full_res + 2 * NRES;
   float* s_ln = reinterpret_cast<float*>(smem + OFF_LN);
   const int tid = threadIdx.x;
@@ -159,31 +160,31 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
   for (int q = tid; q < 256; q += blockDim.x) { s_ln[q] = ln_out_w[q]; s_ln[256 + q] = ln_out_b[q]; s_ln[512 + q] = ln_in_w[q]; s_ln[768 + q] = ln_in_b[q]; }
 #endif
   if (tid == 0) {
-    mbar_init(full_stage, 1); mbar_init(empty_stage, 8);                                        // 8 consumer warps release the staging tiles
-    for (int s = 0; s < NSLOT; ++s) { mbar_init(full_w + s, 1); mbar_init(empty_w + s, 2); }    // 1 elected thread per consumer WG (after wgmma.wait_group)
-    for (int s = 0; s < 2 * NRES; ++s) { mbar_init(full_res + s, 1); mbar_init(empty_res + s, 4); }   // 4 warps of the WG
+    mbar_init(full_stage, 1); mbar_init(empty_stage, 8);  // The 8 consumer warps release the x and z tiles.
+    for (int s = 0; s < NSLOT; ++s) { mbar_init(full_w + s, 1); mbar_init(empty_w + s, 2); }
+    for (int s = 0; s < 2 * NRES; ++s) { mbar_init(full_res + s, 1); mbar_init(empty_res + s, 4); }
     fence_barrier_init();
   }
   __syncthreads();
 
   if (wg == 0) {
-    // =========================================================================== producer
+    // Producer warpgroup: TMA loads.
     setmaxnreg_dec<PROD_REGS>();
 #ifdef PRODSTUB
     if (false) {
 #else
-    if (tid == 0) {                                                  // warp 0: operand staging + weight ring
+    if (tid == 0) {  // Warp 0 loads x^T, z and the weight ring.
 #endif
       uint32_t seq = 0, it = 0;
       for (int t = blockIdx.x; t < n_tiles; t += gridDim.x, ++it) {
         const int i = t / nJ; const int j0 = (t % nJ) * BT;
         if (it > 0) mbar_wait(empty_stage, (it - 1) & 1);
         mbar_expect_tx(full_stage, 2 * XT_BYTES + Z_BYTES);
-        tma_load_3d(&tm_x, full_stage, smem + OFF_XT, j0, i, 0);                       // x^T: dims {Np j, Np i, CH}; box {64, 1, 256}
+        tma_load_3d(&tm_x, full_stage, smem + OFF_XT, j0, i, 0);
         tma_load_3d(&tm_x, full_stage, smem + OFF_XT + XT_BYTES, j0 + 64, i, 0);
-        for (int s4 = 0; s4 < 4; ++s4) tma_load_3d(&tm_z, full_stage, smem + OFF_Z + s4 * (BT * 64 * 2), s4 * 64, j0, i);   // z: {CZ, N j, N i}; box {64, 128, 1}
+        for (int s4 = 0; s4 < 4; ++s4) tma_load_3d(&tm_z, full_stage, smem + OFF_Z + s4 * (BT * 64 * 2), s4 * 64, j0, i);
         for (int b = 0; b < NB; ++b) {
-          for (int m = 0; m < 2; ++m, ++seq) {                       // Wo_b, Wg_b: [32 rows, 256 k] as 4 boxes {64 k, 32 rows}
+          for (int m = 0; m < 2; ++m, ++seq) {
             const int slot = seq % NSLOT; const uint32_t use = seq / NSLOT;
             if (use > 0) mbar_wait(empty_w + slot, (use - 1) & 1);
             mbar_expect_tx(full_w + slot, SLOT_BYTES);
@@ -195,7 +196,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
       }
     }
 #if EPI
-    else if (tid == 32) {                                            // warp 1: residual tiles z[i, j0+64cw : +64, 32b : +32]
+    else if (tid == 32) {  // Warp 1 loads residual tiles.
       uint32_t rseq = 0;
       for (int t = blockIdx.x; t < n_tiles; t += gridDim.x) {
         const int i = t / nJ; const int j0 = (t % nJ) * BT;
@@ -212,7 +213,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
     }
 #endif
   } else {
-    // =========================================================================== consumers
+    // Consumer warpgroups: LayerNorm, wgmma and epilogue.
     setmaxnreg_inc<CONS_REGS>();
     const int cw = wg - 1;
     const int ltid = tid - 128 * wg;
@@ -230,10 +231,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
     auto thrX = cpX.get_thread_slice(ltid); auto thrZ = cpZ.get_thread_slice(ltid);
     Tensor tXs = thrX.partition_S(sXT); Tensor tXr = thrX.retile_D(rX);
     Tensor tZs = thrZ.partition_S(sZ);  Tensor tZr = thrZ.retile_D(rZ);
-    // residual / output [64 tok x 32 ch] bf16 tiles (64-B rows, SW64): per-lane ldmatrix/stmatrix row addresses, precomputed.
-    //   x4 matrices: m0 rows 0-7 cols 0-7 | m1 rows 8-15 cols 0-7 | m2 rows 0-7 cols 8-15 | m3 rows 8-15 cols 8-15 of the warp's 16x16 (kb) region
-    //   -> registers q = 0..3 hold C-fragment elements e = 8 kb + 2 q (+0/+1): (row r0 + 8 (q&1), cols nq + 8 (q>>1) + 16 kb)
-    uint32_t res_addr0, res_addr1, out_addr0, out_addr1;      // slot 0 addresses for kb = 0 / 1; slot s = + s * RB_BYTES (4 KB-aligned tiles: same swizzle phase)
+    uint32_t res_addr0, res_addr1, out_addr0, out_addr1;
     {
       const int lane = ltid & 31, wq = ltid >> 5, mi = lane >> 3, rr = lane & 7;
       const int trow = 16 * wq + rr + 8 * (mi & 1);
@@ -255,7 +253,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
       PCLK(c1);
       copy(cpX, tXs, tXr);
       copy(cpZ, tZs, tZr);
-      {   // release the x^T / z stage only once every ldmatrix instruction of both operands has returned its data (one register per x4 atom)
+      {  // Release the x^T and z stage only after every ldmatrix has returned its data.
         uint32_t dep = 0;
         { Tensor rXu = recast<uint32_t>(rX); CUTE_UNROLL for (int e = 0; e < size(rXu); e += 4) dep ^= rXu(e); }
         { Tensor rZu = recast<uint32_t>(rZ); CUTE_UNROLL for (int e = 0; e < size(rZu); e += 4) dep ^= rZu(e); }
@@ -343,28 +341,27 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
         PCLK(w4); PACC(3, w0, w1); PACC(3, w2, w3); PACC(4, w1, w2); PACC(4, w3, w4);
       };
       auto epilogue = [&](int b, auto& accP, auto& accG, int slotP, int slotG) {
-        // called right after wgmma.wait_group for block b (warpgroup-collective): the weight slots are free
+        // Called after wgmma.wait_group for block b.
         warpgroup_fence_operand(accP); warpgroup_fence_operand(accG);
 #if EPIBAR
-        named_bar_sync(1 + cw, 128);                       // all 4 warps of this WG are past wgmma.wait_group for block b
+        // Wait until all four warps of this warpgroup finish block b's wgmma before releasing its weight slots.
+        named_bar_sync(1 + cw, 128);
 #endif
         if (ltid == 0) { mbar_arrive(empty_w + slotP); mbar_arrive(empty_w + slotG); }
         PCLK(eb0);
 #if EPI
         const int os = oseq % NOUT;
-        // my warp's previous TMA store out of staging slice `os` must have finished reading smem before the slice is overwritten
+        // The previous TMA store from this slot must finish reading smem first.
         if (lane == 0 && oseq >= NOUT) tma_store_wait_read<NOUT - 1>();
-        // residual fragment (ldmatrix from the residual ring), per-warp release
         const int rs = rseq % NRES; const uint32_t ruse = rseq / NRES; ++rseq;
         mbar_wait(full_res + cw * NRES + rs, ruse & 1);
         uint32_t fr[2][4];
         ldsm_x4(res_addr0 + rs * RB_BYTES, fr[0][0], fr[0][1], fr[0][2], fr[0][3]);
         ldsm_x4(res_addr1 + rs * RB_BYTES, fr[1][0], fr[1][1], fr[1][2], fr[1][3]);
-        {   // release the residual slot only once both ldmatrix instructions have returned their data (one destination register of each carries its
-            // scoreboard) — WAR vs the producer's next TMA fill of this slot; the warp reduction makes lane 0's arrive depend on every lane; the proxy
-            // fence orders these generic-proxy reads before the async-proxy (TMA) write that the release permits
+        {  // Release the residual slot only after every lane's ldmatrix loads return.
           const uint32_t dep = zero_dep(__reduce_or_sync(0xffffffffu, fr[0][0] ^ fr[1][0]));
           fence_async_smem();
+          __syncwarp();
           if (lane == 0) mbar_arrive_dep(empty_res + cw * NRES + rs, dep);
         }
         const int nbase = b * BNO;
@@ -391,7 +388,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
             fr[kb][q] = pack_bf16x2(o0, o1);
           }
         }
-        // my warp's 16-row slice -> staging (stmatrix), then my lane 0 stores it with one TMA (box {32 ch, 16 j, 1 i}; j >= N clipped)
+        // Stage this warp's 16 rows with stmatrix, then store them with one TMA.
         stsm_x4(out_addr0 + os * RB_BYTES, fr[0][0], fr[0][1], fr[0][2], fr[0][3]);
         stsm_x4(out_addr1 + os * RB_BYTES, fr[1][0], fr[1][1], fr[1][2], fr[1][3]);
         fence_async_smem();
@@ -410,7 +407,7 @@ k3v6(const __grid_constant__ TmaDesc tm_x, const __grid_constant__ TmaDesc tm_z,
         PCLK(eb1); PACC(8, eb0, eb1);
       };
 #if NACC == 2
-      // software pipeline over the NB blocks, 2-way manual unroll (accumulator set alternation must be static), outer loop kept rolled
+      // Unrolled by 2 by hand so the accumulator sets alternate statically.
       issue(accP0, accG0);
       #pragma unroll 1
       for (int bb = 0; bb < NB; bb += 2) {

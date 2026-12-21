@@ -28,7 +28,6 @@
       "list_rowgroups": 17,
       "uniform_rows": 17
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.1859130859375,
      "lse_sha256": "8537ee82333903650f587373569c0fa184205b34a5e819f31dcf96659c6f0c72",
      "maxabs_vs_fp32": 0.008409261703491211,
@@ -56,7 +55,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007551431655883789,
      "s": 0.008,
      "sample16": [
@@ -81,7 +79,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007551431655883789,
      "s": 5.787,
      "sample16": [
@@ -134,7 +131,6 @@
       "list_rowgroups": 8,
       "uniform_rows": 8
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.044464111328125,
      "lse_sha256": "30f8bf591d3cf58395114290ac347c2eca88dd814287e52a08c52543c6478665",
      "maxabs_vs_fp32": 0.010054826736450195,
@@ -162,7 +158,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007986307144165039,
      "s": 0.009,
      "sample16": [
@@ -187,7 +182,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.007986307144165039,
      "s": 2.466,
      "sample16": [
@@ -234,7 +228,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009872198104858398,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -270,7 +263,6 @@
       "list_rowgroups": 14,
       "uniform_rows": 14
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 17.453289031982422,
      "lse_sha256": "564bd14634424872731679b4f1a68757336243e920f7417602af2de7cc7a44ff",
      "maxabs_vs_fp32": 0.009872198104858398,
@@ -297,7 +289,6 @@
      "sha256": "09b7237f6acf81741d0d9197e8930b1df757920fa4c150e774aa0e1ea83a97a1"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009872198104858398,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -322,7 +313,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.008777856826782227,
      "s": 0.011,
      "sample16": [
@@ -347,7 +337,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.008777856826782227,
      "s": 2.765,
      "sample16": [
@@ -394,7 +383,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009521245956420898,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -430,7 +418,6 @@
       "list_rowgroups": 17,
       "uniform_rows": 17
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.534515380859375,
      "lse_sha256": "aa2d539f96fe7009d38743f6a15c84440679f99c651248a88ae0712ff74df5b1",
      "maxabs_vs_fp32": 0.009521245956420898,
@@ -457,7 +444,6 @@
      "sha256": "14780a78d8eddb21ef783bf1a829a6c4ed5fd7e2675d9dfef137e9e4b9fa37cc"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009521245956420898,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -482,7 +468,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007802486419677734,
      "s": 0.012,
      "sample16": [
@@ -507,7 +492,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007802486419677734,
      "s": 0.045,
      "sample16": [
@@ -554,7 +538,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009700775146484375,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -590,7 +573,6 @@
       "list_rowgroups": 17,
       "uniform_rows": 17
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.548839569091797,
      "lse_sha256": "92a019071f61316091c7ba78b9bb196a237626db93c4338f0fd9a4c0b581a336",
      "maxabs_vs_fp32": 0.009700775146484375,
@@ -617,7 +599,6 @@
      "sha256": "b9434668704845464f30f43966e4562a51d7fe11a8240e885fe1b102c54fa308"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009700775146484375,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -642,7 +623,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.0078089237213134766,
      "s": 0.011,
      "sample16": [
@@ -667,7 +647,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.0078089237213134766,
      "s": 2.064,
      "sample16": [
@@ -714,7 +693,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009096622467041016,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -750,7 +728,6 @@
       "list_rowgroups": 17,
       "uniform_rows": 17
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.132198333740234,
      "lse_sha256": "ec1597018e91b7bc2d9cead04ccf90b4f82474db83e72b1f65a7c5481780c444",
      "maxabs_vs_fp32": 0.009096622467041016,
@@ -777,7 +754,6 @@
      "sha256": "7a21896e11036e5d266743cd319b6fa8e210d890259df46d4b7d15e86a067897"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009096622467041016,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -802,7 +778,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.0077991485595703125,
      "s": 0.005,
      "sample16": [
@@ -827,7 +802,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.0077991485595703125,
      "s": 0.019,
      "sample16": [
@@ -874,7 +848,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.010172367095947266,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -910,7 +883,6 @@
       "list_rowgroups": 14,
       "uniform_rows": 14
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.39554214477539,
      "lse_sha256": "3e873d94b827b59e066fc3adf811ab22c04236851700b601936fa5ef4abe8f85",
      "maxabs_vs_fp32": 0.010172367095947266,
@@ -937,7 +909,6 @@
      "sha256": "10d885bede9baa988838cc7f95e0c460851238aa27be926503ae7d95f70b2fc3"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.010172367095947266,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -962,7 +933,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007811069488525391,
      "s": 0.023,
      "sample16": [
@@ -987,7 +957,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007811069488525391,
      "s": 6.215,
      "sample16": [
@@ -1034,7 +1003,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.01106882095336914,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1070,7 +1038,6 @@
       "list_rowgroups": 3,
       "uniform_rows": 3
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.167648315429688,
      "lse_sha256": "0dae82ac26630f7374320d559f935cf5754dd8710e60958e35aa9d546fa35928",
      "maxabs_vs_fp32": 0.01106882095336914,
@@ -1097,7 +1064,6 @@
      "sha256": "7dfa2415daba5ed3cec055c3d45e1541835bd938ab3e4d906a989dc607dc9ef4"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.01106882095336914,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1122,7 +1088,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.01106882095336914,
      "s": 0.533,
      "sample16": [
@@ -1147,7 +1112,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.01106882095336914,
      "s": 5.919,
      "sample16": [
@@ -1194,7 +1158,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009592294692993164,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1230,7 +1193,6 @@
       "list_rowgroups": 3,
       "uniform_rows": 3
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 17.72463607788086,
      "lse_sha256": "6c5613b75c2f1ce2fd24fad262ad30d45658bc368fc316eefb122caf4860fffb",
      "maxabs_vs_fp32": 0.009592294692993164,
@@ -1257,7 +1219,6 @@
      "sha256": "cedf8d5898c34f8b60cd18fced6fa96bd1fd549265b95bac9225a28ebf5380e4"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009592294692993164,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1282,7 +1243,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.008014678955078125,
      "s": 0.014,
      "sample16": [
@@ -1307,7 +1267,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.008014678955078125,
      "s": 2.41,
      "sample16": [
@@ -1354,7 +1313,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.00970911979675293,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1390,7 +1348,6 @@
       "list_rowgroups": 6,
       "uniform_rows": 6
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 18.147682189941406,
      "lse_sha256": "e3179b6ccb9591f785015b7d07e356a02288206dffd5773b7885acf7709c55db",
      "maxabs_vs_fp32": 0.00970911979675293,
@@ -1417,7 +1374,6 @@
      "sha256": "b461e55318007d285dc91181f522426aeb70806227cc20d23ea7576a3a9b1702"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.00970911979675293,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1442,7 +1398,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.008077621459960938,
      "s": 0.02,
      "sample16": [
@@ -1467,7 +1422,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.008077621459960938,
      "s": 6.251,
      "sample16": [
@@ -1514,7 +1468,6 @@
    "rows": {
     "native_m1_torch": {
      "fix_tiles": 0,
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_b kernel directory (triattn_m1), torch launch",
      "maxabs_vs_fp32": 0.009939193725585938,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1550,7 +1503,6 @@
       "list_rowgroups": 6,
       "uniform_rows": 6
      },
-     "kernel": "kernels/triattn/triattn_native generation 11, cuda_80 kernel directory (triattn_sm80), torch launch",
      "lse_absmax": 16.99858856201172,
      "lse_sha256": "cacb0e62094cbcf49a80e5997c019a06257bce7084ef00aeb01f792c51206dd5",
      "maxabs_vs_fp32": 0.009939193725585938,
@@ -1577,7 +1529,6 @@
      "sha256": "8e156d360e9a83808863320fdee5dc6a4dc0be965e3417b3092964db6728d37f"
     },
     "cuda_torch": {
-     "kernel": "sm_90a CUDA kernel, torch binding (sealed prebuilt)",
      "maxabs_vs_fp32": 0.009939193725585938,
      "maxabs_vs_k2b": 0.015625,
      "sample16": [
@@ -1602,7 +1553,6 @@
     },
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.007920265197753906,
      "s": 0.016,
      "sample16": [
@@ -1627,7 +1577,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.007920265197753906,
      "s": 6.583,
      "sample16": [
@@ -1674,7 +1623,6 @@
    "rows": {
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.004317760467529297,
      "s": 0.01,
      "sample16": [
@@ -1699,7 +1647,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.0043179988861083984,
      "s": 2.561,
      "sample16": [
@@ -1746,7 +1693,6 @@
    "rows": {
     "k2b_torch": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch)",
      "maxabs_vs_fp32": 0.0039861202239990234,
      "s": 0.028,
      "sample16": [
@@ -1771,7 +1717,6 @@
     },
     "k2b_torch_sm80": {
      "k2b_version": "?",
-     "kernel": "fpf_triatt_k2b flash_triangle_attention (torch launch, sm_80)",
      "maxabs_vs_fp32": 0.003987550735473633,
      "s": 3.126,
      "sample16": [

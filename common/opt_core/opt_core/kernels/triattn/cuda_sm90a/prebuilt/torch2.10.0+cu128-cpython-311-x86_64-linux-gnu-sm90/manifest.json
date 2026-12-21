@@ -1,6 +1,6 @@
 {
- "build_s": 34.2,
- "built_utc": "2026-09-11T12:20:02Z",
+ "build_s": 50.7,
+ "built_utc": "2026-12-12T22:36:56Z",
  "capability": [
   9,
   0
@@ -18,7 +18,7 @@
   "rows2to6_S260_prefix": "70585af2be2fbe3c"
  },
  "module_name": "triattn_cuda_sm90",
- "note": "built by build_prebuilt.py inside the torch 2.10.0+cu128 image of the pair stack that runs it (Build cuda_12.8.r12.8/compiler.35583870_0); load-check bitwise equal to the reference build",
+ "note": "",
  "nvcc": "Build cuda_12.8.r12.8/compiler.35583870_0",
  "nvcc_flags": [
   "-O3",
@@ -30,13 +30,13 @@
   "-Xptxas",
   "-v"
  ],
- "python": "3.11.5",
+ "python": "3.11.15",
  "python_soabi": "cpython-311-x86_64-linux-gnu",
  "so": "triattn_cuda_sm90.so",
- "so_sha256": "fb9e8210faaa7fdf7c336cb4f3b34d492a440051462d4797fd1260ecd57d543d",
+ "so_sha256": "278fed73001e52efca467f8bf866f04d503abd2f00c473f440302310b6e25ec6",
  "source_sha256": {
-  "mw_ptx.h": "aa22a8a237f1915f467b2091de84c7060790c1641f6c4d8b3758c33172cf1e33",
-  "triattn_mw.cu": "14eb59c6a2028df19fdc7ff34c180bd9acf0c292484bf3bb7ec013f447be33a5"
+  "mw_ptx.h": "3a25f8d2c471b82c2b894fa2806aa98f11f4256ac4f540ef6b99668402f38c12",
+  "triattn_mw.cu": "fcb7e971d7dd0ff9c632f969747807d0e122ae9657fb59fcea7e93a47bbc758f"
  },
  "stack_key": "torch2.10.0+cu128-cpython-311-x86_64-linux-gnu-sm90",
  "torch": "2.10.0+cu128"

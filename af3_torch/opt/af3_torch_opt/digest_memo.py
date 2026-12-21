@@ -1,13 +1,5 @@
-"""On-disk memo of weights sha256 digests (kit-local copy).
+"""Cache of weight files' SHA-256 digests, keyed by path and stat fields."""
 
-Which checkpoint a file is, is decided by digest only. The memo maps a file's
-(realpath, st_size, st_mtime_ns, st_ino) to the sha256 computed from the
-file's full contents; those stat fields select a memo entry, they never
-decide which checkpoint it is. An entry is written only after a full sha256 completes,
-atomically (temporary file + os.replace). `check` passes refresh=True: the
-file is hashed afresh and its entry rewritten. Multi-GPU: the launching
-process (or rank 0) computes; rank processes read the entry it wrote.
-"""
 import hashlib
 import json
 import os
@@ -26,9 +18,9 @@ def sha256_file(path, chunk=CHUNK):
 
 
 def stat_key(path):
-    real = os.path.realpath(path)
+    real = os.path.realpath(path, strict=True)
     st = os.stat(real)
-    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino])
+    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino])
 
 
 def _load(memo_path):
@@ -49,20 +41,14 @@ def _store(memo_path, table):
 
 
 def digest(path, memo_dir, refresh=False, hasher=sha256_file):
-    """Return (sha256_hex, cached_utc).
-
-    cached_utc is None when the digest was computed by this call (refresh=True,
-    or no entry for the file's stat key); otherwise the UTC time at which the
-    memoised digest was computed. A hasher exception propagates and nothing
-    is written.
-    """
+    """Return the digest and the time it was cached (None if just computed)."""
     key = stat_key(path)
     memo_path = os.path.join(memo_dir, MEMO_NAME)
     if not refresh:
         entry = _load(memo_path).get(key)
         if isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64:
             return entry["sha256"], entry.get("utc") or "unknown-time"
-    hexdigest = hasher(os.path.realpath(path))
+    hexdigest = hasher(os.path.realpath(path, strict=True))
     if not (isinstance(hexdigest, str) and len(hexdigest) == 64):
         raise ValueError("hasher returned %r, not a sha256 hex digest" % (hexdigest,))
     utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -73,14 +59,15 @@ def digest(path, memo_dir, refresh=False, hasher=sha256_file):
 
 
 def rank_digest(path, memo_dir):
-    """Rank processes other than the launcher/rank 0: read the entry the
-    launcher wrote; a miss is an error named here, never a silent re-hash."""
+    """Read the digest cached by the launching process, raising on a miss."""
     entry = _load(os.path.join(memo_dir, MEMO_NAME)).get(stat_key(path))
     if not (isinstance(entry, dict) and isinstance(entry.get("sha256"), str)):
-        raise RuntimeError("weights digest memo miss in a rank process: the launching process digests before ranks start (%s)" % path)
+        raise RuntimeError(
+            "no cached checksum for %s. The main process must compute it before the GPU processes start." % path
+        )
     return entry["sha256"], entry.get("utc") or "unknown-time"
 
 
 def word(label, cached_utc):
-    """label ('pinned' | 'unknown' | the kit's own word) + ' (cached digest <utc>)' when served from the memo."""
+    """Append the digest's cache time, if any, to `label`."""
     return label if cached_utc is None else "%s (cached digest %s)" % (label, cached_utc)

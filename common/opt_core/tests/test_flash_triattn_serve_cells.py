@@ -1,6 +1,5 @@
-"""flash_triattn_serve: the LEVER line carries cells=<row key> when a cc|triton row serves the device, cells_note=exception_row when a named
-exception row serves, settings=safe:build_failed:<exc> once the kernel serves its safe settings; nothing extra when the default tables serve (cc 9.0);
-the kernel's BuildFailed becomes the layer's Refusal('build_failed') — never a stock reroute."""
+"""Tests for the flash triangle attention dispatcher's log fields and build-failure errors."""
+
 import types
 import pytest
 
@@ -22,7 +21,7 @@ def test_cells_and_settings_fact_forms(monkeypatch):
     assert " cells=8.0|2.3" in exc and " cells_note=exception_row" in exc
     safe = _line(monkeypatch, "8.0|*", None, "safe:build_failed:CompilationError")
     assert " settings=safe:build_failed:CompilationError" in safe
-    plain = _line(monkeypatch, None, None)                       # cc 9.0 / no device: the line is unchanged (no extra fact)
+    plain = _line(monkeypatch, None, None)
     assert "cells=" not in plain and "cells_note=" not in plain and "settings=" not in plain
 
 
@@ -34,9 +33,13 @@ def test_module_without_the_functions_gives_no_fact(monkeypatch):
 def test_build_failed_becomes_the_layers_refusal(monkeypatch):
     class BuildFailed(RuntimeError):
         kind = "build_failed"
+
     def boom(*a, **k):
         raise BuildFailed("safe single-stage settings failed to build too")
-    fake = types.SimpleNamespace(BuildFailed=BuildFailed, flash_triangle_attention=boom, flash_supported=lambda q, k, v, b, m=None: (True, ""))
+
+    fake = types.SimpleNamespace(
+        BuildFailed=BuildFailed, flash_triangle_attention=boom, flash_supported=lambda q, k, v, b, m=None: (True, "")
+    )
     monkeypatch.setattr(F1, "kernel_module", lambda: fake)
     monkeypatch.setattr(F1, "_supports_mask_arg", lambda mod: True)
     monkeypatch.setattr(F1, "_compute_dtype_name", lambda q: "bfloat16")

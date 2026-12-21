@@ -1,15 +1,23 @@
-// dit_attn_exact.cu — Protenix v2 DiffusionTransformer pair-bias attention, fp32:  out[B,H,N,48] = softmax(q k^T + bias) v  (scale 1.0,
-// bias [1|B,H,N,N] broadcast over B), producing bit-for-bit the output of torch.nn.functional.scaled_dot_product_attention's memory-efficient
-// CUDA kernel for float32 (AttentionKernel<float, Sm80, aligned, 64, 64, 64>) on the same inputs: the per-element arithmetic — 3xTF32 operand
-// split, tf32 tensor-core k-group chains with the same staged-accumulation grouping, fp32 bias add, FMUL by log2(e), FADD + ex2.approx (no FTZ),
-// the online-softmax rescale and row-sum orders, rcp.rn epilogue — follows that kernel; the work decomposition is this file's own (kernel v7):
-// Hopper wgmma for both GEMMs (wgmma m64nNk8 tf32 produces the same bits as mma.m16n8k8 tf32 on identical operands — established on the device
-// and re-checked bitwise against the replaced op at load time), the three stock accumulation chains issued as one asynchronous batch into three
-// register tiles, register-resident P as the A operand of P.V (k-permutation inside every 8-key group, V rows stored to match), K / V^T operands
-// split to tf32 pairs once per CTA into the canonical core-matrix shared-memory layout, one producer warpgroup (cp.async + operand split + bias
-// tiles) feeding two consumer warpgroups through a two-stage named-barrier pipeline, setmaxnreg register rebalancing, persistent CTAs.
-// Arithmetic order derived from PyTorch aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h (BSD-3-Clause; see LICENSE_NOTE.md).
-// Envelope: sm_90a; q,k,v fp32 [B,H,N,48] last-dim contiguous, row strides multiple of 4, 16-byte aligned; bias fp32 last-dim contiguous.
+// dit_attn_exact.cu — Protenix v2 DiffusionTransformer pair-bias attention, fp32: out[B,H,N,48] =
+// softmax(q k^T + bias) v (scale 1.0, bias [1|B,H,N,N] broadcast over B), producing bit-for-bit the
+// output of torch.nn.functional.scaled_dot_product_attention's memory-efficient CUDA kernel for
+// float32 (AttentionKernel<float, Sm80, aligned, 64, 64, 64>) on the same inputs: the per-element
+// arithmetic — 3xTF32 operand split, tf32 tensor-core k-group chains with the same
+// staged-accumulation grouping, fp32 bias add, FMUL by log2(e), FADD + ex2.approx (no FTZ), the
+// online-softmax rescale and row-sum orders, rcp.rn epilogue — follows that kernel; the work
+// decomposition is this file's own: Hopper wgmma for both GEMMs (wgmma m64nNk8 tf32 produces the
+// same bits as mma.m16n8k8 tf32 on identical operands — established on the device and re-checked
+// bitwise against the replaced op at load time), the three stock accumulation chains issued as one
+// asynchronous batch into three register tiles, register-resident P as the A operand of P.V
+// (k-permutation inside every 8-key group, V rows stored to match), K / V^T operands split to tf32
+// pairs once per CTA into the canonical core-matrix shared-memory layout, one producer warpgroup
+// (cp.async + operand split + bias tiles) feeding two consumer warpgroups through a two-stage
+// named-barrier pipeline, setmaxnreg register rebalancing, persistent CTAs.
+// Arithmetic order derived from PyTorch
+// aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h (BSD-3-Clause; see
+// LICENSE_NOTE.md).
+// Envelope: sm_90a; q,k,v fp32 [B,H,N,48] last-dim contiguous, row strides multiple of 4, 16-byte
+// aligned; bias fp32 last-dim contiguous.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda.h>
@@ -18,19 +26,20 @@
 
 namespace dit_attn_exact {
 
-constexpr int D = 48, BK = 64, NCWARPS = 8, BQ = 16 * NCWARPS, NT = 32 * NCWARPS;   // NT = consumer threads (256); BQ = 128 query rows per CTA
-constexpr int NPROD = 128, NT_ALL = NT + NPROD;                                      // + producer warpgroup = 384 threads
-constexpr int RP = 52;                                   // raw K / V row pitch (floats)
-constexpr int BP = 72;                                   // bias pitch (floats)
-constexpr int RAW_BYTES = 2 * BK * RP * 4;               // 26,624 (producer-private)
-constexpr int K_LBO = 1040, K_SBO = 128, K_TILE = 12 * K_LBO;      // 12,480 B
-constexpr int V_LBO = 880, V_SBO = 144, V_TILE = 16 * V_LBO;       // 14,080 B
-constexpr int KSTAGE = 2 * K_TILE, VSTAGE = 2 * V_TILE, STAGE_BYTES = KSTAGE + VSTAGE;   // 53,120 per stage
-constexpr int BIAS_BYTES = BQ * BP * 4;                  // 36,864 per stage
-constexpr size_t SMEM_BYTES = RAW_BYTES + 2 * STAGE_BYTES + 2 * BIAS_BYTES;   // 206,592
-constexpr int REG_PRODUCER = 56, REG_CONSUMER = 224;   // setmaxnreg budgets (128 x 56 + 256 x 224 <= 64K registers)
-constexpr int BAR_FULL0 = 1;    // ids 1..4: FULL[stage][cwg] = 1 + 2*stage + cwg  (producer 128 arrive + consumer wg 128 sync = 256)
-constexpr int BAR_EMPTY0 = 5;   // ids 5..6: EMPTY[stage]                          (consumers 256 arrive + producer 128 sync = 384)
+// NT: consumer threads. BQ: query rows per CTA.
+constexpr int D = 48, BK = 64, NCWARPS = 8, BQ = 16 * NCWARPS, NT = 32 * NCWARPS;
+constexpr int NPROD = 128, NT_ALL = NT + NPROD;  // NPROD: producer warpgroup threads.
+constexpr int RP = 52;  // Row pitch of the raw K and V buffers, in floats.
+constexpr int BP = 72;
+constexpr int RAW_BYTES = 2 * BK * RP * 4;
+constexpr int K_LBO = 1040, K_SBO = 128, K_TILE = 12 * K_LBO;
+constexpr int V_LBO = 880, V_SBO = 144, V_TILE = 16 * V_LBO;
+constexpr int KSTAGE = 2 * K_TILE, VSTAGE = 2 * V_TILE, STAGE_BYTES = KSTAGE + VSTAGE;
+constexpr int BIAS_BYTES = BQ * BP * 4;
+constexpr size_t SMEM_BYTES = RAW_BYTES + 2 * STAGE_BYTES + 2 * BIAS_BYTES;
+constexpr int REG_PRODUCER = 56, REG_CONSUMER = 224;  // Register budgets for setmaxnreg, within the 64K register file.
+constexpr int BAR_FULL0 = 1;  // Barriers 1..4: FULL[stage][consumer warpgroup], signaled by the producer.
+constexpr int BAR_EMPTY0 = 5;  // Barriers 5..6: EMPTY[stage], released by the consumers.
 
 __device__ __forceinline__ void bar_sync(int id, int count) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(count) : "memory"); }
 __device__ __forceinline__ void bar_arrive(int id, int count) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(count) : "memory"); }
@@ -46,7 +55,8 @@ __device__ __forceinline__ void split_tf32(float x, uint32_t& big, uint32_t& sml
   big = b; sml = rb;
 }
 __device__ __forceinline__ float ex2_full(float x) { float y; asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }       // non-FTZ (stock)
-__device__ __forceinline__ float ex2_ftz(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }    // == ex2_full for x >= -126
+// Same result as ex2_full for x >= -126.
+__device__ __forceinline__ float ex2_ftz(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ float4 lds128f(uint32_t a) { float4 v; asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(a)); return v; }
 __device__ __forceinline__ float2 lds64f(uint32_t a) { float2 v; asm volatile("ld.shared.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a)); return v; }
@@ -61,7 +71,7 @@ __device__ __forceinline__ void fence_proxy_async() { asm volatile("fence.proxy.
 __device__ __forceinline__ void wg_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ void wg_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 template <int N> __device__ __forceinline__ void wg_wait() { asm volatile("wgmma.wait_group.sync.aligned %0;\n" ::"n"(N) : "memory"); }
-// 64-bit shared-memory matrix descriptor (no swizzle): start address, leading-dim byte offset (K direction), stride-dim byte offset (M/N direction)
+// Unswizzled wgmma shared-memory descriptor: start address, leading and stride byte offsets.
 __device__ __forceinline__ uint64_t make_desc(uint32_t smem_addr, uint32_t lbo, uint32_t sbo) {
   return (uint64_t)((smem_addr & 0x3FFFFu) >> 4) | ((uint64_t)((lbo & 0x3FFFFu) >> 4) << 16) | ((uint64_t)((sbo & 0x3FFFFu) >> 4) << 32);
 }
@@ -88,11 +98,10 @@ struct Params {
   int N, B, H, nqb, total, bias_al16;
 };
 
-// ---------------- producer side ----------------
-// chunk i = ptid + 128 j (j < 6): key row = i / 12, dims 4*(i % 12)..+3 — for K and V alike (12 consecutive threads read one 192-B row: coalesced)
+// Addresses of the 16-byte K and V chunks that one producer thread copies.
 struct PDesc {
   int row[6], dc[6];
-  uint32_t kraw[6], kdst[6], vdst[6];      // raw V slot = kraw + BK*RP*4
+  uint32_t kraw[6], kdst[6], vdst[6];
 };
 template <bool kFull>
 __device__ __forceinline__ void p_load_kv_raw(const PDesc& d, const float* kp_blk, const float* vp_blk, int64_t k_sM, int64_t v_sM, int nk) {
@@ -119,7 +128,6 @@ __device__ __forceinline__ void p_split(const PDesc& d, uint32_t stage_off) {
     sts32(vsm, s0); sts32(vsm + 16, s1); sts32(vsm + 32, s2); sts32(vsm + 48, s3);
   }
 }
-// bias tile [BQ=128][64] -> stage (pitch BP): producer thread owns column chunk (ptid & 15) of rows (ptid >> 4) + 8 j, j = 0..15
 template <bool kFull>
 __device__ __forceinline__ void p_load_bias16(uint32_t bs_stage, const float* brow0, int64_t b_sM8, int row0, int col0, int mvalid, int nk, const float* safe) {
 #pragma unroll
@@ -152,7 +160,7 @@ __device__ __forceinline__ void add48(float (&acc)[6][4], const float (&tmp)[6][
 }
 
 template <bool kFull>
-__device__ __forceinline__ void softmax_block(float (&acc)[8][4], float (&acc_o)[6][4], uint32_t bs_lane /* bs stage + (rl*BP+2t)*4 */, int nk, bool first,
+__device__ __forceinline__ void softmax_block(float (&acc)[8][4], float (&acc_o)[6][4], uint32_t bs_lane, int nk, bool first,
                                               float& mi_lo, float& mi_hi, float& s_lo, float& s_hi, int t) {
   const float kLog2e = u2f(0x3fb8aa3bu);
   float mx_lo = -INFINITY, mx_hi = -INFINITY;
@@ -176,7 +184,8 @@ __device__ __forceinline__ void softmax_block(float (&acc)[8][4], float (&acc_o)
   if (mi_lo < mnew_lo) { r_lo = ex2_full(__fsub_rn(mi_lo, mnew_lo)); s_lo = __fmul_rn(s_lo, r_lo); }
   if (mi_hi < mnew_hi) { r_hi = ex2_full(__fsub_rn(mi_hi, mnew_hi)); s_hi = __fmul_rn(s_hi, r_hi); }
   mi_lo = mnew_lo; mi_hi = mnew_hi;
-  const float nsub_lo = (mnew_lo == -INFINITY) ? -0.f : -mnew_lo, nsub_hi = (mnew_hi == -INFINITY) ? -0.f : -mnew_hi;   // x + (-mi) == x - mi bitwise
+  // Adding -mi gives the same bits as subtracting mi.
+  const float nsub_lo = (mnew_lo == -INFINITY) ? -0.f : -mnew_lo, nsub_hi = (mnew_hi == -INFINITY) ? -0.f : -mnew_hi;
   if (!first) {
 #pragma unroll
     for (int ni = 0; ni < 6; ++ni) {
@@ -184,7 +193,7 @@ __device__ __forceinline__ void softmax_block(float (&acc)[8][4], float (&acc_o)
       acc_o[ni][2] = __fmul_rn(acc_o[ni][2], r_hi); acc_o[ni][3] = __fmul_rn(acc_o[ni][3], r_hi);
     }
   }
-  // arguments a = X - mi (in place) and their minimum (decides the MUFU-only fast path; result bits are identical on both paths)
+  // Use the FTZ exp2 path if every argument is at least -126.
   float amin = 0.f;
 #pragma unroll
   for (int ni = 0; ni < 8; ++ni) {
@@ -193,7 +202,7 @@ __device__ __forceinline__ void softmax_block(float (&acc)[8][4], float (&acc_o)
     amin = fminf(amin, fminf(fminf(a0, a1), fminf(a2, a3)));
   }
   float h0_lo = 0.f, h0_hi = 0.f, h1_lo = 0.f, h1_hi = 0.f;
-  if (amin >= -126.f) {          // NaN amin compares false -> exact path
+  if (amin >= -126.f) {
 #pragma unroll
     for (int ni = 0; ni < 8; ++ni) {
       const int c = 8 * ni + 2 * t;
@@ -232,7 +241,6 @@ __device__ __forceinline__ void zero24(float* a) {
   for (int i = 0; i < 24; ++i) a[i] = 0.f;
 }
 
-// =====================================================================================================================================
 __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   const uint32_t smem0 = smem_u32(smem_raw);
@@ -241,7 +249,6 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
   const int N = p.N, nkb = (N + BK - 1) / BK;
 
   if (warp >= NCWARPS) {
-    // =============================== PRODUCER warpgroup ===============================
     setmaxnreg_dec<REG_PRODUCER>();
     const int ptid = tid - NT;
     PDesc d;
@@ -262,9 +269,9 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
       const float* kb_ptr = kp + (int64_t)kb0 * p.k_sM; const float* vb_ptr = vp + (int64_t)kb0 * p.v_sM;
       if (nk == BK) p_load_kv_raw<true>(d, kb_ptr, vb_ptr, p.k_sM, p.v_sM, nk); else p_load_kv_raw<false>(d, kb_ptr, vb_ptr, p.k_sM, p.v_sM, nk);
     };
-    int gkb = 0;                                               // global block counter (same sequence as the consumers)
+    int gkb = 0;  // Global K-block counter. It must advance in step with the consumers.
     if ((int)blockIdx.x < p.total) { issue_raw(blockIdx.x, 0); }
-    cp_async_commit();                                         // G raw(first)
+    cp_async_commit();
     for (int item = blockIdx.x; item < p.total; item += gridDim.x) {
       const int b = item % p.B, hq = item / p.B, h = hq % p.H, qb = hq / p.H;
       const int q0 = qb * BQ, mvalid = min(BQ, N - q0);
@@ -273,33 +280,31 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
       const bool rows_full = (mvalid == BQ);
       for (int kb = 0; kb < nkb; ++kb, ++gkb) {
         const int s = gkb & 1, kb0 = kb * BK, nk = min(BK, N - kb0);
-        if (gkb >= 2) bar_sync(BAR_EMPTY0 + s, NT_ALL);        // consumers done with the block that last used stage s
-        // bias(kb) -> bias stage s
+        if (gkb >= 2) bar_sync(BAR_EMPTY0 + s, NT_ALL);  // Wait until consumers release this stage.
         {
           const uint32_t stage = bias_u32 + s * BIAS_BYTES;
           if (!p.bias_al16) p_load_bias4(stage, bp, p.b_sM, q0, mvalid, kb0, nk, ptid);
           else if (rows_full && nk == BK) p_load_bias16<true>(stage, bthr + kb0, 8 * p.b_sM, brow0, bcol0, mvalid, nk, bp);
           else                            p_load_bias16<false>(stage, bthr + kb0, 8 * p.b_sM, brow0, bcol0, mvalid, nk, bp);
         }
-        cp_async_commit();                                     // G bias(kb)        pending: raw(kb), bias(kb)
-        cp_async_wait<1>();                                    // raw(kb) landed (own chunks)
-        p_split(d, s * STAGE_BYTES);                           // -> K / V^T tiles of stage s
-        // prefetch the next block's raw K/V (this item or the next one) into the private raw buffer (own slots only: no hazard)
+        cp_async_commit();
+        cp_async_wait<1>();
+        p_split(d, s * STAGE_BYTES);
+        // Prefetch the next K/V block into the producer-private raw buffer.
         if (kb + 1 < nkb) issue_raw(item, kb + 1);
         else if (item + (int)gridDim.x < p.total) issue_raw(item + gridDim.x, 0);
-        cp_async_commit();                                     // G raw(next)       pending: bias(kb), raw(next)
-        cp_async_wait<1>();                                    // bias(kb) landed
-        fence_proxy_async();                                   // split stores -> async proxy (wgmma reads)
+        cp_async_commit();
+        cp_async_wait<1>();
+        fence_proxy_async();  // Make the split stores visible to wgmma reads.
         __threadfence_block();
-        bar_arrive(BAR_FULL0 + 2 * s + 0, NPROD + 128);        // stage s (K, V^T, bias) ready for consumer wg 0
-        bar_arrive(BAR_FULL0 + 2 * s + 1, NPROD + 128);        // ... and consumer wg 1
+        bar_arrive(BAR_FULL0 + 2 * s + 0, NPROD + 128);
+        bar_arrive(BAR_FULL0 + 2 * s + 1, NPROD + 128);
       }
     }
     cp_async_wait<0>();
     return;
   }
 
-  // =============================== CONSUMER warpgroups ===============================
   setmaxnreg_inc<REG_CONSUMER>();
   const int g = lane >> 2, t = lane & 3, cwg = warp >> 2;
   const uint64_t dK0 = make_desc(st_u32, K_LBO, K_SBO), dKs0 = make_desc(st_u32 + K_TILE, K_LBO, K_SBO);
@@ -332,17 +337,20 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
     for (int kb = 0; kb < nkb; ++kb, ++gkb) {
       const int s = gkb & 1, kb0 = kb * BK, nk = min(BK, N - kb0);
       const uint32_t soff16 = (uint32_t)(s * STAGE_BYTES) >> 4;
-      bar_sync(BAR_FULL0 + 2 * s + cwg, NPROD + 128);        // stage s ready (K, V^T split tiles + bias)
+      bar_sync(BAR_FULL0 + 2 * s + cwg, NPROD + 128);  // Wait for the producer to fill stage s.
 
-      // ===== MM0: S = Q K^T.  Stock staged accumulation = three chains T_A{g0} | T_B{g1,g2} | T_C{g3,g4,g5}, S = ((0 + T_A) + T_B) + T_C.
-      // The chains accumulate into three separate register tiles, issued as ONE async batch (interleaved so adjacent wgmmas are independent),
-      // one wait; per-accumulator issue order = chain order, so every element sees exactly the stock operation sequence.
-      float acc[8][4], tB[8][4], tC[8][4];     // acc doubles as T_A
+      // Compute S = Q K^T.
+      //
+      // Stock staged accumulation = three chains T_A{g0} | T_B{g1,g2} | T_C{g3,g4,g5}, S = ((0 +
+      // T_A) + T_B) + T_C.
+      // The chains accumulate into three separate register tiles, issued as ONE async batch
+      // (interleaved so adjacent wgmmas are independent), one wait; per-accumulator issue order =
+      // chain order, so every element sees exactly the stock operation sequence.
+      float acc[8][4], tB[8][4], tC[8][4];
       const uint64_t dK = dK0 + soff16, dKs = dKs0 + soff16;
       constexpr uint64_t KG16 = (2 * K_LBO) >> 4;
       zero32(&acc[0][0]); zero32(&tB[0][0]); zero32(&tC[0][0]);
       wg_fence();
-      // pass 1 (a_small . b_big) of g0 | g1 | g3, pass 2, pass 3, then the remaining groups of chains B and C
       wg_m64n64k8_rs(&acc[0][0], qsml[0][0], qsml[0][1], qsml[0][2], qsml[0][3], dK);
       wg_m64n64k8_rs(&tB[0][0],  qsml[1][0], qsml[1][1], qsml[1][2], qsml[1][3], dK + 1 * KG16);
       wg_m64n64k8_rs(&tC[0][0],  qsml[3][0], qsml[3][1], qsml[3][2], qsml[3][3], dK + 3 * KG16);
@@ -352,7 +360,6 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
       wg_m64n64k8_rs(&acc[0][0], qbig[0][0], qbig[0][1], qbig[0][2], qbig[0][3], dK);
       wg_m64n64k8_rs(&tB[0][0],  qbig[1][0], qbig[1][1], qbig[1][2], qbig[1][3], dK + 1 * KG16);
       wg_m64n64k8_rs(&tC[0][0],  qbig[3][0], qbig[3][1], qbig[3][2], qbig[3][3], dK + 3 * KG16);
-      // chain B group g2 and chain C group g4 interleaved, then chain C group g5
       wg_m64n64k8_rs(&tB[0][0],  qsml[2][0], qsml[2][1], qsml[2][2], qsml[2][3], dK + 2 * KG16);
       wg_m64n64k8_rs(&tC[0][0],  qsml[4][0], qsml[4][1], qsml[4][2], qsml[4][3], dK + 4 * KG16);
       wg_m64n64k8_rs(&tB[0][0],  qbig[2][0], qbig[2][1], qbig[2][2], qbig[2][3], dKs + 2 * KG16);
@@ -368,30 +375,32 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
       add64(acc, tB);
       add64(acc, tC);
 
-      // ===== softmax (registers; identical to v4)
       const uint32_t bsl = bs_lane + s * BIAS_BYTES;
       if (nk == BK) softmax_block<true>(acc, acc_o, bsl, nk, kb == 0, mi_lo, mi_hi, s_lo, s_hi, t);
       else          softmax_block<false>(acc, acc_o, bsl, nk, kb == 0, mi_lo, mi_hi, s_lo, s_hi, t);
 
-      // ===== MM1: O += P V.  Stock chains U_A{j0} | U_B{j1..j4} | U_C{j5..j7} (tail block nk<=32: U_A{j0} | U_B{j1..j3}), O = ((O + U_A) + U_B) + U_C.
+      // Compute O += P V.
+      //
+      // Stock chains U_A{j0} | U_B{j1..j4} | U_C{j5..j7} (tail block nk<=32: U_A{j0} |
+      // U_B{j1..j3}), O = ((O + U_A) + U_B) + U_C.
       // Batch 1 issues U_A and U_B into two register tiles (one wait), batch 2 issues U_C.
       const uint64_t dV = dV0 + soff16, dVs = dVs0 + soff16;
       constexpr uint64_t JG16 = (2 * V_LBO) >> 4;
       {
         float uA[6][4], uB[6][4];
-        uint32_t pa[5][8];                     // split A fragments of groups j0..j4: (P[j][0], P[j][2], P[j][1], P[j][3]) -> big[0..3], small[4..7]
+        uint32_t pa[5][8];  // Key groups 0..4 of P, split into tf32 high parts [0..3] and low parts [4..7].
 #pragma unroll
         for (int j = 0; j < 5; ++j) {
           split_tf32(acc[j][0], pa[j][0], pa[j][4]); split_tf32(acc[j][2], pa[j][1], pa[j][5]); split_tf32(acc[j][1], pa[j][2], pa[j][6]); split_tf32(acc[j][3], pa[j][3], pa[j][7]);
         }
         zero24(&uA[0][0]); zero24(&uB[0][0]);
         wg_fence();
-        wg_m64n48k8_rs(&uA[0][0], pa[0][4], pa[0][5], pa[0][6], pa[0][7], dV);                 // j0 pass 1
-        wg_m64n48k8_rs(&uB[0][0], pa[1][4], pa[1][5], pa[1][6], pa[1][7], dV + 1 * JG16);      // j1 pass 1
-        wg_m64n48k8_rs(&uA[0][0], pa[0][0], pa[0][1], pa[0][2], pa[0][3], dVs);                // j0 pass 2
-        wg_m64n48k8_rs(&uB[0][0], pa[1][0], pa[1][1], pa[1][2], pa[1][3], dVs + 1 * JG16);     // j1 pass 2
-        wg_m64n48k8_rs(&uA[0][0], pa[0][0], pa[0][1], pa[0][2], pa[0][3], dV);                 // j0 pass 3
-        wg_m64n48k8_rs(&uB[0][0], pa[1][0], pa[1][1], pa[1][2], pa[1][3], dV + 1 * JG16);      // j1 pass 3
+        wg_m64n48k8_rs(&uA[0][0], pa[0][4], pa[0][5], pa[0][6], pa[0][7], dV);
+        wg_m64n48k8_rs(&uB[0][0], pa[1][4], pa[1][5], pa[1][6], pa[1][7], dV + 1 * JG16);
+        wg_m64n48k8_rs(&uA[0][0], pa[0][0], pa[0][1], pa[0][2], pa[0][3], dVs);
+        wg_m64n48k8_rs(&uB[0][0], pa[1][0], pa[1][1], pa[1][2], pa[1][3], dVs + 1 * JG16);
+        wg_m64n48k8_rs(&uA[0][0], pa[0][0], pa[0][1], pa[0][2], pa[0][3], dV);
+        wg_m64n48k8_rs(&uB[0][0], pa[1][0], pa[1][1], pa[1][2], pa[1][3], dV + 1 * JG16);
 #pragma unroll
         for (int j = 2; j < 4; ++j) {
           wg_m64n48k8_rs(&uB[0][0], pa[j][4], pa[j][5], pa[j][6], pa[j][7], dV + j * JG16);
@@ -424,7 +433,7 @@ __global__ void __launch_bounds__(NT_ALL, 1) dit_attn_exact_kernel(Params p) {
         wg_commit(); wg_wait<0>(); fence_acc24(&uC[0][0]);
         add48(acc_o, uC);
       }
-          bar_arrive(BAR_EMPTY0 + s, NT_ALL);                     // this warp is done reading stage s
+          bar_arrive(BAR_EMPTY0 + s, NT_ALL);  // Release stage s to the producer.
     }
     {
       const float a_lo = __frcp_rn(s_lo == 0.f ? 1.f : s_lo), a_hi = __frcp_rn(s_hi == 0.f ? 1.f : s_hi);

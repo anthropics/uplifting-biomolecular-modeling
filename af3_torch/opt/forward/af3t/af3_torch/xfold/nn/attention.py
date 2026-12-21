@@ -8,6 +8,9 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# From xfold's xfold/nn/attention.py.
+# Modified by Anthropic PBC (first published 2026-09-17): with the OpenFold3
+# weights, column-wise attention transposes its pair bias.
 
 import einops
 import torch

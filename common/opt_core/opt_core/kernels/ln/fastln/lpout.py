@@ -1,23 +1,28 @@
-"""fastln, low-precision OUTPUT form — the carried ``fastln.fast_layer_norm_triton`` row LayerNorm (one program per BLOCK_M rows, the
-whole row in registers, two-pass statistics) with the arithmetic pinned to fp32 whatever the storage dtypes are, and the result stored in
-the OUTPUT dtype the caller names (bf16 by default for a bf16 input): the contract of a trunk's compiled ``fast_layernorm`` extension under
-bf16 autocast — bf16 activations in, fp32 gamma / beta, fp32 mean / variance / normalisation, bf16 out — which the carried module does not
-offer (it stores the input's dtype after statistics in the input's dtype, and the provider only admits it for fp32 rows).
+"""Row-wise LayerNorm with fp32 arithmetic and output in a caller-chosen dtype.
 
-    y = layer_norm_lp(x, (C,), weight, bias, eps, out_dtype=torch.bfloat16)      # x bf16 | fp16 | fp32 rows, weight / bias fp32 | bf16 | None
-
-Numerics class: tolerance (fp32 statistics as ATen's autocast path; sum order = Triton's tree reduction, not ATen's Welford; one final
-round-to-nearest-even into the output dtype).  Row offsets are int64.  House-written (this tree); the tiling rule is the carried module's.
+The kernel follows fastln.fast_layer_norm_triton, and the tiling rule is the fastln module's. Its
+reduction order differs from ATen's, so results are close to ATen's but not bit-identical.
 """
+
 import torch
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def _ln_rows_lp_kernel(X, W, B, Y, M, eps,
-                       N: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_M: tl.constexpr,
-                       HAS_W: tl.constexpr, HAS_B: tl.constexpr):
+def _ln_rows_lp_kernel(
+    X,
+    W,
+    B,
+    Y,
+    M,
+    eps,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_B: tl.constexpr,
+):
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_N)
@@ -57,14 +62,13 @@ OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 def layer_norm_lp(x, normalized_shape, weight=None, bias=None, eps=1e-5, out_dtype=None):
-    """F.layer_norm(x.float(), normalized_shape, weight.float(), bias.float(), eps).to(out_dtype) semantics over the last dim(s), in one
-    pass: fp32 statistics and affine, ``out_dtype`` store (default: x's dtype).  x contiguous rows (copied contiguous otherwise)."""
+    """Apply LayerNorm in fp32 and return the result in `out_dtype` (default: x's dtype)."""
     N = 1
     for s in normalized_shape:
         N *= int(s)
     out_dtype = x.dtype if out_dtype is None else out_dtype
     if out_dtype not in OUT_DTYPES:
-        raise ValueError("layer_norm_lp: out_dtype %s (served: bf16 | fp16 | fp32)" % out_dtype)
+        raise ValueError("layer_norm_lp: out_dtype %s not supported, expected bf16, fp16 or fp32" % out_dtype)
     xc = x.contiguous()
     M = xc.numel() // N
     y = torch.empty(xc.shape, dtype=out_dtype, device=xc.device)
@@ -72,6 +76,18 @@ def layer_norm_lp(x, normalized_shape, weight=None, bias=None, eps=1e-5, out_dty
     b = bias.contiguous() if bias is not None else xc
     BLOCK_N, BLOCK_M, nw = _cfg(N)
     grid = (triton.cdiv(M, BLOCK_M),)
-    _ln_rows_lp_kernel[grid](xc, w, b, y, M, float(eps), N=N, BLOCK_N=BLOCK_N, BLOCK_M=BLOCK_M,
-                             HAS_W=weight is not None, HAS_B=bias is not None, num_warps=nw)
+    _ln_rows_lp_kernel[grid](
+        xc,
+        w,
+        b,
+        y,
+        M,
+        float(eps),
+        N=N,
+        BLOCK_N=BLOCK_N,
+        BLOCK_M=BLOCK_M,
+        HAS_W=weight is not None,
+        HAS_B=bias is not None,
+        num_warps=nw,
+    )
     return y.view(x.shape)

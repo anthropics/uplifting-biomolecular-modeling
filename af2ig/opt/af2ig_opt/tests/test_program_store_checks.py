@@ -1,7 +1,5 @@
-"""L13's stored programs (af2ig_opt.programs.Store) are pickles to ``deserialize_and_load``: the sha256 line is checked BEFORE a byte is
-deserialized, a directory or file another account could have written is refused, every refusal is one by-name stderr line (what, why, the
-fix) followed by exactly the absent-file behaviour (traced, stored again), and what the store itself writes — under any umask — is never
-refused. jax is a stand-in here (the suite runs on a box without the stack)."""
+"""Tests that cached executables are checked for hash, owner and permissions before loading."""
+
 import hashlib
 import os
 import stat
@@ -20,7 +18,7 @@ class _Tree:
 
 
 class _Apply:
-    """``jit(f)`` as aot_compile uses it: ``.trace(*args).lower().compile()``."""
+    """Stub for a jitted function: `.trace(*args).lower().compile()`."""
 
     def trace(self, *args):
         return self
@@ -87,7 +85,12 @@ def test_stored_program_is_its_sha256_line_then_the_executable_and_loads(tmp_pat
 def test_program_without_a_matching_line_is_never_deserialized_and_is_rebuilt_once(tmp_path, capfd, damage):
     p = _stored(tmp_path)
     good = open(p, "rb").read()
-    blob = {"no_line": b"EXE:other", "wrong_line": b"sha256:" + b"0" * 64 + b"\nEXE:other", "truncated": good[:-3], "empty": b""}[damage]
+    blob = {
+        "no_line": b"EXE:other",
+        "wrong_line": b"sha256:" + b"0" * 64 + b"\nEXE:other",
+        "truncated": good[:-3],
+        "empty": b"",
+    }[damage]
     with open(p, "wb") as f:
         f.write(blob)
     capfd.readouterr()
@@ -96,9 +99,14 @@ def test_program_without_a_matching_line_is_never_deserialized_and_is_rebuilt_on
     err = capfd.readouterr().err
     c = s.census()
     assert SER_CALLS == [] and compiled == "compiled" and rec["source"] == "traced"
-    assert err.count("REFUSED cache file " + p) == 1 and "sha256" in err and "fix:" in err and "treated as absent" in err
+    assert (
+        err.count("REFUSED cache file " + p) == 1
+        and "sha256" in err
+        and "will be replaced" in err
+        and "Recompiling" in err
+    )
     assert (c["loaded"], c["traced"], c["stored"], c["load_failed"], c["events"]) == (0, 1, 1, 0, ["load_refused"])
-    s2 = _store(tmp_path)                                            # rebuilt once: the next process loads the rewritten file, silently
+    s2 = _store(tmp_path)
     assert s2.program(_Apply(), (1,), "sig", 8)[1]["source"] == "loaded" and s2.census()["events"] == []
     assert "REFUSED" not in capfd.readouterr().err
 
@@ -112,8 +120,8 @@ def test_group_or_other_writable_is_refused_with_the_fix_then_loads_after_it(tmp
     s = _store(tmp_path)
     assert s.program(_Apply(), (1,), "sig", 8)[1]["source"] == "traced" and SER_CALLS == []
     err = capfd.readouterr().err
-    assert f"REFUSED cache file {p}: {target} {q} is writable by group or other" in err and f"fix: chmod go-w {q}" in err
-    os.chmod(q, stat.S_IMODE(os.stat(q).st_mode) & ~0o022)           # the printed fix
+    assert f"REFUSED cache file {p}: {target} {q} is writable by group or other" in err and "chmod go-w" in err
+    os.chmod(q, stat.S_IMODE(os.stat(q).st_mode) & ~0o022)
     assert _store(tmp_path).program(_Apply(), (1,), "sig", 8)[1]["source"] == "loaded"
 
 
@@ -121,17 +129,20 @@ def test_foreign_owner_is_refused_for_a_user_and_accepted_for_uid_0(tmp_path, mo
     p = _stored(tmp_path)
     owner = os.stat(p).st_uid
     if owner != 0:
-        monkeypatch.setattr(os, "geteuid", lambda: owner + 1)        # this process is another (non-root) user
+        monkeypatch.setattr(os, "geteuid", lambda: owner + 1)  # Simulate running as another non-root user.
         assert _store(tmp_path).program(_Apply(), (1,), "sig", 8)[1]["source"] == "traced"
-        assert f"belongs to uid {owner}, not to this process (uid {owner + 1}) or root" in capfd.readouterr().err
-    monkeypatch.setattr(os, "geteuid", lambda: 0)                    # a container's root reading a bind-mounted host directory
+        assert f"belongs to uid {owner}, not to you (uid {owner + 1}) or root" in capfd.readouterr().err
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # Root may load files owned by other users.
     assert _store(tmp_path).program(_Apply(), (1,), "sig", 8)[1]["source"] == "loaded"
 
 
 @pytest.mark.parametrize("umask", (0o002, 0o000, 0o077))
 def test_what_the_store_writes_is_never_refused_whatever_the_umask(tmp_path, capfd, umask):
     os.umask(umask)
-    d, why = ccache.programs_dir({"state": "on", "source": "env", "root": str(tmp_path / "root"), "key": "k", "recipe": "default"}, str(tmp_path / "dflt"))
+    d, why = ccache.programs_dir(
+        {"state": "on", "source": "env", "root": str(tmp_path / "root"), "key": "k", "recipe": "default"},
+        str(tmp_path / "dflt"),
+    )
     assert why is None and os.stat(d).st_mode & 0o022 == 0
     code = tmp_path / "code"
     code.mkdir()

@@ -9,6 +9,9 @@
 # if received directly from Google. Use is subject to terms of use available at
 # https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md
 
+# Modified by Anthropic PBC (first published 2026-09-17): supports the OpenFold3
+# weights, keeps coordinates in float32, and adds sampling paths that are faster
+# or use less memory.
 
 import torch
 import torch.nn as nn

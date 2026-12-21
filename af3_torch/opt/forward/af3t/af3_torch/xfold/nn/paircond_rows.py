@@ -10,44 +10,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Row-chunked restatement of ``DiffusionHead._pair_conditioning`` — the ``big`` mode's lever ``paircond_chunk``
-(``af3_torch_opt/big.py``).
+#
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10):
+# the restated xfold code works on blocks of rows, to use less memory.
+"""Row-chunked restatement of `DiffusionHead._pair_conditioning` to reduce peak memory.
 
-``_pair_conditioning`` (``diffusion_head.py``) is the step-invariant pair conditioning of the diffusion sampler: the relative-position
-encoding of the token grid (``featurization.create_relative_encoding``: three int64 one-hots ``[N, N, 66 | 66 | 6]`` and their concat
-``[N, N, 139]``), ``use_conditioning * pair`` (an fp32 copy of the trunk's ``[N, N, 128]`` pair embedding), their fp32 concat ``[N, N, 267]``,
-its LayerNorm, the ``267 -> 128`` projection and two transitions (LayerNorm + a ``128 -> 512`` gated linear unit each). Whole, the statement
-holds of the order of 5 kB per token pair of transients at once (about 20 GB at 2,000 tokens, 47 GB at 3,000) — the statement that runs
-out of memory first as inputs grow. Every one of those operations is per token pair over the channel dimension, so the same statements
-evaluated for a block of ROWS ``[r0:r1, :, :]`` and written into one preallocated ``[N, N, 128]`` result give the same pair conditioning
-with the transients of ``rows x N`` pairs instead of ``N x N``:
-
-  * the relative encoding of a row block is ``create_relative_encoding`` with every LEFT (row) operand sliced to ``r0:r1`` — the same
-    integer arithmetic; its one-hots are written as ``(value == class)`` in the pair dtype directly (``one_hot(v)[..., c] == (v == c)``:
-    identical values, no int64 intermediates);
-  * ``use_conditioning * pair``: ``use_conditioning`` is the Python bool ``True`` on the sampler's path, and ``True * x`` is ``x`` — the
-    block is read in place instead of copied (``False`` keeps the multiply: zeros, as stock);
-  * LayerNorm / Linear / the transitions run on the block as they run on the whole (leading dims are batch dims to each of them).
-
-Class: tolerance — the per-pair arithmetic is unchanged, but a GEMM library may choose another tile or split for another leading size, so
-byte equality with the whole statement on a GPU is not claimed (on CPU fp32 the kit's tests hold the two to ``1e-5``; the relative encoding
-is integer-exact). ``rows >= N`` evaluates one block = the whole statement's own operations in the same order.
+All operations are per token pair, so blocks of rows are computed separately. Results are close to
+the unchunked version but may not be bitwise identical.
 """
 
 import torch
 
 
 def _one_hot_as(v: torch.Tensor, num_classes: int, dtype: torch.dtype) -> torch.Tensor:
-  """``torch.nn.functional.one_hot(v.to(int64), num_classes).to(dtype)`` without the int64 ``[..., num_classes]`` intermediate:
-  the same 0 / 1 values, written in ``dtype``."""
+  """Return a one-hot of `v` in `dtype` without an int64 intermediate."""
   cls = torch.arange(num_classes, device=v.device, dtype=v.dtype)
   return (v[..., None] == cls).to(dtype=dtype)
 
 
 def relative_encoding_rows(seq_features, r0: int, r1: int, max_relative_idx: int, max_relative_chain: int,
                            dtype: torch.dtype) -> torch.Tensor:
-  """``featurization.create_relative_encoding(seq_features, max_relative_idx, max_relative_chain)[r0:r1].to(dtype)`` — the same
-  statements (``featurization.py`` ``create_relative_encoding``) with every left operand sliced to rows ``r0:r1``: ``[r1 - r0, N, 139]``."""
+  """Return rows r0:r1 of `featurization.py` `create_relative_encoding`.
+
+  This is upstream's code with every left operand sliced to those rows. Shape [r1 - r0, N, 139].
+  """
   token_index = seq_features.token_index
   residue_index = seq_features.residue_index
   asym_id = seq_features.asym_id
@@ -61,14 +47,12 @@ def relative_encoding_rows(seq_features, r0: int, r1: int, max_relative_idx: int
   left_sym_id, right_sym_id = sym_id[r0:r1, None], sym_id[None, :]
 
   rel_feats = []
-  # relative positions: one-hot of the clipped residue distance along a chain
   offset = left_residue_index - right_residue_index
   clipped_offset = torch.clip(offset + max_relative_idx, min=0, max=2 * max_relative_idx)
   asym_id_same = left_asym_id == right_asym_id
   final_offset = torch.where(asym_id_same, clipped_offset, (2 * max_relative_idx + 1) * torch.ones_like(clipped_offset))
   rel_feats.append(_one_hot_as(final_offset, 2 * max_relative_idx + 2, dtype))
 
-  # relative token index: one-hot of the clipped token distance inside a residue
   token_offset = left_token_index - right_token_index
   clipped_token_offset = torch.clip(token_offset + max_relative_idx, min=0, max=2 * max_relative_idx)
   residue_same = (left_asym_id == right_asym_id) & (left_residue_index == right_residue_index)
@@ -76,11 +60,9 @@ def relative_encoding_rows(seq_features, r0: int, r1: int, max_relative_idx: int
                                    (2 * max_relative_idx + 1) * torch.ones_like(clipped_token_offset))
   rel_feats.append(_one_hot_as(final_token_offset, 2 * max_relative_idx + 2, dtype))
 
-  # same entity id
   entity_id_same = left_entity_id == right_entity_id
   rel_feats.append(entity_id_same.to(dtype=dtype)[..., None])
 
-  # relative chain id inside each symmetry class
   rel_sym_id = left_sym_id - right_sym_id
   clipped_rel_chain = torch.clip(rel_sym_id + max_relative_chain, min=0, max=2 * max_relative_chain)
   final_rel_chain = torch.where(entity_id_same, clipped_rel_chain,
@@ -91,9 +73,10 @@ def relative_encoding_rows(seq_features, r0: int, r1: int, max_relative_idx: int
 
 
 def pair_conditioning_rows(head, batch, embeddings, use_conditioning: bool, rows: int) -> torch.Tensor:
-  """``DiffusionHead._pair_conditioning(batch, embeddings, use_conditioning)`` evaluated per block of ``rows`` rows of the token grid
-  into one preallocated ``[N, N, C]`` result (``head``: the DiffusionHead — its ``pair_cond_initial_norm`` / ``pair_cond_initial_projection`` /
-  ``pair_transition_0`` / ``pair_transition_1``). The number of blocks evaluated is added to ``head._paircond_blocks`` (the lever's census)."""
+  """Evaluate `DiffusionHead._pair_conditioning(batch, embeddings, use_conditioning)` by row blocks.
+
+  Adds the number of blocks evaluated to `head._paircond_blocks`.
+  """
   pair = embeddings['pair']
   n = int(pair.shape[0])
   rows = max(1, int(rows))
@@ -101,7 +84,7 @@ def pair_conditioning_rows(head, batch, embeddings, use_conditioning: bool, rows
   blocks = 0
   for r0 in range(0, n, rows):
     r1 = min(r0 + rows, n)
-    if use_conditioning is True:                 # True * x == x: the block is read in place (no fp32 copy of it)
+    if use_conditioning is True:  # Skip the multiply to avoid copying the block.
       pair_embedding = pair[r0:r1]
     else:
       pair_embedding = use_conditioning * pair[r0:r1]
