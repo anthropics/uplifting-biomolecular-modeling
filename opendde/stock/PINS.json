@@ -43,7 +43,7 @@
  "python": "3.11",
  "python_requires": ">=3.11,<3.14 (pyproject.toml:10)",
  "pinned_stack": {
-  "tested_on": "one NVIDIA H100 80GB in a container from nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 (python 3.11, torch 2.7.1+cu126, triton 3.3.1, cuequivariance 0.10.0, CUDA 12.6); documentation only, nothing compares against it",
+  "tested_on": "NVIDIA H100 80GB",
   "build": "base image nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 + python 3.11 + apt build-essential ca-certificates curl git hmmer kalign libglib2.0-0 libgl1 libxrender1 pkg-config tzdata + uv 0.8.15 + `uv pip install --system --compile-bytecode --torch-backend cu126 \"opendde[gpu]==1.1.1\" \"pytest>=8\"` (upstream README \"Installation\" GPU-from-PyPI line, stock/src/README.md; base = upstream Dockerfile:1)",
   "python": "3.11.5",
   "torch": "2.7.1+cu126",
@@ -53,9 +53,7 @@
   "cuequivariance-ops-cu12": "0.10.0",
   "cuequivariance-ops-torch-cu12": "0.10.0",
   "cuda": "12.6",
-  "base_image_upstream": "nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 (Dockerfile:1, --torch-backend cu126 at Dockerfile:48)",
-  "opendde_install": "from the index (opendde==1.1.1); the installed opendde/ + runner/ files are the wheel's 117 bytes-for-bytes (stock/check_pins.py judges bytes, so this form and `pip install --no-deps stock/opendde-1.1.1-py3-none-any.whl` both pass)",
-  "absent": "torchvision, torchaudio, gemmi, matplotlib (dropped from upstream's dependencies at 1.1.x); ninja is not in the image on its own — the kit package requires it (opt/pyproject.toml dependencies: LAYERNORM_TYPE=fast_layernorm, the stock's precision base, builds fast_layer_norm_cuda_v2 with ninja + nvcc at first use)"
+  "base_image_upstream": "nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04 (Dockerfile:1, --torch-backend cu126 at Dockerfile:48)"
  },
  "pins": {
   "torch": "2.7.1",

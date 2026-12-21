@@ -1,15 +1,10 @@
-# Evo 2 optimization kit — the tested stack `img_a100` (NVIDIA A100-SXM4-80GB; variant 7b in the modes configs/a100.env names for that card —
-# fast and the 40b are refused by name there): requirements-img_full.lock WITHOUT Transformer Engine (the three
-# transformer* distributions absent; stock/PINS.json stacks.img_a100), every other line identical. `python -m pip freeze --all` of its interpreter,
-# Python 3.11.5 (/usr/local/bin/python, python-build-standalone 20230826) on Ubuntu 22.04 with the CUDA 12.8.1 devel base, less the interpreter's
-# bundled pip 23.2.1 and this kit (evo2/opt, installed editable on top: README.md 'Setup'). torch 2.7.1 is the CUDA 12.8 build of
-# download.pytorch.org (2.7.1+cu128; file and digest below), flash_attn 2.8.0.post2 upstream's published wheel for CUDA 12 / torch 2.7 / C++11 ABI /
-# CPython 3.11 (file and digest below), evo2 0.6.0 and vtx 1.1.0 the wheels in evo2/stock/. Nothing in this file builds. The GPU driver is the
-# host's and must run CUDA 12.8 (driver 570 or newer). environment/Dockerfile installs this file with --no-deps (`--build-arg STACK=img_a100`).
+# Pinned packages for the Evo 2 kit on A100 GPUs, without Transformer Engine.
+# Installed with pip --no-deps by environment/Dockerfile when built with `--build-arg STACK=img_a100`.
+# Needs a host driver that supports CUDA 12.8 (570 or newer).
 annotated-types==0.8.0
 anyio==4.14.2
 biopython==1.88
-certifi==2026.7.22
+certifi==2026.10.18
 click==8.4.2
 einops==0.8.1
 et_xmlfile==2.0.0
@@ -34,7 +29,7 @@ narwhals==2.25.0
 networkx==3.6.1
 ninja==1.13.0
 numpy==2.2.6
-nvidia-cublas-cu12==12.8.3.14
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cupti-cu12==12.8.57
 nvidia-cuda-nvrtc-cu12==12.8.61
 nvidia-cuda-runtime-cu12==12.8.57

@@ -1,4 +1,5 @@
-"""``python -m esmc_opt ...`` -> :func:`esmc_opt.cli.main`."""
+"""Entry point for `python -m esmc_opt`."""
+
 import sys
 
 from .cli import main

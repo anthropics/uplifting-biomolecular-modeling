@@ -54,18 +54,17 @@
   "nvidia_cuda_nvrtc": "13.0.88",
   "flash_attn": "2.7.4.post1",
   "transformer_engine": "2.15.0",
-  "nvidia_cublas": "13.6.1.10",
+  "nvidia_cublas": "13.10.0.20",
   "numpy": "2.5.2",
   "xformers": null
  },
  "stacks": {
   "accel": {
-   "role": "pinned stack (the one stack of this kit: every mode runs on it)",
-   "tested_on": "NVIDIA H100 80GB HBM3 (sm90), torch 2.11.0+cu130 / CUDA 13.0 / cuDNN 9.19.0, flash-attn 2.7.4.post1, transformer-engine 2.15.0 (a documentation line: nothing compares against it)",
-   "definition": "upstream's install line resolved on Python 3.12 (torch 2.11.0+cu130), xformers removed, plus upstream's own `accel` extra (flash-attn 2.7.4.post1, transformer-engine 2.15.0 with its cu13 and torch pieces, nvidia-cublas >= 13.6); route B runs bf16 + flash_attention_2 on a Transformer-Engine-backed encoder",
+   "role": "pinned stack",
+   "tested_on": "NVIDIA H100 80GB HBM3 (sm90), torch 2.11.0+cu130 / CUDA 13.0 / cuDNN 9.19.0, flash-attn 2.7.4.post1, transformer-engine 2.15.0",
    "flash_attn": "2.7.4.post1",
    "transformer_engine": "2.15.0",
-   "nvidia_cublas": "13.6.1.10",
+   "nvidia_cublas": "13.10.0.20",
    "numpy": "2.5.2",
    "flash_attn_wheel": {
     "file": "flash_attn-2.7.4.post1-cp312-cp312-linux_x86_64.whl",
@@ -95,6 +94,7 @@
     },
     "config.json": {
      "blob_oid": "9a49eacf4e65c39f74381f0f0d240e3b89ef43d7",
+     "sha256": "0d4c14b1e7192175b5ce8bb6c0eaa6b06c02645d49d6708c84fc3c765fe83a04",
      "size_bytes": 340
     },
     "images/contact_pal.png": {
@@ -119,6 +119,7 @@
     }
    },
    "weights_files": [
+    "config.json",
     "model.safetensors"
    ],
    "total_weights_bytes": 1332036392,
@@ -133,6 +134,7 @@
     },
     "config.json": {
      "blob_oid": "71c8241dc28a5fb636248267a0927c0242b264c1",
+     "sha256": "d7472be972ebd9f6d3afa659ca35a8080c8e4462813dd9801827329659ee9c43",
      "size_bytes": 341
     },
     "images/contact_pal.png": {
@@ -157,6 +159,7 @@
     }
    },
    "weights_files": [
+    "config.json",
     "model.safetensors"
    ],
    "total_weights_bytes": 2300205696,
@@ -171,6 +174,7 @@
     },
     "config.json": {
      "blob_oid": "19f5fb09e4f630fb5b748a497183c22a87ec5102",
+     "sha256": "c5566fab6a17fd674141331fe75de917b7904d99fb7a410d2b1593c21e576913",
      "size_bytes": 341
     },
     "images/contact_pal.png": {
@@ -203,6 +207,7 @@
     },
     "model.safetensors.index.json": {
      "blob_oid": "a780483ca93cf7e05c18a7d5bf25a9e56a7d98cf",
+     "sha256": "6846456e20e6ee2c37461f7bfc21d316d69bdaf165b925691afcb39e583244da",
      "size_bytes": 97349
     },
     "special_tokens_map.json": {
@@ -219,6 +224,8 @@
     }
    },
    "weights_files": [
+    "config.json",
+    "model.safetensors.index.json",
     "model-00001-of-00006.safetensors",
     "model-00002-of-00006.safetensors",
     "model-00003-of-00006.safetensors",
@@ -233,40 +240,8 @@
  },
  "weights_layout": {
   "root": "the HF cache under HF_HOME (upstream's own location: hub/models--biohub--ESMC-<SIZE>/snapshots/<commit>)",
-  "hf_home": "the directory HF_HOME names (README 'Variables'): the checkpoints resolve under <HF_HOME>/hub/models--<org>--<repo>/snapshots/<commit>/",
   "form": "HF cache: hf/hub/models--<org>--<repo>/snapshots/<commit>/ with refs/main = the commit; read with HF_HUB_OFFLINE=1",
   "manifest": "python -I stock/check_pins.py --weights <root> --variant <v> checks every pinned file under <root>/hf/hub/ against the digests above (HF_HOME = <root>/hf)"
- },
- "entry_point": {
-  "cli": null,
-  "route_B": "client = esm.models.esmc.ESMC.from_pretrained(<model name>, device=<device>) [esm/models/esmc/compatibility.py:154-168: bf16 off CPU, attn_implementation flash_attention_2 (use_flash_attn=True default) else sdpa]; protein_tensor = client.encode(ESMProtein(sequence=seq)); out = client.logits(protein_tensor, LogitsConfig(sequence=True, return_embeddings=True)) [:296-322: torch.no_grad + autocast(bfloat16), output_hidden_states=True] -> out.logits.sequence [1, L+2, 64], out.embeddings [1, L+2, d]; client.model = the package's EsmcForMaskedLM (where the levers attach)",
-  "route_B_raw_batched": "tokenizer(sequences, return_tensors='pt', padding=True); model(input_ids=\u2026, attention_mask=\u2026, output_hidden_states=True) under torch.inference_mode() [cookbook/snippets/esmc.py raw_forward] \u2014 the user's own padded batched form (the batched regime, --batch N)",
-  "route_A": "transformers fork: AutoModelForMaskedLM.from_pretrained(<repo>, device_map='auto') + AutoTokenizer; model(**inputs) under torch.inference_mode(); fp32 checkpoint dtype [upstream README] \u2014 documented, not an arm of this tree",
-  "route": "route_B (this tree's stock arm and every lever)",
-  "one_prediction": "one sequence through the one-protein call of route B (batch 1); batched and unbatched outputs are not bitwise-comparable by construction (padding changes the reduction composition)",
-  "script": "none: the kit ships no caller of its own \u2014 the user's own code makes the route B calls (README 'Run'); the kit engages inside ESMC.from_pretrained when ESMC_OPT=exact"
- },
- "library_defaults": {
-  "route_B": {
-   "from_pretrained": "model_name=ESMC_600M, device=None (cuda if available), use_flash_attn=True",
-   "dtype": "bfloat16 when the device is not CPU; logits() runs under torch.autocast(bfloat16)",
-   "attention": "flash_attention_2 when flash_attn imports, else the package's F.scaled_dot_product_attention path",
-   "encoder": "Transformer Engine modules when transformer_engine imports on CUDA (esm/models/esmc/model.py: use_te = on_cuda and TE_INSTALLED), else torch modules",
-   "LogitsConfig_defaults": {
-    "sequence": false,
-    "structure": false,
-    "secondary_structure": false,
-    "sasa": false,
-    "function": false,
-    "residue_annotations": false,
-    "return_embeddings": false,
-    "return_hidden_states": false,
-    "return_mean_embedding": false,
-    "return_mean_hidden_states": false,
-    "ith_hidden_layer": -1
-   }
-  },
-  "precision": "the package sets no numerics flag (PyTorch defaults)"
  },
  "configs": {
   "biohub/ESMC-300M": {
@@ -311,7 +286,6 @@
    "ESMC_KIT",
    "NVIDIA_TF32_OVERRIDE"
   ],
-  "home": "opt/esmc_opt/registry.py KIT_SWITCHES (the kits' switches, file:line each) + stack.PACKAGE_ENV (the package's own) + stack.PACKAGE_COMPOSED_ENV; must_be_absent below is locked to that union by the package's tests",
   "numerics_must_be_absent": [
    "NVIDIA_TF32_OVERRIDE"
   ]

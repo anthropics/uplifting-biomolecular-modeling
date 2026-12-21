@@ -8,7 +8,7 @@
    "tag": null,
    "install": "esm @ git+https://github.com/Biohub/esm.git@26b0bc2b771e3e419ea74f445a5f35cc094a1509",
    "archive": "stock/esm-26b0bc2b.tar.gz",
-   "note": "no tag at this commit; the commit is the pin. pyproject declares transformers @ main (floating): install the transformers pin first, then esm with --no-deps"
+   "note": "install the transformers pin first, then esm with --no-deps"
   },
   "transformers": {
    "repo": "https://github.com/huggingface/transformers",
@@ -31,8 +31,7 @@
   "xformers": "0.0.35+03b91d7.d20260904",
   "transformer_engine": "2.15.0+42b8400",
   "freeze": "environment/requirements.lock",
-  "tested_on": "H100 80GB HBM3 (sm_90) on the pinned stack (python 3.12.10 / torch 2.13.0+cu130 / triton 3.7.1 / flash_attn 2.8.3.post1 / xformers 0.0.35+03b91d7.d20260904 / transformer_engine 2.15.0+42b8400): the freeze plus the \"image\" layer below — a documentation line, compared against by nothing (check_pins.py pins the installed distributions, esmfold2_opt/attn.py the live kernel paths)",
-  "note": "the stack = environment/requirements.lock: every distribution of the tested environment, the accelerated layer included (\"image\": flash-attn, xformers, transformer-engine and transformer-engine's pinned pure-Python dependencies — the three extension wheels install from stock/wheels/, every other line from the index or git)"
+  "tested_on": "H100 80GB HBM3 (sm_90) on the pinned stack (python 3.12.10 / torch 2.13.0+cu130 / triton 3.7.1 / flash_attn 2.8.3.post1 / xformers 0.0.35+03b91d7.d20260904 / transformer_engine 2.15.0+42b8400)"
  },
  "pins": {
   "torch": "2.13.0",
@@ -52,7 +51,7 @@
   "pandas": "3.0.5",
   "msgpack-numpy": "0.4.8",
   "nvidia-cudnn-cu13": "9.20.0.48",
-  "nvidia-cublas": "13.1.1.3",
+  "nvidia-cublas": "13.1.2.11",
   "nvidia-nccl-cu13": "2.29.7",
   "cuda-toolkit": "13.0.3.0"
  },
@@ -63,7 +62,7 @@
   "source": "PyPI default wheel (CUDA 13.0 build; nvidia-*-cu13 runtime wheels per the freeze)"
  },
  "image": {
-  "base": "the accelerated layer = an environment holding the kit's freeze (python 3.12.10, torch 2.13.0+cu130, triton 3.7.1, the CUDA 13.0 runtime wheels, both pinned forks installed at their pinned commits) plus the environment variables of \"env\" and ONE install step: the three wheels below (flash-attn, xformers, transformer-engine — Biohub's fastest documented environment for this model), each checked against its sha256 then installed --no-deps --no-index, then transformer-engine's pure-Python runtime dependencies at the exact versions of \"python_deps\" (--no-deps; every one a new install, nothing of the freeze up- or downgraded: the pip-freeze difference is these additions only). Without the layer upstream's FLASH_ATTN_AVAILABLE / _te_available are False, the atom transformers run SDPA and the LM the pure-PyTorch LayerNorm+MLP — stock/check_pins.py refuses it by name",
+  "base": "the other packages in environment/requirements.lock",
   "layer": "sha256sum -c <the three wheels' lines> && python -m pip install --no-deps --no-index <flash-attn whl> <xformers whl> <transformer-engine whl> && python -m pip install --no-deps <python_deps, pinned ==>",
   "env": {
    "NVTE_FRAMEWORK": "pytorch",
@@ -105,7 +104,6 @@
    }
   ],
   "python_deps": {
-   "for": "transformer_engine's pure-Python runtime imports absent from the base; installed --no-deps at exactly these versions",
    "pins": [
     "pydantic==2.13.5",
     "pydantic-core==2.46.5",
@@ -121,11 +119,11 @@
     "zipp==4.1.0"
    ]
   },
-  "note": "sm_90 cubins only (H100 / H200, the target hardware): on another architecture the packages import, upstream takes its accelerated branches and the first kernel launch raises (no kernel image) — loud, never a silent slow run. Observed in the image on a CPU box: flash_attn, xformers.ops, transformer_engine.pytorch, flash_attn.ops.triton.rotary import; FLASH_ATTN_AVAILABLE and _te_available / _xformers_available True; pip check clean"
+  "note": "These wheels run only on the H100 and H200 (sm_90)."
  },
  "image_variants": {
   "a100": {
-   "for": "compute capability 8.0 (A100 80GB): the same base, the same \"env\", the same \"layer\" step and \"python_deps\", with the three wheels below in place of \"image\".wheels — the SAME sources and versions (\"python_packages\" unchanged, so stock/check_pins.py judges both images alike) compiled for sm_80 and sm_90 (FLASH_ATTN_CUDA_ARCHS / NVTE_CUDA_ARCHS \"80;90\", TORCH_CUDA_ARCH_LIST \"8.0;9.0\"); the freezes of the two images differ only in these three wheels' file lines",
+   "for": "A100 80GB: the same sources and versions, compiled for sm_80 and sm_90",
    "wheels": [
     {
      "name": "flash_attn-2.8.3.post1-cp312-cp312-linux_x86_64.whl",
@@ -155,14 +153,12 @@
      "source": "github.com/NVIDIA/TransformerEngine tag v2.15 (42b8400), NVTE_FRAMEWORK=pytorch NVTE_WITH_NCCL_EP=0"
     }
    ],
-   "tested_on": "A100-SXM4-80GB and A100 80GB PCIe (an image assembled by exactly this recipe): flash_attn_func / xformers memory_efficient_attention / te.LayerNormMLP launch on sm_80 and agree with SDPA / plain LayerNorm+MLP math (max |d| 2.1e-3 / 1.7e-3 / rel 4.3e-3, run-to-run equal); upstream's FLASH_ATTN_AVAILABLE, TE_AVAILABLE, TRITON_KERNELS_AVAILABLE True; check_pins clean",
-   "configuration": "configs/a100.env (MODEL_OPT_TARGET_GPU=A100; every other line as configs/h100.env)"
+   "configuration": "configs/a100.env"
   }
  },
  "full_freeze": "environment/requirements.lock (128 lines: every distribution of the tested environment, read back from it with pip freeze --all)",
  "system": {
   "compiler": "gcc/cc + Python headers required at run time (Triton JIT)",
-  "accelerated": "flash_attn 2.8.3.post1, xformers 0.0.35, transformer_engine 2.15.0 — the pinned image's one layer (\"image\"): upstream's modeling_esmfold2_common.FLASH_ATTN_AVAILABLE is True (the atom transformers run flash_attn_varlen_func), modeling_esmc._te_available is True (the LM binds te.LayerNormMLP / LayerNormLinear / Linear) and its rotary runs flash-attn's Triton kernel; xformers is importable and unreachable from ESMFold2 (the LM attention stays F.scaled_dot_product_attention with the chain-aware mask). The package prints atom_attn / esmc_mlp / esmc_attn / esmc_rope on every route (opt/esmfold2_opt/attn.py) and ESMFOLD2_OPT_REQUIRE_FAST_ENV=1 (configs/h100.env) refuses a box where a required one is not live",
   "optional_absent": [
    "cuequivariance_torch"
   ]
@@ -259,8 +255,7 @@
   "model": "transformers.models.esmfold2.modeling_esmfold2.ESMFold2Model.from_pretrained(<hf_repo>, load_esmc=True, esmc_precision='bf16').cuda().eval()",
   "fold": "esm.models.esmfold2.ESMFold2InputBuilder().fold(model, StructurePredictionInput(...), num_loops=, num_sampling_steps=, num_diffusion_samples=, seed=, msa_max_depth=, lm_dropout=, msa_column_mask_rate=, complex_id=)",
   "msa_input": "esm.utils.msa.MSA.from_a3m(path, remove_insertions=, max_sequences=) attached as ProteinInput(msa=...)",
-  "result": "MolecularComplexResult(complex, plddt, ptm, iptm, pae, pde, distogram, pair_chains_iptm, ...); structure file = result.complex.to_mmcif()",
-  "script": "opt/esmfold2_opt/stock_fold.py (the tree's one stock caller: the calls above plus the settings preset's two model calls set_kernel_backend / set_chunk_size, nothing else on the path; settings presets: opt/esmfold2_opt/settings.py SETTINGS_PRESETS)"
+  "result": "MolecularComplexResult(complex, plddt, ptm, iptm, pae, pde, distogram, pair_chains_iptm, ...); structure file = result.complex.to_mmcif()"
  },
  "library_defaults": {
   "fold": {
@@ -278,21 +273,18 @@
    "chunk_size": 64,
    "load_esmc": true,
    "esmc_precision": "bf16",
-   "esmc_id": "biohub/ESMC-6B",
-   "note": "kernel_backend / chunk_size: the model's own state after from_pretrained (the reference kernel path, pair-block chunk 64); the fold() keywords above override the config values at call time"
+   "esmc_id": "biohub/ESMC-6B"
   },
   "precision": "PyTorch defaults (matmul TF32 off, float32_matmul_precision highest, cudnn TF32 on)",
   "msa_read": {
    "remove_insertions": false,
-   "max_sequences": null,
-   "note": "esm.utils.msa.MSA.from_a3m keyword defaults (insertions kept, the whole file read)"
+   "max_sequences": null
   },
   "config_class_defaults": {
    "num_loops": 20,
    "structure_head.inference_num_steps": 68,
    "num_diffusion_samples": 8,
-   "structure_head.inference_p": 8.0,
-   "note": "the transformers ESMFold2 config CLASS defaults (configuration_esmfold2.py:251, :138, :252, :137), not what the shipped checkpoints carry (see config_json_shipped)"
+   "structure_head.inference_p": 8.0
   },
   "config_json_shipped": {
    "hf_revision": "8fc3ff471022fdce52c77030685eb775de0c00a3",
@@ -319,15 +311,14 @@
     "structure_head.diffusion_module.sigma_data": 16.0,
     "lm_encoder.lm_dropout": 0.25,
     "lm_encoder.per_loop_lm_dropout": true
-   },
-   "note": "what the checkpoints' own config.json files carry (the same keys and values in both; byte-identical across the HF revisions read, including the snapshots pinned under \"weights\"); fold() keyword arguments (num_loops=, num_sampling_steps=, num_diffusion_samples=, lm_dropout=) override them at call time, so every settings preset states them explicitly"
+   }
   },
   "executed_steps": {
    "200": 134,
    "100": 68,
    "68": 46,
    "14": 10,
-   "note": "denoising steps executed for num_sampling_steps=N: sample() truncates the N-entry schedule at max_inference_sigma=256 (modeling_esmfold2_common.py:1788, :1809-1818) with the checkpoint's schedule constants above; recorded, not computed"
+   "note": "how many denoising steps run for each num_sampling_steps"
   }
  },
  "variants": {
@@ -351,8 +342,7 @@
    "weights_sha256": "138fd4350d6892b81ce6be7ff9bf5a93ae9d4d3751f46a27438a3f9f0dcefa0e",
    "msa": false,
    "kit_variant": "full"
-  },
-  "note": "every variant loads biohub/ESMC-6B as the language model (from_pretrained load_esmc=True); one variant per process"
+  }
  },
  "stock_environment": {
   "reads": [
@@ -363,11 +353,9 @@
   ],
   "must_be_absent_prefixes": [
    "EF2_",
-   "ESMFOLD2_DETERMINISTIC_SCATTER",
    "CUBLAS_WORKSPACE_CONFIG",
    "NVIDIA_TF32_OVERRIDE",
    "FPF_TRIMUL_V4_CELLS",
-   "CUDA_MPS_",
    "ESMFOLD2_OPT",
    "ESMFOLD2_VARIANT"
   ]

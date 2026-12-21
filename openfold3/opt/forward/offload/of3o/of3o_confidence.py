@@ -1,7 +1,7 @@
 # Copyright 2026 AlQuraishi Laboratory (original OpenFold3 0.4.1 statements, Apache-2.0)
-# OF3 adapter / row-chunked re-implementation: OF3-OFFLOAD add-on helper, 2026.
+# OF3 adapter / row-chunked re-implementation: OF3-OFFLOAD add-on, 2026.
 # The pTM-family row-block contraction is delegated to BLOCKREDUCE v0
-# (of3o_blockreduce.py, beside this module) -- imported, not copied.
+# (of3o_blockreduce.py, beside this module).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,120 +14,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-of3o_confidence.py (v0.2) -- row-chunked, drop-in re-implementation of OpenFold3
-0.4.1 inference confidence scoring, built as an OF3 adapter on the shared
-BLOCKREDUCE v0 primitive (``of3o_blockreduce.RowBlockReducer``).
+#
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-12): computes
+# OpenFold3's confidence scores in blocks of rows, to save memory.
+"""Memory-efficient OpenFold3 confidence scores.
 
-Mirrors ``openfold3.core.metrics.aggregate_confidence_ranking.get_confidence_scores``
-(and everything it calls on the inference path) while never materialising more
-than O(rows * N * bins) pair-logit temporaries on the compute device, nor the
-[S, N_atom, N_atom(,3)] tensors of stock ``get_token_frame_atoms`` /
-``compute_has_clash``.
+This is a row-chunked, drop-in re-implementation of OpenFold3 0.4.1 inference confidence scoring. It
+follows openfold3.core.metrics.aggregate_confidence_ranking.get_confidence_scores and returns the
+same keys, dtypes and shapes, but never builds the [S, N_atom, N_atom] tensors of upstream
+get_token_frame_atoms. TM scores use of3o_blockreduce.RowBlockReducer with OF3's verbatim
+compute_ptm tail, or a fallback implementation.
 
-Entry point
------------
-    get_confidence_scores_chunked(batch, outputs, config, compute_per_sample=False,
-        rows=256, logits_device=None, *, frame_rows=128, clash_rows=4096,
-        pair_output_device=None, tm_backend="auto", tm_finish="rowsum",
-        gpde_mode="exact", samples_per_pass=None)
+With gpde_mode="stream", gPDE sums in a different order from upstream. Logits are assumed to be fp32.
 
-Returns a dict with exactly stock's keys / dtypes / shapes (plddt, pde,
-[pde_probs], gpde, [contact_probs], pae, [pae_probs], iptm, ptm, disorder,
-has_clash, sample_ranking_score, chain_pair_iptm, bespoke_iptm, chain_ptm), all
-tensors on ``logits_device`` (default ``outputs["plddt_logits"].device``), i.e.
-where stock would have put them with device-resident logits.  pae / pde /
-distogram logits may live anywhere (e.g. pinned CPU); each row block
-``[..., i0:i1, :, :]`` is moved to ``logits_device`` inside ONE merged pass.
+Most outputs match upstream bitwise, which relies on the assumption below. It was checked
+bit-for-bit on the CPU kernels at rows in {7,33,64,200}, and is expected to hold for the standard
+CUDA kernels at b=64, M<32768, where b is the number of bins.
 
-DIVISION OF LABOUR
-------------------
-BLOCKREDUCE v0 (of3o_blockreduce; imported):
-    ChainIndex (contiguous chain remap, masks), RowBlockReducer: enumeration of
-    the TM contexts FULL / CHAIN a / PAIR (a,b), per-row-block contraction
-    T_d[i, cols(d)] = sum_b softmax(pae_logits[i,j,:])_b * w_d[b], exact
-    gather of each context's [N_d, N_d] matrix (multi-rank capable) and the
-    finalize() driver; both finishing regimes ("rowsum": per-row partial sums,
-    O(N * n_ctx) state; "exact": gathered [N_d, N_d] matrices).
-This file (OF3-OFFLOAD):
-    * _OF3RowBlockReducer(RowBlockReducer): injects OF3-exact bin weights
-      (OF3 computes d0 with fp32 tensor ops; BLOCKREDUCE uses Python doubles ->
-      1-ulp different weights for most N_d) and overrides the two finishing
-      hooks with OF3's verbatim compute_ptm tail
-      (sum(-1)/num_tokens ; masked pair-sum / count.clamp_min(eps) ;
-       masked_fill(~has_frame, 0).max(-1)).
-    * everything that is an OF3 statement rather than a contraction: pLDDT,
-      PAE / PDE expectations (OF3: sum(p*centers); BLOCKREDUCE's p@centers is
-      not bitwise-equal and is not used for outputs), distogram contact
-      probabilities, gPDE, has_frame (row-chunked get_token_frame_atoms),
-      has_clash (row-chunked cdist), disorder (stock, CPU/biotite),
-      chain_has_frame / chain_is_ligand / bespoke_iptm bookkeeping (OF3 rules
-      differ from the reference adapter's), sample_ranking_score, OF3 key naming, and the
-      batch / per-sample iteration wrapper.
-    * a native fallback for the TM family (_TMSet; same numerics) used when
-      BLOCKREDUCE is not importable or token_mask contains zeros (BLOCKREDUCE's
-      FULL context has no token mask).
-
-EXACTNESS NOTES
----------------
-Notation: S samples, N tokens, b bins, block = rows i0:i1 of dim -3.
-(E1) Bitwise-equal to stock by construction (identical torch statements on row
-     sub-blocks; every reduction is per output element with unchanged extent):
-       plddt; pde, pae (softmax over b + 64-term expectation per (i,j));
-       pde_probs / pae_probs / contact_probs; ptm, iptm, chain_ptm[c],
-       chain_pair_iptm[(a,b)] (per-row T sums; full tm_i vector re-assembled,
-       same masked_fill + max); bespoke_iptm; disorder (stock fn); has_frame
-       (distance rows + per-row topk; tie-break among exactly equal distances is
-       a deterministic function of row content on CPU, assumed per-slice on
-       CUDA); sample_ranking_score;
-       gpde with gpde_mode="exact" (DEFAULT): the stock statement
-         sum(contact*pde, dim=[-2,-1]) / (sum(contact, dim=[-2,-1]) + eps)
-       is applied to the re-assembled full [S,N,N] pde and [Sd,N,N] contact
-       matrices, i.e. on tensors of stock's shape -> stock's reduction order.
-       Cost: contact matrix Sd*N^2*4 B + transient product S*N^2*4 B.
-     Assumption: ATen softmax(dim=-1) / sum(dim=-1) / topk(dim=-1) give per-row
-     results independent of the number of leading rows (true for CPU kernels --
-     checked bit-for-bit on the CPU kernels at rows in {7,33,64,200} --
-     and for the standard CUDA kernels at b=64, M<32768; confirm once on GPU).
-     BLOCKREDUCE applies softmax to the whole row block and then selects the
-     context columns, stock selects then softmaxes: same per-(i,j) op.
-(E2) gpde_mode="stream": O(rows*N) memory; the two stock torch.sum(dim=[-2,-1])
-     statements are applied per row block and the [S] partials accumulated
-     sequentially in fp32 (num = num + part_k) -> reduction order differs from
-     stock; observed |diff| <= 4e-6 abs (2e-7 rel).  Nothing consumes gpde.
-(E3) has_clash: integer clash counting is exact for identical distances, but
-     per-block torch.cdist (mm-based Euclidean path, as stock) may round
-     differently from full-matrix cdist; the 0/1 output can differ only if an
-     inter-chain atom pair sits within float rounding of 1.1 A AND the count is
-     exactly at the >100 / >50% boundary.  clash_rows=None -> stock function.
-(E4) tm_finish: OF3's stock post-contraction statements are per-row reductions
-     (ptm_ij.sum(-1) / n ; masked row sum / count ; max over rows), so BOTH
-     BLOCKREDUCE regimes reproduce them bitwise here: "rowsum" (DEFAULT; per-row
-     sums taken block-wise with the same per-row torch.sum, divided by the same
-     fp32 count, max over framed rows; O(N * n_ctx) state) and "exact" (gathered
-     [N_d, N_d] matrices + the OF3 finishing overrides; ~20 N^2 B per in-flight
-     sample).  (For the reference adapter, whose single-device statements reduce whole
-     matrices, "rowsum" is TIER-2 -- not so for OF3.)  Checked bit-for-bit for
-     both regimes by the CPU test.
-(E5) fp32 logits assumed (BLOCKREDUCE casts logits to fp32; stock would compute
-     in the logits dtype).
-
-MEMORY MODEL (compute device, fp32, per batch element; S' = samples_per_pass)
-------------------------------------------------------------------------------
-  merged row pass, per block:  ~ (3*S' + 2*Sd) * rows * N * b * 4 B
-      (pae block + softmax + p*w product for the FULL context, pde block +
-       softmax, distogram block + softmax; CHAIN/PAIR contexts are subsets)
-  BLOCKREDUCE state:           tm_finish="rowsum" (default): O(N * (C + n_ctx))
-      floats per in-flight sample (negligible).  tm_finish="exact": ~5 N^2 * 4 B
-      per in-flight sample (T pieces ~3 N^2 + internal fp32 pde/contact rows
-      2 N^2) = S' * 20 N^2 B, plus one transient [N_d, N_d] gather (<= 4 N^2 B).
-      tm_backend="native": O(S' * N * n_ctx).
-  frame mask:                  ~ 4 * S * frame_rows * N_atom * 3 * 4 B
-  has_clash:                   ~ 3 * clash_rows * n_atoms(chain_j) * 4 B
-  outputs:                     pae + pde = 2 * S * N^2 * 4 B on pair_output_device
-                               (+ contact Sd*N^2*4 B and transient S*N^2*4 B for
-                                gpde_mode="exact")
-  The stock scorer materialises >= 3*S*N^2*b*4 B + S*N_atom^2*16 B instead.
+ATen softmax(dim=-1) / sum(dim=-1) / topk(dim=-1) give per-row results independent of the number of
+leading rows.
 """
 
 from __future__ import annotations
@@ -138,6 +43,8 @@ from functools import partial
 
 import torch
 
+from opt_core.clashes import without_tf32
+
 from openfold3.core.metrics.confidence import get_bin_centers, probs_to_expected_error
 from openfold3.core.metrics.rasa import compute_disorder
 from openfold3.core.metrics.sample_ranking import compute_has_clash
@@ -147,19 +54,18 @@ from openfold3.core.utils.atomize_utils import (
 )
 from openfold3.core.utils.tensor_utils import dict_multimap, tensor_tree_map
 
-try:  # BLOCKREDUCE v0: of3o_blockreduce.py beside this module (the hook directory on PYTHONPATH)
+try:  # Optional. Without it, `tm_backend="auto"` uses the native backend.
     from of3o_blockreduce import CHAIN as _BR_CHAIN
     from of3o_blockreduce import FULL as _BR_FULL
     from of3o_blockreduce import PAIR as _BR_PAIR
     from of3o_blockreduce import ChainIndex, RowBlockReducer
 
     HAVE_BLOCKREDUCE = True
-except ImportError:  # pragma: no cover - exercised when of3o_blockreduce is absent
+except ImportError:  # pragma: no cover
     HAVE_BLOCKREDUCE = False
     RowBlockReducer = object  # type: ignore[assignment,misc]
 
-# FAIL-CLOSED CARRY (this tree's port): the TM backend as run per element and every native fallback, read by the package through
-# of3_offload.census() -> the exit tally (`offload.conf_census` of the run record); a `big` row with native_fallback_elements > 0 is PARTIAL.
+# Counters for TM backend use and native fallbacks.
 CENSUS = {"backend_runs": {}, "native_fallback_elements": 0, "auto_resolved": {}, "have_blockreduce": HAVE_BLOCKREDUCE}
 
 logger = logging.getLogger(__name__)
@@ -173,9 +79,6 @@ __all__ = [
 __version__ = "0.2"
 
 
-# =============================================================================
-# helpers
-# =============================================================================
 def _row_blocks(n: int, rows: int):
     rows = max(1, int(rows))
     for i0 in range(0, n, rows):
@@ -189,7 +92,7 @@ def _to_dev(t: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 
 def _of3_tm_preamble(n_d: int, device, dtype, bin_min, bin_max, no_bins):
-    """OF3 compute_ptm preamble, verbatim, for a context of size n_d = mask_i.sum()."""
+    """Compute the token count and bin weights (OF3 compute_ptm preamble, verbatim)."""
     num_tokens_considered = torch.tensor(n_d, device=device).clamp_min(1).to(dtype)
     clipped = torch.maximum(
         num_tokens_considered, torch.tensor(19.0, device=device, dtype=dtype)
@@ -201,17 +104,14 @@ def _of3_tm_preamble(n_d: int, device, dtype, bin_min, bin_max, no_bins):
 
 
 def _of3_finish_ptm(tm_num_rows: torch.Tensor, num_tokens_considered, has_frame):
-    """OF3 compute_ptm tail (interface=False): rows = ptm_ij.sum(-1) already."""
+    """Apply the OF3 compute_ptm tail (interface=False) to per-row sums of ptm_ij."""
     tm_i = tm_num_rows / num_tokens_considered
     tm_i = tm_i.masked_fill(~has_frame, 0.0)
     return tm_i.max(dim=-1).values
 
 
-# =============================================================================
-# native TM-family fallback (used when BLOCKREDUCE is absent / token_mask has 0s)
-# =============================================================================
 class _TMSet:
-    """One stock `compute_ptm` invocation (set D = mask_i) evaluated block-wise."""
+    """Evaluate one upstream compute_ptm call over mask_i, row block by row block."""
 
     def __init__(self, mask_i, asym_id, has_frame, device, dtype, bin_min, bin_max,
                  no_bins, want_ptm, want_iptm):
@@ -233,8 +133,8 @@ class _TMSet:
         if n_sel == 0:
             return
         sel = self.mask[i0:i1]
-        logits = blk[:, sel, ...]  # stock: logits[:, mask_i, ...]  (rows p0:p1)
-        logits = logits[..., self.mask, :]  # stock: logits[..., mask_i, :]
+        logits = blk[:, sel, ...]
+        logits = logits[..., self.mask, :]
         probs = torch.softmax(logits, dim=-1)
         del logits
         ptm_ij = torch.sum(probs * self.bin_weight, dim=-1)
@@ -264,7 +164,7 @@ class _TMSet:
 
 
 class _NativeTM:
-    """TM family for a group of samples via _TMSet (all contexts, one row pass)."""
+    """Compute TM scores for a group of samples without of3o_blockreduce."""
 
     def __init__(self, batch, has_frame, device, dtype, bin_kw, want_pair, want_chain):
         mk = dict(device=device, dtype=dtype, **bin_kw)
@@ -308,23 +208,19 @@ class _NativeTM:
         return out
 
 
-# =============================================================================
-# BLOCKREDUCE-backed TM family (default)
-# =============================================================================
 class _OF3RowBlockReducer(RowBlockReducer):  # type: ignore[misc]
-    """BLOCKREDUCE RowBlockReducer with (i) OF3-exact per-context bin weights and
-    (ii) OF3's verbatim compute_ptm finishing statements."""
+    """RowBlockReducer using OF3's bin weights and OF3's verbatim compute_ptm finishing statements."""
 
     def __init__(self, chains, r0, r1, device, *, of3_bin_kw, dtype=torch.float32, **kw):
         b = (of3_bin_kw["bin_min"], of3_bin_kw["bin_max"], of3_bin_kw["no_bins"])
         super().__init__(chains, r0, r1, device, pae_bins=b, pde_bins=b, **kw)
         self._ntc = {}
-        for k, ctx in enumerate(self.ctxs):  # replace the reference adapter's w_d by OF3's
+        for k, ctx in enumerate(self.ctxs):  # Use OF3's fp32 bin weights so results match upstream bitwise.
             ntc, w = _of3_tm_preamble(ctx.N_d, self.device, dtype, *b)
             ctx.w = w
             self._ntc[ctx.N_d] = ntc
 
-    # T: [1, N_d, N_d] == stock ptm_ij for this context; has_frame: [N_d] bool
+    # T corresponds to upstream's ptm_ij and has shape [1, N_d, N_d]. has_frame is a [N_d] bool mask.
     def _finish_ptm_T(self, T, has_frame):
         num_tokens_considered = self._ntc[T.shape[-1]]
         return _of3_finish_ptm(T.sum(dim=-1), num_tokens_considered, has_frame)
@@ -338,7 +234,7 @@ class _OF3RowBlockReducer(RowBlockReducer):  # type: ignore[misc]
 
 
 class _BlockreduceTM:
-    """TM family for a group of samples: one _OF3RowBlockReducer per sample."""
+    """Compute TM scores for a group of samples, one reducer per sample."""
 
     def __init__(self, batch, has_frame, device, dtype, bin_kw, finish, eps, sample_ids):
         asym_id = _to_dev(batch["asym_id"], device)
@@ -372,9 +268,7 @@ class _BlockreduceTM:
         return out
 
 
-# =============================================================================
-# OF3 bespoke-ipTM bookkeeping (verbatim tail of stock compute_chain_pair_iptm)
-# =============================================================================
+# Bespoke ipTM from chain-pair ipTM (verbatim tail of upstream's compute_chain_pair_iptm).
 def _bespoke_from_chain_pair(batch, chain_pair_iptm, unique_chains, has_frame, device):
     token_mask = _to_dev(batch["token_mask"], device).bool()
     asym_id = _to_dev(batch["asym_id"], device).long()
@@ -441,9 +335,7 @@ def _bespoke_from_chain_pair(batch, chain_pair_iptm, unique_chains, has_frame, d
     return {"chain_pair_iptm": chain_pair_iptm_map, "bespoke_iptm": bespoke_iptm_map}
 
 
-# =============================================================================
-# the merged row pass: pde, pae, contact / gpde, TM family
-# =============================================================================
+# Stream logit rows to compute pde, pae, contact probabilities, gPDE and TM scores.
 def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_frame,
                   tm_backend, tm_finish, gpde_mode, samples_per_pass, want_tm=True):
     pae_logits = outputs.get("pae_logits") if want_tm else None
@@ -460,7 +352,7 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
     eps_gpde = dg.get("eps", 1e-8)
     want_contact_full = gpde_mode == "exact" or dg.get("return_contact_probs", False)
 
-    # stock compute_global_predicted_distance_error bin bookkeeping
+    # Bin bookkeeping from upstream compute_global_predicted_distance_error.
     distogram_bin_ends = torch.linspace(dg["bin_min"], dg["bin_max"], dg["no_bins"] + 1,
                                         device=device)[1:]
     distogram_bins_8A = distogram_bin_ends <= 8.0
@@ -485,17 +377,17 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
                                want_pair=bool(cc.sample_ranking.chain_pair_iptm.enabled),
                                want_chain=bool(cc.sample_ranking.chain_ptm.enabled))
         for i0, i1 in _row_blocks(n, rows):
-            # --- distogram contact rows (stock statements) ------------------------
+            # Block of distogram contact rows (upstream's code).
             dblk = _to_dev(dist_logits[..., i0:i1, :, :], device)
             probs = torch.softmax(dblk, dim=-1)
-            contact_probs = torch.sum(probs[..., distogram_bins_8A], dim=-1)  # [Sd?, r, N]
+            contact_probs = torch.sum(probs[..., distogram_bins_8A], dim=-1)  # [..., r, N]
             del dblk, probs
             if gi == 0 and want_contact_full:
                 if contact_full is None:
                     contact_full = torch.empty((*contact_probs.shape[:-2], n, n),
                                                dtype=contact_probs.dtype, device=device)
                 contact_full[..., i0:i1, :] = contact_probs
-            # --- PDE rows (stock statements) --------------------------------------
+            # PDE rows (upstream's code).
             pblk = _to_dev(pde_l[sl, i0:i1], device)
             p = torch.softmax(pblk, dim=-1)
             e = probs_to_expected_error(p, **cc.pde)  # [S', r, N]
@@ -508,16 +400,16 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
                                             device=pair_output_device)
                 pde_probs[sl, i0:i1] = p
             del p
-            if gpde_mode == "stream":  # (E2) per-block partials of the two stock sums
-                part_num = torch.sum(contact_probs * e, dim=[-2, -1])  # [S']
-                part_den = torch.sum(contact_probs, dim=[-2, -1])  # contact lead shape
+            if gpde_mode == "stream":  # Per-block partial sums, so reduction order differs from upstream.
+                part_num = torch.sum(contact_probs * e, dim=[-2, -1])
+                part_den = torch.sum(contact_probs, dim=[-2, -1])
                 if gp_num is None:
                     gp_num = torch.zeros((S,), dtype=part_num.dtype, device=device)
-                gp_num[sl] += part_num  # sequential fp32 accumulation, row order
-                if gi == 0:  # denominator is sample independent
+                gp_num[sl] += part_num
+                if gi == 0:  # The denominator is sample independent.
                     gp_den = part_den if gp_den is None else gp_den + part_den
             del e
-            # --- PAE rows (stock statements) + TM family ---------------------------
+            # PAE rows (upstream's code) and TM scores.
             if pae_l is not None:
                 ablk = _to_dev(pae_l[sl, i0:i1], device)  # [S', r, N, b]
                 pae_p = torch.softmax(ablk, dim=-1)
@@ -541,8 +433,7 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
            "pae_probs": pae_probs, "contact_full": contact_full}
     if pae is not None:
         out["pae"] = pae.reshape(*lead, n, n)
-    # --- gPDE ------------------------------------------------------------------
-    if gpde_mode == "exact":  # stock statement on stock-shaped full matrices (E1)
+    if gpde_mode == "exact":  # Repeat upstream's code on full matrices of upstream's shapes.
         pde_dev = _to_dev(out["pde"], device)
         out["gpde"] = torch.sum(contact_full * pde_dev, dim=[-2, -1]) / (
             torch.sum(contact_full, dim=[-2, -1]) + eps_gpde
@@ -551,7 +442,6 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
         out["gpde"] = (gp_num / (gp_den + eps_gpde)).reshape(lead)
     if dg.get("return_contact_probs", False):
         out["contact_probs"] = contact_full
-    # --- TM family: concat sample groups ---------------------------------------
     if tm_results:
         out["ptm"] = torch.cat([r["ptm"] for r in tm_results])
         out["iptm"] = torch.cat([r["iptm"] for r in tm_results])
@@ -563,10 +453,8 @@ def pair_row_pass(batch, outputs, cc, *, rows, device, pair_output_device, has_f
     return out
 
 
-# =============================================================================
-# has_frame: stock get_token_frame_atoms with the [N_atom, N_atom] distance /
-# top-k replaced by a row-chunked evaluation of only the rows stock gathers.
-# =============================================================================
+# Token frame mask from upstream's get_token_frame_atoms with the [N_atom, N_atom] distance / top-k
+# replaced by a row-chunked evaluation of only the rows upstream gathers.
 def valid_frame_mask_chunked(batch, x, atom_mask, frame_rows=128, angle_threshold=25.0,
                              eps=1e-8, inf=1e9):
     n_token = batch["token_mask"].shape[-1]
@@ -579,7 +467,7 @@ def valid_frame_mask_chunked(batch, x, atom_mask, frame_rows=128, angle_threshol
     start_atom_index = start_atom_index.expand(*x.shape[:-2], start_atom_index.shape[-1])
     sai_rows = batch["start_atom_index"].long().reshape(-1, n_token)
     if sai_rows.shape[0] > 1:
-        assert bool((sai_rows == sai_rows[:1]).all()), "start_atom_index varies over leading dims"
+        assert bool((sai_rows == sai_rows[:1]).all()), "start_atom_index must be the same across leading dimensions"
     sai_rows = sai_rows[0]
 
     a_index = torch.empty(start_atom_index.shape, dtype=torch.long, device=x.device)
@@ -597,7 +485,7 @@ def valid_frame_mask_chunked(batch, x, atom_mask, frame_rows=128, angle_threshol
         c_index[..., t0:t1] = closest_atom_index[..., 2]
         del pair_mask, atom_asym_id_mask, xr, d, closest_atom_index
 
-    # ---------------- remainder verbatim from stock get_token_frame_atoms --------
+    # Build the frames. The rest is verbatim from upstream's get_token_frame_atoms.
     is_standard_protein = batch["is_protein"] * (1 - batch["is_atomized"])
     is_standard_nucleotide = (batch["is_dna"] + batch["is_rna"]) * (1 - batch["is_atomized"])
     restype = batch["restype"]
@@ -674,9 +562,7 @@ def valid_frame_mask_chunked(batch, x, atom_mask, frame_rows=128, angle_threshol
     return phi, valid_frame_mask
 
 
-# =============================================================================
-# has_clash: stock loops, cdist evaluated clash_rows atom rows at a time (E3)
-# =============================================================================
+# Compute has_clash with upstream's loops, running cdist on clash_rows atom rows at a time.
 def compute_has_clash_chunked(asym_id, atom_positions_predicted, atom_mask, is_polymer,
                               threshold=1.1, violation_abs=100, violation_frac=0.5,
                               clash_rows=4096):
@@ -718,9 +604,7 @@ def compute_has_clash_chunked(asym_id, atom_positions_predicted, atom_mask, is_p
     return has_clash
 
 
-# =============================================================================
-# per-batch-element driver  (mirrors stock _get_confidence_scores)
-# =============================================================================
+# Score one batch element. The function mirrors upstream's _get_confidence_scores.
 def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_rows,
                                    clash_rows, pair_output_device, tm_backend, tm_finish,
                                    gpde_mode, samples_per_pass):
@@ -728,7 +612,7 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
     confidence_scores = {}
     pae_enabled = bool(config.architecture.heads.pae.enabled)
 
-    # pLDDT: stock statement (O(S * N_atom * 50); not chunked)
+    # pLDDT: upstream's code, not chunked.
     plddt_logits = _to_dev(outputs["plddt_logits"], device)
     confidence_scores["plddt"] = (
         probs_to_expected_error(torch.softmax(plddt_logits, dim=-1), **cc.plddt) * 100.0
@@ -746,12 +630,11 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
             backend = "blockreduce" if HAVE_BLOCKREDUCE else "native"
             CENSUS["auto_resolved"][backend] = CENSUS["auto_resolved"].get(backend, 0) + 1
         if backend == "blockreduce" and not HAVE_BLOCKREDUCE:
-            raise ImportError("tm_backend='blockreduce' requires BLOCKREDUCE v0 "
-                              "(of3o_blockreduce.py) on PYTHONPATH")
+            raise ImportError("tm_backend='blockreduce' requires of3o_blockreduce.py on PYTHONPATH")
         if backend == "blockreduce" and not bool(batch["token_mask"].bool().all()):
-            logger.warning("token_mask contains zeros: BLOCKREDUCE FULL context has no "
-                           "token mask -> using native TM backend for this element")
-            CENSUS["native_fallback_elements"] += 1                       # FAIL-CLOSED CARRY: a counted event the package reads (never silent)
+            logger.warning("token_mask contains zeros, which the blockreduce TM backend does not support. Falling back to the "
+                           "native TM backend for this input.")
+            CENSUS["native_fallback_elements"] += 1
             backend = "native"
     else:
         backend = "native"
@@ -773,7 +656,7 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
         if cc.pae.return_probs:
             confidence_scores["pae_probs"] = pp["pae_probs"]
 
-        # ---- full_complex_sample_ranking_metric (stock statements) --------------
+        # Sample ranking: full_complex_sample_ranking_metric (upstream's code).
         fc = cc.sample_ranking.full_complex
         iptm, ptm = pp["iptm"], pp["ptm"]
         atom_positions_predicted = outputs["atom_positions_predicted"]
@@ -787,14 +670,14 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
         ).bool()
         asym_id_atomized = broadcast_token_feat_to_atoms(
             token_mask, num_atoms_per_token, asym_id
-        ).bool()
+        )
         clash_kw = dict(asym_id=asym_id_atomized,
                         atom_positions_predicted=atom_positions_predicted,
                         atom_mask=atom_mask, is_polymer=is_polymer_atomized)
         if clash_rows is None:
-            has_clash = compute_has_clash(**clash_kw)
+            has_clash = without_tf32(compute_has_clash)(**clash_kw)
         else:
-            has_clash = compute_has_clash_chunked(clash_rows=clash_rows, **clash_kw)
+            has_clash = without_tf32(compute_has_clash_chunked)(clash_rows=clash_rows, **clash_kw)
         if torch.any(batch["is_protein"]):
             disorder = compute_disorder(batch=batch, outputs=outputs,
                                         disorder_threshold=fc.get("disorder_threshold", 0.581))
@@ -826,7 +709,7 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
                                          valid_frame_mask, device)
             )
         if cc.sample_ranking.chain_ptm.enabled:
-            # stock compute_chain_ptm: keys are asym_id.item() in batch order of .unique()
+            # Keys follow upstream compute_chain_ptm: asym_id values in .unique() order.
             keys = [aid.item() for aid in batch["asym_id"].unique()]
             confidence_scores["chain_ptm"] = {
                 k: v.detach().clone() for k, v in zip(keys, pp["chain_ptm_list"])
@@ -834,9 +717,7 @@ def _get_confidence_scores_chunked(batch, outputs, config, rows, device, frame_r
     return confidence_scores
 
 
-# =============================================================================
-# public wrapper  (mirrors stock get_confidence_scores batch / sample iteration)
-# =============================================================================
+# Public entry point, which mirrors the batch and sample iteration of upstream's get_confidence_scores.
 def get_confidence_scores_chunked(
     batch: dict,
     outputs: dict,
@@ -853,26 +734,14 @@ def get_confidence_scores_chunked(
     gpde_mode: str = "exact",
     samples_per_pass: int | None = None,
 ) -> dict:
-    """Drop-in replacement for stock `get_confidence_scores`.
+    """Compute confidence scores like upstream `get_confidence_scores`, streaming pair logits.
 
-    rows:               token rows per block for pae/pde/distogram logits (dim -3).
-    logits_device:      compute device (default outputs["plddt_logits"].device); pae/
-                        pde/distogram logits may live elsewhere (pinned CPU) and are
-                        streamed block-wise.  All returned tensors live here.
-    frame_rows:         tokens per block for the frame-atom distance rows.
-    clash_rows:         atom rows per cdist block in has_clash (None -> stock function).
-    pair_output_device: where the full [S,N,N] pae/pde matrices are assembled
-                        (default = logits_device, as stock; "cpu" is the only
-                        intentional placement deviation).
-    tm_backend:         "auto" (BLOCKREDUCE if importable) | "blockreduce" | "native".
-    tm_finish:          BLOCKREDUCE finish regime: "rowsum" (default; bitwise for
-                        OF3, O(N) state) | "exact" (bitwise, ~20 N^2 B per in-flight
-                        sample; kept for parity with the reference adapter).
-    gpde_mode:          "exact" (stock statement on full matrices; bitwise) |
-                        "stream" (O(rows*N) memory; reduction order differs, E2).
-    samples_per_pass:   samples processed per sweep over the logits rows (default:
-                        all).  Lower it to bound BLOCKREDUCE exact-mode state at the
-                        cost of re-streaming the logits.
+    Args:
+        rows: Token rows per block of pae, pde and distogram logits.
+        logits_device: Compute device. Defaults to the device of outputs["plddt_logits"].
+        clash_rows: Atom rows per cdist block, or None for upstream compute_has_clash.
+        pair_output_device: Device for the full [S, N, N] pae and pde. Defaults to logits_device.
+        gpde_mode: "exact", or "stream" for O(rows * N) memory with a different reduction order.
     """
     assert tm_backend in ("auto", "blockreduce", "native"), tm_backend
     assert tm_finish in ("exact", "rowsum"), tm_finish

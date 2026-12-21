@@ -1,12 +1,8 @@
-# Genie 3 optimization kit — the pinned Python stack (`pip freeze --all` of the venv the kit was developed and tested in: STOCK.md Stack).
-# Python 3.10.13 on Linux x86_64; every line is a PyPI distribution except the one VCS line, stock Genie 3 itself — upstream ships no wheel, so its
-# pin is the source checkout at commit d77ae5ac installed editable (`pip install -e .`, upstream's README), which pip clones from that line
-# (`--src DIR` chooses where; the image uses /opt, giving /opt/genie3). torch 2.7.1 is PyPI's cu126 build: its nvidia-*-cu12 lines are the
-# CUDA 12.6 / cuDNN 9.5 / NCCL 2.26 runtime it loads, and it needs an NVIDIA driver that runs CUDA 12 applications (525.60 or newer; the stack was
-# tested on 580.95.05, STOCK.md). pip, setuptools and wheel are the venv's own tools at the versions the editable install of the checkout was built
-# with (environment/Dockerfile installs the checkout with --no-build-isolation, as upstream's scripts/setup/setup.sh does).
-# environment/Dockerfile installs this file in two passes: every `name==version` line with --no-deps, then the VCS line with --no-deps
-# --no-build-isolation --src /opt. In your own Python 3.10 venv: `pip install -r requirements.lock --src <dir for the genie3 checkout>`.
+# Pinned Python 3.10 packages for the Genie 3 kit. See STOCK.md to install them.
+#
+# The Dockerfile installs Genie 3 from a pinned commit, in editable mode and without build isolation
+# (as in upstream's scripts/setup/setup.sh, which its README says to run). `torch` is the CUDA 12.6
+# build, which needs NVIDIA driver 525.60 or newer.
 absl-py==2.5.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3
@@ -16,7 +12,7 @@ anyio==4.14.2
 async-timeout==5.0.1
 attrs==26.1.0
 biopython==1.85
-certifi==2026.7.22
+certifi==2026.10.18
 charset-normalizer==3.5.1
 click==8.4.2
 Cython==3.3.0
@@ -33,7 +29,7 @@ httpx==0.28.1
 huggingface_hub==1.28.0
 idna==3.19
 Jinja2==3.1.6
-lightning==2.6.5
+lightning==2.6.6
 lightning-utilities==0.15.3
 Markdown==3.10.3
 MarkupSafe==3.0.3
@@ -69,7 +65,7 @@ psutil==7.2.2
 pydantic==2.13.4
 pydantic_core==2.46.4
 python-dateutil==2.9.0.post0
-pytorch-lightning==2.6.5
+pytorch-lightning==2.6.6
 pytz==2026.3.post1
 PyYAML==6.0.3
 requests==2.34.2

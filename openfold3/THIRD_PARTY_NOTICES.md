@@ -20,15 +20,15 @@ third-party code. The kit ships no model weights. Verbatim licence texts are und
   `core/model/latent/pairformer.py`, `core/model/latent/template_module.py`, `core/model/latent/base_stacks.py`) and "Copyright 2025
   AlQuraishi Laboratory" (`scripts/dev/update_ccd.py`, `scripts/snakemake_msa/test_download_of3_databases.py`). Every such file is under the Apache License, Version 2.0
   per its own header. The kit files below that restate statements of those files are modified works of them as well; the per-directory
-  `NOTICE` files under `opt/forward/` name the lines that apply to each.
+  `NOTICE` files under `opt/forward/` name the lines that apply there.
 - Verbatim licence text: `third_party_licenses/OpenFold3.Apache-2.0.txt` (the same bytes as `stock/src/LICENSE` and as the `OPENFOLD3_LICENSE`
   copies beside the per-directory `NOTICE` files under `opt/forward/`).
-- Kit files that restate or adapt OpenFold3 code (each says so in its own text; OpenFold3's files themselves are not edited):
+- Kit files that restate or adapt OpenFold3 code (most say so in their own text; OpenFold3's files themselves are not edited):
   - `opt/forward/fast_inference/` — see `opt/forward/fast_inference/NOTICE` (`of3_levers/of3_fastinit.py`, `of3_levers/of3_graphs.py`).
   - `opt/forward/trunk_kernels/` — see `opt/forward/trunk_kernels/NOTICE` (`of3t_hook/of3t_levers.py`, `of3t_hook/of3t_paircache.py`; the
     directory also holds byte-identical copies of two OpenFold3 example inputs under `tests/inputs/`, see `tests/inputs/SOURCES.md`).
   - `opt/forward/offload/` — see `opt/forward/offload/NOTICE` (`of3o/of3o_confidence.py`, `of3o/of3o_blockreduce.py`, `of3o/of3_offload.py`).
-  - `opt/openfold3_opt/of3_postfwd.py` — restates three OpenFold3 confidence functions (`compute_ptm` preamble and the `gpde` statements) per row block.
+  - `opt/openfold3_opt/of3_postfwd.py` — restates three OpenFold3 confidence functions (`_get_confidence_scores`, `compute_ptm` and `get_token_frame_atoms`) and the `gpde` statements per row block.
   - `opt/openfold3_opt/cells/of3_writer_overlap.py` — restates the output writer callback `on_predict_batch_end` so an item's files are written while the next item runs.
   - `opt/openfold3_opt/cells/of3_hostfeat.py`, `opt/openfold3_opt/cells/hostfeat.py` — restate host-side MSA featurisation statements of OpenFold3's data pipeline in numpy.
   - `opt/openfold3_opt/cells/postfwd_mem.py` — restates the post-forward confidence-scoring groups per (sample, row block).
@@ -44,8 +44,18 @@ third-party code. The kit ships no model weights. Verbatim licence texts are und
     `feature_embedders/input_embedders.py`, `relpos_complex`, the MSA module's sub-module calls, the `PairBlock` / `PairFormerBlock` /
     `AttentionPairBias` / triangle-update projections, the template embedder) to the row-sharded drivers of the shared core
     (`../common/opt_core`) as callables, restating the statements each module's text names.
-  These files are modified works of the OpenFold3 statements they name, distributed under the Apache License, Version 2.0; the changes are
-  described in each file's module text. The other modules under `opt/openfold3_opt/` bind implementations of the shared core
+  - `opt/openfold3_opt/cells/pairfused.py` — restates the steps of `PairBlock.forward`.
+  - `opt/openfold3_opt/of3_exactln.py` — quotes lines of `LayerNorm.forward`, to recognise it.
+  - `opt/openfold3_opt/cells/of3_ckptmmap.py` — restates the `torch.load` call of `load_checkpoint`.
+  - `opt/openfold3_opt/tests/test_atom_window_cells.py`, `test_fastjson.py` — restate `get_block_indices`, `get_pair_atom_block_mask` and `NumpyEncoder`.
+  - `opt/openfold3_opt/cli.py`, `tests/test_item_gate.py` — repeat the text of the output writer's summary.
+  - `opt/openfold3_opt/tests/test_writer_overlap.py` — restates parts of that writer (`core/runners/writer.py`).
+  - `opt/openfold3_opt/ccd_stereo.py` — restates a few lines of OpenFold3 0.5.0's `processed_reference_molecule_from_atom_array`.
+  - `opt/openfold3_opt/paired_msas.py` — counts paired MSA rows as OpenFold3 0.5.0 does.
+  - `opt/openfold3_opt/has_clash.py` — restates the rule of `compute_has_clash` (`core/metrics/sample_ranking.py`).
+  - `upstream_issues/OF3-001_templates_not_consumed.py` — wraps and restates parts of its template pipeline.
+  These files are modified works of the OpenFold3 statements they name, distributed under the Apache License, Version 2.0; most describe
+  the changes in their module text. Some other modules under `opt/openfold3_opt/` bind implementations of the shared core
   (`../common/opt_core`, which carries its own notices file) to OpenFold3's classes by name at import time.
 
 ## Third-party portions inside the carried OpenFold3 tree
@@ -74,16 +84,16 @@ They are carried here exactly as upstream ships them:
 - the MMseqs2-server client module under `openfold3/core/data/tools/` — the docstring of its server-query function (line 80 of that file)
   marks it "Adapted from" the MMseqs2 search function of the repository it links (github.com/sokrypton; MIT licence per that repository's
   LICENSE); `openfold3/core/metrics/rasa.py` — the relative-accessible-surface-area routine
-  "Adapted from" https://github.com/BioComputingUP/AlphaFold-disorder (`alphafold_disorder.py`); `openfold3/core/data/resources/residues.py` — residue
+  "Adapted from" https://github.com/BioComputingUP/AlphaFold-disorder (`alphafold_disorder.py`), a GPL-3.0 project; `openfold3/core/data/resources/residues.py` — residue
   tables whose values are taken from Biopython's `Bio/Data/PDBData.py` (https://github.com/biopython/biopython).
+- The repository linked from the MMseqs2 client is ColabFold. Its licence is `third_party_licenses/ColabFold.MIT.txt`, and Biotite's is
+  `third_party_licenses/biotite.BSD-3-Clause.txt`.
 - The files listed in the OpenFold3 section above whose headers print the DeepMind, Advanced Micro Devices and NVIDIA copyright lines.
-
-No file under `stock/` names a copyleft licence (GPL, LGPL, AGPL, MPL, EPL, CDDL) or a non-commercial or share-alike restriction for code.
 
 ## Data files inside the carried OpenFold3 tree
 
 Upstream's test data and examples travel inside `stock/src/` and, for the files under `openfold3/tests/test_data/`, inside the wheel as well
-(same bytes). They are carried unchanged; none is read by the kit's own routes. Group by group:
+(same bytes). They are carried unchanged. Group by group:
 
 - `openfold3/tests/test_data/mmcifs/*.cif` (10 files) — the wwPDB archive entries 1HF9, 1KD8, 1PSM, 2CRB, 2Q2K, 3U8V, 3ZEE, 4I6P, 4ZEY and 5KC1
   in PDBx/mmCIF format (`data_<ID>` blocks conforming to `mmcif_pdbx.dic`). PDB archive data are available under CC0 1.0 (wwPDB).
@@ -141,6 +151,15 @@ Upstream's test data and examples travel inside `stock/src/` and, for the files 
   C40A/C82A, 89 residues) as string constants with their provenance line and a sha256 consistency check, and writes single-sequence inputs from
   them; nothing is fetched at run time. PDB entry data are CC0 1.0 (wwPDB).
 
+## Protenix — statements of the confidence summaries
+
+- Component: Protenix — https://github.com/bytedance/Protenix.
+- Licence: Apache License, Version 2.0 (the same licence as `third_party_licenses/OpenFold3.Apache-2.0.txt`). Copyright line, as printed in the
+  upstream source files: "Copyright 2024 ByteDance and/or its affiliates."
+- Kit file concerned: `opt/forward/offload/of3o/of3o_blockreduce.py`. Its `_finish_ptm_T` and `_finish_iptm_T` have the same statements as in
+  `../common/opt_core/opt_core/mem/rowpair/confidence.py`, whose header says that they reproduce those of Protenix's confidence head.
+  Lines of `tm_bin_centers`, `tm_d0`, `finalize` and `gpde_from_full` equal lines of `protenix/model/sample_confidence.py`.
+
 ## Python standard library (CPython) — `json` encoder
 
 - Component: CPython standard library, `Lib/json/encoder.py` (`_make_iterencode`) — https://github.com/python/cpython.
@@ -155,10 +174,10 @@ Upstream's test data and examples travel inside `stock/src/` and, for the files 
   C level; layout, separators, key order and coercion, `sort_keys` / `skipkeys` / `ensure_ascii` / `allow_nan` follow the standard encoder,
   and any structure the port does not reproduce is handed to the standard encoder unchanged.
 
-## Software used at run time, not redistributed in this tree
+## Software used at run time
 
 PyTorch, PyTorch Lightning, DeepSpeed, Triton, NVIDIA cuEquivariance (`cuequivariance`, `cuequivariance-ops-cu12`, `cuequivariance-ops-torch-cu12`, `cuequivariance-torch`), NumPy,
 Biotite and the other packages pinned in `environment/requirements.lock` are installed by the environment recipes under `environment/`
-under their own licences; no file of theirs is copied under `openfold3/` beyond the portions inside the carried OpenFold3 tree listed above.
+under their own licences.
 The model weights (`of3-p2-155k.pt`, OpenFold3 preview-2) are fetched at install time from the location `stock/PINS.json` names and are not
 part of this tree; their terms are set by their provider.

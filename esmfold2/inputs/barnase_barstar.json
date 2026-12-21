@@ -1,0 +1,18 @@
+{
+  "id": "barnase_barstar",
+  "seeds": [
+    0
+  ],
+  "sequences": [
+    {
+      "type": "protein",
+      "id": "A",
+      "sequence": "KKAVINGEQIRSISDLHQTLKKELALPEYYGENLDALWDALTGWVEYPLVLEWRQFEQSKQLTENGAESVLQVFREAKAEGADITIILS"
+    },
+    {
+      "type": "protein",
+      "id": "B",
+      "sequence": "AQVINTFDGVADYLQTYHKLPDNYITKSEAQALGWVASKGNLADVAPGKSIGGDIFSNREGKLPGKSGRTWREADINYTSGFRNSDRILYSSDWLIYKTTDHYQTFTKIR"
+    }
+  ]
+}

@@ -1,21 +1,28 @@
-"""The design outputs of a pass.
+# Restates code from Genie 3's runner.py.
+# Modified by Anthropic PBC (last changed 2026-12-16): rewrites the code that saves
+# scaffold_info.tsv and rewards.csv as two functions.
+"""Helpers for the files in a run's output directory."""
 
-``list_outputs(out_dir, problems, since, names)``: the ``<problem>/pdbs/<name>.pdb`` files upstream's writer produced (src/genie3/generation/runner/
-postprocess.py:150-163; the driver uses the same writer) IN THIS PASS — written at or after ``since`` and, when the request's design names are
-known, among those names — by name: the manifest's ``outputs`` record and the pass's completeness count. Files an earlier pass left in the same
-directory are not this pass's. The stock line's ``generation_stats/`` file and either line's logs / timings are not design outputs.
-"""
 from __future__ import annotations
 
+import contextlib
+import csv
+import fcntl
+import itertools
+import json
 import os
+import shutil
+from pathlib import Path
 from typing import Dict, List, Optional
 
-
-UNCONDITIONAL = "unconditional"        # the pseudo-problem of an unconditional request: its designs land in <out>/pdbs/ (postprocess.py:69-82), not under a problem directory
+UNCONDITIONAL = "unconditional"  # Unconditional designs go in <out>/pdbs/, as in postprocess.py:69-82.
 
 
 def pdb_dir(out_dir: str, problem: str) -> str:
-    """Where upstream's writer puts a problem's designs: <out>/<problem>/pdbs/ (target / motif, postprocess.py:108,150), <out>/pdbs/ (unconditional, :69)."""
+    """Return a problem's PDB directory.
+
+    Target and motif problems use upstream's layout, as in postprocess.py:108,150.
+    """
     return os.path.join(out_dir, "pdbs") if problem == UNCONDITIONAL else os.path.join(out_dir, problem, "pdbs")
 
 
@@ -30,9 +37,86 @@ def problem_dirs(out_dir: str, problems: Optional[List[str]] = None) -> List[str
     return found
 
 
-def list_outputs(out_dir: str, problems: Optional[List[str]] = None, since: Optional[float] = None, names: Optional[Dict[str, List[str]]] = None) -> dict:
-    """{"n_pdb", "problems": {problem: [design names]}} over the pass's problem directories (the named ones, else every one present): the PDB files
-    written at or after ``since`` (None = any time) whose design name is among ``names[problem]`` (None = any name)."""
+def beam_rewards(out_dir: str, problems: Optional[List[str]], since: float) -> List[str]:
+    """Return beam search rewards from tables written since `since`."""
+    return [
+        row["reward"]
+        for problem in problem_dirs(out_dir, problems)
+        for table in Path(out_dir, problem, "jobs").glob("*/rewards.csv")
+        if table.stat().st_mtime >= since
+        for row in csv.DictReader(table.read_text().splitlines())
+    ]
+
+
+def write_rewards(out_dir: str, problems: Optional[List[str]]) -> None:
+    """Rebuild rewards.csv files, as upstream's runner.py does in on_test_end."""
+    for problem in problem_dirs(out_dir, problems):
+        summaries = sorted(Path(out_dir, problem, "jobs").glob("*/summary.json"))
+        if rows := [row for file in summaries for row in json.loads(file.read_text())]:
+            with open(Path(out_dir, problem, "rewards.csv"), "w", newline="") as table:
+                writer = csv.DictWriter(table, ["index", "sample", "rank", "reward", "i_pae", "iptm", "ptm", "plddt"])
+                writer.writeheader()
+                writer.writerows(sorted(rows, key=lambda row: row["index"]))
+
+
+def _read(path: Path) -> str:
+    """Return a file's text, or "" if it is missing."""
+    try:
+        return path.read_text()
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+
+
+def replace(source, target) -> None:
+    """Rename a text file, or copy it where that fails."""
+    try:
+        os.replace(source, target)
+    except OSError:
+        with open(source) as old, open(target, "w") as new:
+            new.write(old.read())
+        os.remove(source)
+
+
+def write_scaffold_info(out_dir: str, layouts: Dict[str, str]) -> None:
+    """Add motif design rows to `<problem>/scaffold_info.tsv`.
+
+    Upstream's runner.py does this in on_test_end.
+    """
+    header = "problem\tname\tconfig\n"
+    for problem, names in itertools.groupby(layouts, lambda name: name.rsplit("_", 1)[0]):
+        folder = Path(out_dir, problem)
+        table, new = folder / "scaffold_info.tsv", folder / f".{os.urandom(8).hex()}"
+        with contextlib.ExitStack() as held:
+            try:  # Serialize concurrent writers where locks are supported.
+                fcntl.flock(held.enter_context(open(folder / ".lock", "a")), fcntl.LOCK_EX)
+            except OSError:
+                pass
+            earlier = _read(table).partition(header)[2].splitlines()
+            rows = {row.split("\t")[1]: row for row in earlier if row.count("\t") == 2}
+            for name in names:
+                rows[name] = f"{problem}\t{name}\t{layouts[name]}"
+            new.write_text(header + "".join(rows[name] + "\n" for name in sorted(rows)))
+            replace(new, table)
+
+
+def keep_copies(out_dir: str, written: Dict[str, List[str]], prefix: str = "fast_designs_") -> Path:
+    """Copy designs into a new folder and return it. `prefix` can be an absolute path."""
+    folder = Path(out_dir, prefix + os.urandom(4).hex())
+    folder.mkdir()
+    for problem, designs in written.items():
+        for name in designs:
+            file = Path(pdb_dir(out_dir, problem), name + ".pdb")
+            if file.is_file():
+                shutil.copyfile(file, folder / file.name, follow_symlinks=False)
+    return folder
+
+
+def list_outputs(
+    out_dir: str,
+    problems: Optional[List[str]] = None,
+    since: Optional[float] = None,
+    names: Optional[Dict[str, List[str]]] = None,
+) -> dict:
     out: Dict[str, object] = {"n_pdb": 0, "problems": {}}
     for p in problem_dirs(out_dir, problems):
         d = pdb_dir(out_dir, p)

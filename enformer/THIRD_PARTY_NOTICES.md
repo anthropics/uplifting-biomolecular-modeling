@@ -13,23 +13,24 @@ the top of the tree); this file concerns the third-party portions only.
 - Licence: MIT — the upstream `LICENSE` file.
 - Copyright line: `Copyright (c) 2021 Phil Wang`
 - Kit files concerned:
-  - `opt/forward/enformer_kit/engines/enformer/kits/v0_2/enformer_fastkit.py` — `_attention_forward_cached` (lines 33–51)
-    restates upstream `Attention.forward` (`enformer_pytorch/modeling_enformer.py`) statement for statement, with the
-    relative-position basis cached between calls.
-  - `opt/forward/enformer_kit/engines/enformer/kits/v0_2/enformer_xattn.py` — `relk_of` (lines 35–42) and `exact_forward`
-    (lines 48–72) restate the same upstream method around the kit's kernel calls.
-  Both files import upstream's helper functions from the installed package instead of copying them; the rest of the kit wraps
-  `Enformer.forward` and replaces modules in memory at run time without copying upstream text.
+  - `opt/forward/enformer_kit/enformer_engines/enformer/kits/v0_2/enformer_xattn.py` — `relk_of` and `exact_forward` restate upstream
+    `Attention.forward` (`enformer_pytorch/modeling_enformer.py`) around the kit's kernel calls.
+  - `enformer_fastkit.py`, beside it — restates the arithmetic of upstream `GELU`, `Residual` and `AttentionPool`.
+  The kit takes upstream's helper functions from the installed package and wraps `Enformer.forward` at run time.
 - Licence text: `third_party_licenses/enformer-pytorch.MIT.txt`, byte-identical to `stock/src/LICENSE`, to the `LICENSE` member of
   the wheel and sdist under `stock/`, and to upstream `LICENSE` at the pinned commit.
+
+## PyTorch
+
+`enformer_xattn.cu` (fused add + softmax) and `enformer_fastkit.py` (conv bias, GELU, AttentionPool) follow the order of operations of PyTorch's kernels (BSD-3-Clause; `third_party_licenses/PyTorch.BSD-3-Clause.txt`).
 
 ## Prebuilt extension objects (binary form)
 
 The four shared objects `opt/forward/bin/enformer_fastkit_fused.so`, `opt/forward/bin/enformer_xattn_ext.so` (sm_90 with
 compute_90 PTX) and `opt/forward/classes/a100_80gb/enformer_fastkit_fused.so`, `opt/forward/classes/a100_80gb/enformer_xattn_ext.so`
 (sm_80) are compiled from the kit's own sources in this tree (`enformer_fastkit.py` `_CUDA_SRC` / `_CPP_SRC`, `enformer_xattn.cu`)
-with `torch.utils.cpp_extension.load_inline` and nvcc 13.0.88, as `opt/forward/enformer_kit/engines/enformer/kits/v0_2/BUILD.json`
-and `opt/forward/classes/a100_80gb/CLASS_PINS.json` describe (object digests there). In binary form they incorporate:
+with `torch.utils.cpp_extension.load_inline` and nvcc 13.0.88, as `opt/forward/enformer_kit/enformer_engines/enformer/kits/v0_2/BUILD.json`
+and `opt/forward/classes/a100_80gb/CLASS_PINS.json` describe (object digests there). In binary form they incorporate third-party code, including:
 
 - PyTorch C++ headers (torch / ATen / c10 templates and inline code, torch 2.13.0) — upstream https://github.com/pytorch/pytorch;
   licence: BSD-3-Clause (the upstream `LICENSE` file, "BSD-style"); copyright lines as printed there:
@@ -66,7 +67,7 @@ The libraries the objects load at run time (`libtorch_cpu.so`, `libtorch_python.
 ## Data files carried under `stock/`
 
 - `enformer_pytorch/precomputed/tf_gammas.pt` — a member of the wheel and of the sdist under `stock/`, and unpacked at
-  `stock/src/enformer_pytorch/precomputed/tf_gammas.pt` (393,841 bytes; digest in `stock/PINS.json`): upstream's table of precomputed
+  `stock/src/enformer_pytorch/precomputed/tf_gammas.pt` (393,841 bytes): upstream's table of precomputed
   gamma positional-basis values, which `enformer_pytorch/modeling_enformer.py` loads at import (`TF_GAMMAS`) so that its relative-position
   features match the reference TensorFlow implementation numerically. It is part of the upstream release (MIT, the same `LICENSE`), holds
   numeric constants only — no model weights, no genomic data — and is used unmodified.
@@ -75,17 +76,22 @@ The libraries the objects load at run time (`libtorch_cpu.so`, `libtorch_python.
   and the weights' stated terms can be read offline; the card's front matter states `license: cc-by-4.0` (next section). `config.json`
   holds hyper-parameters only; the checkpoint itself (`pytorch_model.bin`) is not in this tree.
 
-No other data file (sequence, genome interval, track or checkpoint) is carried in this kit.
+Apart from the example below, no other data file (sequence, genome interval, track or checkpoint) is carried in this kit.
+
+## Example input
+
+`examples/chr1.fa` is the middle of the window that the Flashzoi kit ships: chr1:143,479,626-143,676,233 of the human reference genome GRCh38.
+That is public reference data of the Genome Reference Consortium, released through GenBank. No licence text accompanies it.
 
 ## Model weights (not shipped)
 
-No checkpoint is part of this tree or baked into its images. The weights the README names, Hugging Face repository
+No checkpoint is part of this kit or baked into its images. The weights the README names, Hugging Face repository
 `EleutherAI/enformer-official-rough` (snapshot `affe5713ae9017460706a44108289b13c5fee16c`, digest in `stock/PINS.json`), are
-downloaded by upstream's own `from_pretrained` at first use. Their model card, carried verbatim as `stock/snapshot/README.md`,
+downloaded as the README says. Their model card, carried verbatim as `stock/snapshot/README.md`,
 states `license: cc-by-4.0` — Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/ — and
 describes them as the official weights released by DeepMind, made available in PyTorch form, citing Avsec et al., "Effective
 gene expression prediction from sequence by integrating long-range interactions", Nature Methods 18, 1196–1203 (2021),
 https://doi.org/10.1038/s41592-021-01252-x.
 
 Other run-time dependencies (PyTorch, einops, transformers, Triton, the NVIDIA CUDA wheels, …) are installed from their own
-distributions under their own licences and are not redistributed in this tree.
+distributions under their own licences.

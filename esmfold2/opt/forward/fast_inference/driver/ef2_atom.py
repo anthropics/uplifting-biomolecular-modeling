@@ -1,53 +1,18 @@
-"""ef2_atom — the atom path of ESMFold2's diffusion module: ESMFold2AtomEncoder / ESMFold2AtomDecoder and the SWAAtomTransformer
-blocks under them (modeling_esmfold2_common.py @ef32577f: encoder :771-925, decoder :933-1002, SWAAtomBlock :651-700, SWA3DRoPEAttention :547-635),
-run once per diffusion step (134 executed steps per fold) inside the sampler graph.
+# Parts are from modeling_esmfold2_common.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): computes step-invariant tensors once,
+# and can call this kit's fused kernels.
+"""Optimized forwards for the atom encoder and decoder of ESMFold2's diffusion module.
 
-    import ef2_atom
-    ef2_atom.install(model, hoist_adaln=True, prefix_varlen=True, rope_tables=True, skip_copies=True)            # exact tier (bitwise)
-    ef2_atom.install(model, <exact levers>, fused_block=True, seg_mean=True, gemm="bf16")                        # fast tier (the kit's composition)
-    ef2_atom.install(model, <exact levers>, fused_block=True, seg_mean=True, gemm="fp32" | "tf32" | "tf32x3")   # the GEMM precision sub-choice
-    ef2_atom.install(model, **ef2_atom.parse_flags("ax,af,gemm=bf16")); ef2_atom.uninstall(model)              # ax = a1..a4, af = a5+a6 (the kit's names)
+The patched forwards follow modeling_esmfold2_common.py @ef32577f: encoder :771-925, decoder
+:933-1002, SWAAtomBlock :651-700, SWA3DRoPEAttention :547-635.
 
-Install BEFORE ef2_opt.install (graph capture last); instance patches only (the diffusion module's atom_encoder / atom_decoder and their 6 blocks;
-the input embedder's atom encoder, once per fold and cache-less, keeps its stock forward). Nothing under stock/ is edited; no environment variable
-is read here. Every lever is its own install flag; STATE / describe() / stats() record what engaged.
+Usage:
+    ef2_atom.install(model, **ef2_atom.parse_flags("ax,af,gemm=bf16"))
 
-EXACT tier (bitwise: the same kernels on operands of the same values; only caching of step-invariant results and pure data movement change):
-  a1 hoist_adaln    SWAAtomBlock.adaln_modulation(c_l) — SiLU + Linear(128->768) on the step-invariant per-atom conditioning c_l — and the two
-                    `1 + scale` factors of its rms-adaLN, computed once per fold per block at the fold's eager step 0 into static buffers and read at
-                    every later step (24 kernels/step fewer).
-  a2 prefix_varlen  when the fold's valid atoms are a prefix of the flattened [B*N] axis (indices == arange(n_valid): decided once per fold at step 0
-                    from the indices tensor, never assumed), index_first_axis(q|k|v, indices) is the row slice [:n_valid] (a view) and flash-attn
-                    writes its output into the zero-initialised padded buffer (varlen_fwd out=) instead of pad_input's index_put; other layouts run
-                    the stock gather / index_put (30 kernels/step fewer).
-  a3 rope_tables    apply_rotary_emb_3d's tables built once per fold ([B,N,1,hd]: cat(cos,cos) and the signed cat(-sin,sin), so rotate_half's
-                    negation rides in the table: (-x2)*sin == x2*(-sin)); the cat with the empty tail x[..., ro_dim:] (ro_dim == head_dim) dropped
-                    (8 kernels/block fewer).
-  a4 skip_copies    repeat_interleave(1, 0) copies of step-invariant tensors (c, q's base, atom_to_token) skipped when one diffusion sample runs.
-FAST tier (tolerance class; deterministic — no atomics):
-  a5 fused_block    one SWAAtomBlock = a handful of kernels instead of ~55. gemm="fp32" (default): the five projection GEMMs stay on cuBLAS fp32
-                    (q|k|v|gate as ONE [512,128] GEMM — bitwise the stock Linears' values — out_proj, w_up, w_down, and the coder tails) and everything
-                    between them is fused in Triton: [rms-adaLN (+ the previous block's gated residual, + the encoder's coords_linear / the decoder's
-                    token->atom gather+add prologue)] [window-128 attention straight off the GEMM output: qk rms-norm + 3D RoPE + bf16 cast on load,
-                    bf16 x bf16 -> fp32 softmax(QK^T)V exactly stock's flash precision class, * sigmoid(gate), fp32 out] [SwiGLU] [last residual
-                    (+ the decoder's LayerNorm + 128->3 head)]: 58 launches/step, fp32 arithmetic everywhere stock is fp32.
-                    gemm="bf16" | "tf32" | "tf32x3" (the GEMM PRECISION lever, same vocabulary as ef2_dit): fully fused blocks, 3 kernels each —
-                    K1 [prologue + rms-adaLN + q|k|v|gate GEMM + qk-norm + RoPE], K2 [attention per (query tile, head)], K3 [out_proj + residual +
-                    rms-adaLN + W_up + SwiGLU + W_down + residual (+ head)] — with the GEMMs on tensor cores: bf16 operands / fp32 accumulate, TF32,
-                    or 3xTF32 split emulation (fp32-faithful, slower); 25 launches/step.
-  a6 seg_mean       the encoder tail relu(atom_to_token_linear(q)) -> per-token mean as a segmented reduction over the (sorted — checked once per fold —)
-                    atom->token map instead of scatter_reduce (gemm="fp32": cuBLAS GEMM + one relu/segment-mean kernel; else fused GEMM+relu+mean).
-Layout decisions are made ONCE per fold at the eager step 0 and recorded (STATS): valid atoms a row prefix (else the fused path hands the fold to
-the unfused levers), atom->token map sorted (else the stock scatter mean). Multi-sample folds (num_diffusion_samples > 1) run the fused path.
-
-GRAPH SAFETY (ef2_opt's pool discipline): every hoisted tensor lives in a static buffer keyed by (module, tag, shape, dtype, device), refreshed IN
-PLACE at each fold's eager step 0 (the atom encoder meets the sampler's fresh, empty inference cache there — two folds of the same padded shape
-share the buffers and each refills them) and never freed while a captured graph may read it: clear_static() drops them all and is chained to
-ef2_opt.clear_graphs at install. A stale buffer met during capture raises by name. Every consumer fetches its buffer through _static() at every
-call — no _static() result is cached across calls (HAZARDS 29): a generation reset in the middle of a fold (after step 0 filled the
-registry) is followed by an eager warm-up that re-registers what the next capture reads, and only registry buffers are refreshed in place by the
-next fold; a buffer cached outside the registry across such a reset is freed under a live graph.
+Install before ef2_opt.install so that graph capture comes last. Tensors hoisted out of the
+diffusion loop are kept in static buffers, since captured CUDA graphs read them by address.
 """
+
 import os, sys, types, collections, threading
 
 import torch
@@ -58,37 +23,48 @@ STATS = collections.Counter()
 STATE = {"installed": False, "levers": {}, "modules": [], "notes": []}
 LEVERS_EXACT = ("hoist_adaln", "prefix_varlen", "rope_tables", "skip_copies")
 LEVERS_FAST = ("fused_block", "seg_mean")
-GEMM_PRECISIONS = ("fp32", "tf32", "bf16", "tf32x3")
-FLAG_NAMES = {"a1": "hoist_adaln", "a2": "prefix_varlen", "a3": "rope_tables", "a4": "skip_copies", "a5": "fused_block", "a6": "seg_mean"}
-GROUP_NAMES = {"ax": ("hoist_adaln", "prefix_varlen", "rope_tables", "skip_copies"), "af": ("fused_block", "seg_mean")}   # the kit's lever names: ax = the exact hoists, af = the fused block + segmented mean
+GEMM_PRECISIONS = ("fp32", "tf32", "bf16", "fp16", "tf32x3")
+FLAG_NAMES = {
+    "a1": "hoist_adaln",
+    "a2": "prefix_varlen",
+    "a3": "rope_tables",
+    "a4": "skip_copies",
+    "a5": "fused_block",
+    "a6": "seg_mean",
+}
+# ax: exact optimizations, af: fused block and segmented mean.
+GROUP_NAMES = {"ax": ("hoist_adaln", "prefix_varlen", "rope_tables", "skip_copies"), "af": ("fused_block", "seg_mean")}
 
 _CFG = {k: False for k in LEVERS_EXACT + LEVERS_FAST}
 _CFG.update(gemm="fp32", tc_gemm=False)
-_STATIC = {}                       # (id(module), tag, shape, dtype, device) -> tensor (static address for the life of a graph generation)
-_FILLED = {}                       # same key -> fold epoch at which the buffer was last refreshed
-_FOLD = {"n": 0}                   # fold epoch: bumped when the diffusion module's atom encoder meets an empty inference cache (step 0 of sample())
-_CTX = threading.local()           # per-call context handed from the encoder/decoder forward to the blocks (None outside them)
-_PATCHED = []                      # (module, attr, original) for uninstall
+_STATIC = {}  # (id(module), tag, shape, dtype, device) -> tensor with a stable address.
+_FILLED = {}  # Same key -> fold number of the last refresh.
+_FOLD = {"n": 0}  # Fold counter, bumped at step 0 of each sample() call.
+_CTX = threading.local()
+_PATCHED = []
 
 
 def _common():
     import transformers.models.esmfold2.modeling_esmfold2_common as C
+
     return C
 
 
-# =====================================================================================================================
-# static buffers
-# =====================================================================================================================
 def _static(key, build):
-    """The static tensor for ``key``; (re)filled from ``build()`` when its epoch is not the current fold's. Refill = copy_ in place when the
-    shape/dtype match (live graphs read this address), else a new buffer under the (shape-including) key. Never called to build during capture."""
+    """Return the static tensor for `key`, rebuilt once per fold.
+
+    The tensor is refilled in place when possible, since captured CUDA graphs hold its address.
+    """
     ep = _FOLD["n"]
     ent = _STATIC.get(key)
     if ent is not None and _FILLED.get(key) == ep:
         STATS["static_hits"] += 1
         return ent
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(f"ef2_atom: static buffer {key[1]!r} missing/stale during CUDA-graph capture (the fold's eager step 0 must run first)")
+        raise RuntimeError(
+            f"ef2_atom: static buffer {key[1]!r} is missing or stale during CUDA graph capture (step 0 of the "
+            "prediction must run eagerly first)"
+        )
     val = build()
     if ent is not None and ent.shape == val.shape and ent.dtype == val.dtype and ent.device == val.device:
         ent.copy_(val)
@@ -102,17 +78,17 @@ def _static(key, build):
 
 
 def clear_static():
-    """Drop every static buffer (call together with ef2_opt.clear_graphs: a graph of the dropped generation must never replay afterwards)."""
-    _STATIC.clear(); _FILLED.clear()
+    """Drop all static buffers. Call together with ef2_opt.clear_graphs."""
+    _STATIC.clear()
+    _FILLED.clear()
     STATS["static_clears"] += 1
 
 
 def release_statics_if_eager(where="confidence"):
-    """The memory mode's release point: when NO CUDA graph is captured in this process (EF2_GRAPH_CAPTURE=0 — ef2_opt.CFG.graph_capture
-    False; the memory mode and its row-sharded route), the atom-path static buffers (adaLN modulation tables, RoPE tables, window layouts:
-    ~1 GiB at 1400 tokens, resident for the life of a graph generation otherwise) are dead once the sampler returned and are dropped before
-    ``where`` (the confidence head, the fold's last pair-sized phase); the next fold's eager step 0 refills them.  With graphs captured
-    (exact / fast) nothing is released: a live graph reads these addresses.  Returns the GiB released (0.0 when nothing was)."""
+    """Free the static buffers if CUDA graph capture is off, and return the GiB freed.
+
+    Captured graphs read these buffers, so nothing is freed while capture is on.
+    """
     opt = sys.modules.get("ef2_opt")
     cfg = getattr(opt, "CFG", None)
     if cfg is not None:
@@ -124,19 +100,16 @@ def release_statics_if_eager(where="confidence"):
     nbytes = sum(int(t.numel()) * int(t.element_size()) for t in _STATIC.values() if hasattr(t, "numel"))
     clear_static()
     STATS["static_released_eager"] += 1
-    STATS["static_released_mib"] += int(nbytes // 2 ** 20)
-    return nbytes / 2 ** 30
+    STATS["static_released_mib"] += int(nbytes // 2**20)
+    return nbytes / 2**30
 
 
-# =====================================================================================================================
-# SWA3DRoPEAttention.forward — stock statements (:561-635) with levers a2 (prefix_varlen) and a3 (rope_tables)
-# =====================================================================================================================
+# `_attn_forward` below repeats upstream's code from SWA3DRoPEAttention.forward (:561-635), with
+# prefix_varlen and rope_tables added.
 def _rope_tables(x, cos_rep, sin_signed):
-    """apply_rotary_emb_3d with per-fold tables: cos_rep = cat(cos, cos), sin_signed = cat(-sin, sin) ([B,N,1,hd]). Bitwise the stock statements:
-    rotate_half(x) * sin_rep == cat(x2, x1) * cat(-sin, sin) elementwise ((-a)*b == a*(-b) in IEEE arithmetic), x[..., :ro_dim] == x when
-    ro_dim == head_dim, and the cat with the empty tail x[..., ro_dim:] is the identity copy (dropped): 4 kernels per call instead of 8."""
+    """Apply 3D RoPE with tables cat(cos, cos) and cat(-sin, sin), bit-identical to upstream."""
     ro_dim = cos_rep.shape[-1]
-    if ro_dim != x.shape[-1]:                       # not the model's configuration (ro_dim < head_dim): the stock statements
+    if ro_dim != x.shape[-1]:
         xr = x[..., :ro_dim]
         x1, x2 = xr.chunk(2, dim=-1)
         return torch.cat([xr * cos_rep + torch.cat((x2, x1), dim=-1) * sin_signed, x[..., ro_dim:]], dim=-1)
@@ -156,7 +129,7 @@ def _attn_forward(self, x, attention_params):
     q, k, v = qkv.unbind(0)
     q, k = C.qk_norm(q), C.qk_norm(k)
 
-    if ctx is not None and ctx.get("rope") is not None:                        # a3
+    if ctx is not None and ctx.get("rope") is not None:
         cos_rep, sin_signed = ctx["rope"]
         q = _rope_tables(q, cos_rep, sin_signed)
         k = _rope_tables(k, cos_rep, sin_signed)
@@ -172,62 +145,82 @@ def _attn_forward(self, x, attention_params):
     if len(attention_params) > 2 and C.FLASH_ATTN_AVAILABLE:
         indices, cu_seqlens, max_seqlen = attention_params[2], attention_params[3], attention_params[4]
         n_valid = ctx.get("prefix_n") if ctx is not None else None
-        if n_valid is not None:                                                # a2: indices == arange(n_valid) (proven at this fold's step 0)
+        if n_valid is not None:  # Valid atoms are a prefix of the flattened axis, checked at step 0.
             from flash_attn.flash_attn_interface import flash_attn_gpu
+
             qf = q.reshape(-1, self.n_heads, self.head_dim)
             kf = k.reshape(-1, self.n_heads, self.head_dim)
             vf = v.reshape(-1, self.n_heads, self.head_dim)
             q_unpad, k_unpad, v_unpad = qf[:n_valid], kf[:n_valid], vf[:n_valid]
-            if q_unpad.stride(-1) != 1: q_unpad = q_unpad.contiguous()
-            if k_unpad.stride(-1) != 1: k_unpad = k_unpad.contiguous()
-            if v_unpad.stride(-1) != 1: v_unpad = v_unpad.contiguous()
+            if q_unpad.stride(-1) != 1:
+                q_unpad = q_unpad.contiguous()
+            if k_unpad.stride(-1) != 1:
+                k_unpad = k_unpad.contiguous()
+            if v_unpad.stride(-1) != 1:
+                v_unpad = v_unpad.contiguous()
             if n_valid == B * N:
                 out_full = torch.empty(B * N, self.n_heads, self.head_dim, dtype=q.dtype, device=q.device)
             else:
-                out_full = torch.zeros(B * N, self.n_heads, self.head_dim, dtype=q.dtype, device=q.device)   # pad_input's zero rows
-            flash_attn_gpu.varlen_fwd(q_unpad, k_unpad, v_unpad, out_full[:n_valid], cu_seqlens, cu_seqlens, None, None, None, None,
-                                      max_seqlen, max_seqlen, 0.0, self.scale, False, False, self.half_window, self.half_window, 0.0, False, None)
+                out_full = torch.zeros(B * N, self.n_heads, self.head_dim, dtype=q.dtype, device=q.device)
+            flash_attn_gpu.varlen_fwd(
+                q_unpad, k_unpad, v_unpad, out_full[:n_valid], cu_seqlens, cu_seqlens, None, None, None,
+                None, max_seqlen, max_seqlen, 0.0, self.scale, False, False, self.half_window,
+                self.half_window, 0.0, False, None,
+            )
             out = out_full.view(B, N, self.n_heads, self.head_dim)
             STATS["a2_prefix_calls"] += 1
         else:
             q_unpad = C.index_first_axis(q.reshape(-1, self.n_heads, self.head_dim), indices)
             k_unpad = C.index_first_axis(k.reshape(-1, self.n_heads, self.head_dim), indices)
             v_unpad = C.index_first_axis(v.reshape(-1, self.n_heads, self.head_dim), indices)
-            out_unpad = C.flash_attn_varlen_func(q_unpad, k_unpad, v_unpad, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen,
-                                                 softmax_scale=self.scale, window_size=(self.half_window, self.half_window))
+            out_unpad = C.flash_attn_varlen_func(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                softmax_scale=self.scale,
+                window_size=(self.half_window, self.half_window),
+            )
             out = C.pad_input(out_unpad, indices, B, N)
     elif C.FLASH_ATTN_AVAILABLE:
         out = C.flash_attn_func(q, k, v, softmax_scale=self.scale, window_size=(self.half_window, self.half_window))
     else:
-        return self._katom_eager_forward(x, attention_params)                  # the dense fallback: not this module's business (esmfold2_opt.atom_swa)
+        return self._katom_eager_forward(x, attention_params)  # Without flash-attn, run the original forward.
 
     out = out.to(input_dtype).reshape(B, N, -1)
     out = out * torch.sigmoid(self.gate_proj(x_input))
     return self.out_proj(out)
 
 
-# =====================================================================================================================
-# SWAAtomBlock.forward — stock statements (:687-700) with lever a1 (hoist_adaln)
-# =====================================================================================================================
+# Block from SWAAtomBlock.forward, repeating upstream's code (:687-700), with the adaLN modulation hoisted.
 def _block_forward(self, x, c_l, attention_params):
     ctx = getattr(_CTX, "cur", None)
     if ctx is not None and ctx.get("hoist") and not torch.is_grad_enabled():
         key = (id(self), "adaln_mod", tuple(c_l.shape), c_l.dtype, str(c_l.device))
-        mod = _static(key, lambda: self.adaln_modulation(c_l))               # a1: SiLU + Linear(128->768) once per fold
+        mod = _static(key, lambda: self.adaln_modulation(c_l))
         STATS["a1_mod_uses"] += 1
     else:
         mod = self.adaln_modulation(c_l)
     if mod.dim() == 2:
         mod = mod.unsqueeze(1)
     shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = mod.chunk(6, dim=-1)
-    raw = ctx is not None and ctx.get("hoist") and not torch.is_grad_enabled() and self.__dict__.get("_katom_raw_adaln", False)
-    if raw:                                                                    # a1: `1 + scale` is step-invariant too (same add kernel, once per fold)
+    raw = (
+        ctx is not None
+        and ctx.get("hoist")
+        and not torch.is_grad_enabled()
+        and self.__dict__.get("_katom_raw_adaln", False)
+    )
+    if raw:
         C = _common()
         ka = (id(self), "one_plus_scale_a", tuple(scale_a.shape), scale_a.dtype, str(scale_a.device))
         kf = (id(self), "one_plus_scale_f", tuple(scale_f.shape), scale_f.dtype, str(scale_f.device))
         ops_a = _static(ka, lambda: 1 + scale_a)
         ops_f = _static(kf, lambda: 1 + scale_f)
-        attn_input = F.rms_norm(x, (x.shape[-1],)) * ops_a + shift_a            # _rms_adaln_raw's statements with the hoisted factor
+        # Follows _rms_adaln_raw's statements, with `1 + scale` hoisted.
+        attn_input = F.rms_norm(x, (x.shape[-1],)) * ops_a + shift_a
     else:
         attn_input = self._rms_adaln(x, scale_a, shift_a)
     attn_out = self.attn(attn_input, attention_params)
@@ -242,20 +235,21 @@ def _block_forward(self, x, c_l, attention_params):
     return x
 
 
-# =====================================================================================================================
-# ESMFold2AtomEncoder.forward (diffusion module's, structure_prediction=True) — stock statements (:825-925) + the per-fold context
-# =====================================================================================================================
+# `_encoder_forward` below repeats upstream's code from ESMFold2AtomEncoder.forward (:825-925) for
+# the diffusion module (structure_prediction=True), adding the per-fold context.
 def _is_prefix(indices):
-    """indices (sorted, unique: torch.nonzero's output) == arange(n) iff its last element is n-1 (n distinct sorted ints in [0, n-1])."""
+    """Return whether `indices` equals arange(n) by checking its last element.
+
+    Assumes sorted, unique indices, as torch.nonzero returns.
+    """
     n = int(indices.numel())
     if n == 0:
         return False
-    return int(indices[-1].item()) == n - 1                                  # one host read at the fold's step 0 (which already synchronises three times)
+    return int(indices[-1].item()) == n - 1
 
 
 def _fold_context(enc, attention_params, new_fold):
-    """Build the per-call context the blocks read: hoist flag, prefix length, rope tables. Host decisions are taken at step 0 only and kept in
-    STATE['fold'] (python values, not in the inference cache: ef2_opt asserts non-tensor cache values never change)."""
+    """Build the per-call context that the patched blocks read."""
     fold = STATE.setdefault("fold", {})
     if new_fold:
         fold.clear()
@@ -271,29 +265,65 @@ def _fold_context(enc, attention_params, new_fold):
         cos, sin = attention_params[0], attention_params[1]
         kc = (id(enc), "cos_rep", tuple(cos.shape), cos.dtype, str(cos.device))
         ks = (id(enc), "sin_signed", tuple(sin.shape), sin.dtype, str(sin.device))
-        ctx["rope"] = (_static(kc, lambda: cos.unsqueeze(2).repeat(1, 1, 1, 2)), _static(ks, lambda: torch.cat((-sin, sin), dim=-1).unsqueeze(2)))
+        ctx["rope"] = (
+            _static(kc, lambda: cos.unsqueeze(2).repeat(1, 1, 1, 2)),
+            _static(ks, lambda: torch.cat((-sin, sin), dim=-1).unsqueeze(2)),
+        )
     else:
         ctx["rope"] = None
     return ctx
 
 
-def _encoder_forward(self, ref_pos, atom_attention_mask, ref_space_uid, ref_charge, ref_element, ref_atom_name_chars, atom_to_token,
-                     r_l=None, pred_r1=None, s_i=None, z_ij=None, num_diffusion_samples=1, return_intermediates=False, inference_cache=None):
+def _encoder_forward(
+    self, ref_pos, atom_attention_mask, ref_space_uid, ref_charge, ref_element, ref_atom_name_chars, atom_to_token,
+    r_l=None,
+    pred_r1=None,
+    s_i=None,
+    z_ij=None,
+    num_diffusion_samples=1,
+    return_intermediates=False,
+    inference_cache=None,
+):
     C = _common()
-    if inference_cache is None or torch.is_grad_enabled():                   # no per-fold cache (input embedder / training): stock forward, no context
+    if inference_cache is None or torch.is_grad_enabled():
         STATS["enc_stock_calls"] += 1
-        return self._katom_eager_forward(ref_pos, atom_attention_mask, ref_space_uid, ref_charge, ref_element, ref_atom_name_chars, atom_to_token,
-                                         r_l=r_l, pred_r1=pred_r1, s_i=s_i, z_ij=z_ij, num_diffusion_samples=num_diffusion_samples,
-                                         return_intermediates=return_intermediates, inference_cache=inference_cache)
+        STATE.pop("dec_link", None)  # Drop `dec_link` so the decoder can't reuse a stale context.
+        return self._katom_eager_forward(
+            ref_pos,
+            atom_attention_mask,
+            ref_space_uid,
+            ref_charge,
+            ref_element,
+            ref_atom_name_chars,
+            atom_to_token,
+            r_l=r_l,
+            pred_r1=pred_r1,
+            s_i=s_i,
+            z_ij=z_ij,
+            num_diffusion_samples=num_diffusion_samples,
+            return_intermediates=return_intermediates,
+            inference_cache=inference_cache,
+        )
     B, N = ref_pos.shape[:2]
     layer_cache = inference_cache.setdefault("atomencoder", {})
     new_fold = len(layer_cache) == 0
-    if new_fold:                                                              # step 0 of a sample() call: the stock cache fill (:851-885), verbatim
+    if new_fold:  # Step 0 of sample() runs upstream's cache fill (:851-885), verbatim.
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("ef2_atom: empty atom-encoder inference cache during CUDA-graph capture (step 0 must run eagerly)")
-        _FOLD["n"] += 1; STATS["folds"] += 1
-        atom_feats = torch.cat([ref_pos, ref_charge.unsqueeze(-1), atom_attention_mask.unsqueeze(-1), ref_element,
-                                ref_atom_name_chars.reshape(B, N, C.MAX_CHARS * C.CHAR_VOCAB_SIZE)], dim=-1)
+            raise RuntimeError(
+                "ef2_atom: empty atom-encoder inference cache during CUDA-graph capture (step 0 must run eagerly)"
+            )
+        _FOLD["n"] += 1
+        STATS["folds"] += 1
+        atom_feats = torch.cat(
+            [
+                ref_pos,
+                ref_charge.unsqueeze(-1),
+                atom_attention_mask.unsqueeze(-1),
+                ref_element,
+                ref_atom_name_chars.reshape(B, N, C.MAX_CHARS * C.CHAR_VOCAB_SIZE),
+            ],
+            dim=-1,
+        )
         c_base = self.atom_norm(self.atom_linear(atom_feats))
         cos, sin = self.atom_transformer._build_3d_rope(ref_pos, ref_space_uid)
         cos = cos.repeat_interleave(num_diffusion_samples, 0)
@@ -319,30 +349,42 @@ def _encoder_forward(self, ref_pos, atom_attention_mask, ref_space_uid, ref_char
     ctx = _fold_context(self, attention_params, new_fold)
     if _CFG["fused_block"] and not return_intermediates:
         atom_to_token_exp = layer_cache["atom_to_token_exp"]
-        res = _encoder_fused(self, layer_cache, c_base, attention_params, mask_exp, n_tokens, atom_to_token_exp, r_l, pred_r1, num_diffusion_samples, new_fold)
+        res = _encoder_fused(
+            self, layer_cache, c_base, attention_params, mask_exp, n_tokens, atom_to_token_exp, r_l, pred_r1,
+            num_diffusion_samples, new_fold,
+        )
         if res is not None:
             a, q, c, fs = res
-            STATE["dec_link"] = {"c_ptr": c.data_ptr(), "c_shape": tuple(c.shape), "ctx": ctx, "atom_to_token_ptr": atom_to_token.data_ptr(),
-                                 "atom_to_token_exp": atom_to_token_exp, "nds": num_diffusion_samples, "fs": fs}
+            STATE["dec_link"] = {
+                "c_ptr": c.data_ptr(),
+                "c_shape": tuple(c.shape),
+                "ctx": ctx,
+                "atom_to_token_ptr": atom_to_token.data_ptr(),
+                "atom_to_token_exp": atom_to_token_exp,
+                "nds": num_diffusion_samples,
+                "fs": fs,
+            }
             return a, q, c, attention_params, []
         STATS["a5_layout_fallbacks"] += 1
     one = (num_diffusion_samples == 1) and _CFG["skip_copies"]
     c = c_base
     q = c
     if self.structure_prediction and r_l is not None:
-        q = q if one else q.repeat_interleave(num_diffusion_samples, 0)          # a4
+        q = q if one else q.repeat_interleave(num_diffusion_samples, 0)
         if pred_r1 is None:
             pred_r1 = torch.zeros_like(r_l)
         r_input = torch.cat([r_l, pred_r1], dim=-1)
         r_to_q = self.coords_linear(r_input)
         q = q + r_to_q
-    c = c if one else c.repeat_interleave(num_diffusion_samples, 0)              # a4
+    c = c if one else c.repeat_interleave(num_diffusion_samples, 0)
     if one:
         STATS["a4_copies_skipped"] += 2
 
     _CTX.cur = ctx
     try:
-        result = self.atom_transformer(q_l=q, c_l=c, attention_params=attention_params, return_intermediates=return_intermediates)
+        result = self.atom_transformer(
+            q_l=q, c_l=c, attention_params=attention_params, return_intermediates=return_intermediates
+        )
     finally:
         _CTX.cur = None
     if return_intermediates:
@@ -352,31 +394,59 @@ def _encoder_forward(self, ref_pos, atom_attention_mask, ref_space_uid, ref_char
         intermediates = []
 
     q_to_a = F.relu(self.atom_to_token_linear(q))
-    atom_to_token_exp = layer_cache["atom_to_token_exp"] if "atom_to_token_exp" in layer_cache else atom_to_token.repeat_interleave(num_diffusion_samples, 0)
+    atom_to_token_exp = (
+        layer_cache["atom_to_token_exp"]
+        if "atom_to_token_exp" in layer_cache
+        else atom_to_token.repeat_interleave(num_diffusion_samples, 0)
+    )
     a = C.scatter_atom_to_token(q_to_a, atom_to_token_exp, n_tokens, atom_mask=mask_exp.bool())
-    # hand the decoder of this step what it needs to run the same levers (it receives no inference cache): keyed by the c tensor it will be given
-    STATE["dec_link"] = {"c_ptr": c.data_ptr(), "c_shape": tuple(c.shape), "ctx": ctx, "atom_to_token_ptr": atom_to_token.data_ptr(),
-                         "atom_to_token_exp": atom_to_token_exp, "nds": num_diffusion_samples}
+    # The decoder receives no inference cache, so pass it this step's context keyed by `c`.
+    STATE["dec_link"] = {
+        "c_ptr": c.data_ptr(),
+        "c_shape": tuple(c.shape),
+        "ctx": ctx,
+        "atom_to_token_ptr": atom_to_token.data_ptr(),
+        "atom_to_token_exp": atom_to_token_exp,
+        "nds": num_diffusion_samples,
+    }
     return a, q, c, attention_params, intermediates
 
 
-# =====================================================================================================================
-# ESMFold2AtomDecoder.forward — stock statements (:970-1002); levers through the context the encoder of the same step left
-# =====================================================================================================================
-def _decoder_forward(self, a_i, q_l, c_l, p_lm, atom_to_token, atom_attention_mask, num_diffusion_samples=1, return_intermediates=False):
+# Decoder from ESMFold2AtomDecoder.forward, repeating upstream's code (:970-1002), with the context
+# left by this step's encoder.
+def _decoder_forward(
+    self, a_i, q_l, c_l, p_lm, atom_to_token, atom_attention_mask, num_diffusion_samples=1, return_intermediates=False
+):
     C = _common()
     link = STATE.get("dec_link")
-    ok = (link is not None and not torch.is_grad_enabled() and link["c_ptr"] == c_l.data_ptr() and link["c_shape"] == tuple(c_l.shape)
-          and link["nds"] == num_diffusion_samples)
+    ok = (
+        link is not None
+        and not torch.is_grad_enabled()
+        and link["c_ptr"] == c_l.data_ptr()
+        and link["c_shape"] == tuple(c_l.shape)
+        and link["nds"] == num_diffusion_samples
+    )
     if not ok:
         STATS["dec_stock_calls"] += 1
-        return self._katom_eager_forward(a_i, q_l, c_l, p_lm, atom_to_token, atom_attention_mask, num_diffusion_samples=num_diffusion_samples,
-                                         return_intermediates=return_intermediates)
-    if link.get("fs") is not None and not return_intermediates and link["atom_to_token_ptr"] == atom_to_token.data_ptr():
-        r_l = _decoder_fused(self, a_i, q_l, c_l, link["fs"], num_diffusion_samples)     # a5: fused decoder (same fold state as the encoder of this step)
+        return self._katom_eager_forward(
+            a_i,
+            q_l,
+            c_l,
+            p_lm,
+            atom_to_token,
+            atom_attention_mask,
+            num_diffusion_samples=num_diffusion_samples,
+            return_intermediates=return_intermediates,
+        )
+    if (
+        link.get("fs") is not None
+        and not return_intermediates
+        and link["atom_to_token_ptr"] == atom_to_token.data_ptr()
+    ):
+        r_l = _decoder_fused(self, a_i, q_l, c_l, link["fs"], num_diffusion_samples)
         return r_l, []
     if _CFG["skip_copies"] and link["atom_to_token_ptr"] == atom_to_token.data_ptr():
-        atom_to_token_exp = link["atom_to_token_exp"]                             # a4: the encoder's cached expansion (same values)
+        atom_to_token_exp = link["atom_to_token_exp"]
         STATS["a4_copies_skipped"] += 1
     else:
         atom_to_token_exp = atom_to_token.repeat_interleave(num_diffusion_samples, 0)
@@ -386,7 +456,9 @@ def _decoder_forward(self, a_i, q_l, c_l, p_lm, atom_to_token, atom_attention_ma
 
     _CTX.cur = link["ctx"]
     try:
-        result = self.atom_transformer(q_l=q_l, c_l=c_l, attention_params=p_lm, return_intermediates=return_intermediates)
+        result = self.atom_transformer(
+            q_l=q_l, c_l=c_l, attention_params=p_lm, return_intermediates=return_intermediates
+        )
     finally:
         _CTX.cur = None
     if return_intermediates:
@@ -399,18 +471,9 @@ def _decoder_forward(self, a_i, q_l, c_l, p_lm, atom_to_token, atom_attention_ma
     return r_l, intermediates
 
 
-# =====================================================================================================================
-# a5 fused_block / a6 seg_mean — Triton kernels (fast tier). One SWAAtomBlock = 3 kernels:
-#   K1 _k1_pre_attn : [prologue: x = base + coords_linear(r) | base + gather(token->atom)] rms-adaLN(shift_a, scale_a) -> QKV GEMM -> per-head
-#                     rms-norm(q,k) -> 3D RoPE -> bf16 q|k|v [M,384];  gate = sigmoid(xn @ Wg^T) fp32 [M,128]
-#   K2 _k2_swa      : sliding-window (|i-j| <= 64 within a batch row's valid prefix) softmax attention for a 64-query tile x 4 heads (bf16 operands,
-#                     fp32 accumulate — the precision class of stock's flash call) -> * gate -> @ Wo^T -> x + gate_a * y   (fp32 residual stream)
-#   K3 _k3_ffn      : rms-adaLN(shift_f, scale_f) -> W_up GEMM -> silu(x1)*x2 -> W_down GEMM -> x + gate_f * y  [+ decoder head: LayerNorm -> 128->3]
-#   K4 _k4_a2t      : encoder tail relu(q @ W_a2t^T) averaged over each token's (contiguous, sorted) valid atoms — GEMM + relu + segment mean, no atomics
-# GEMM precision (sub-lever gemm=): 'ieee' fp32 FMA dots (fp32-faithful, different summation order than cuBLAS), 'tf32x3' split-emulated fp32 on tensor
-# cores, 'tf32', 'bf16' (bf16 operands, fp32 accumulate). The attention products are bf16 x bf16 -> fp32 in every setting (as stock: q,k,v are cast
-# to bf16 before flash-attn); the attention OUTPUT stays fp32 here (stock rounds it to bf16) — strictly more precise, tolerance class.
-# =====================================================================================================================
+# Fused Triton kernels for `fused_block` and `seg_mean`.
+#
+# Unlike upstream, the attention output stays in fp32 unless `gemm` is bf16.
 _TRITON = {"ok": None, "why": ""}
 
 
@@ -418,9 +481,11 @@ def _triton():
     if _TRITON["ok"] is None:
         try:
             import triton, triton.language as tl  # noqa: F401
+
             _TRITON["ok"] = True
         except Exception as e:  # noqa: BLE001
-            _TRITON["ok"] = False; _TRITON["why"] = f"{type(e).__name__}: {e}"
+            _TRITON["ok"] = False
+            _TRITON["why"] = f"{type(e).__name__}: {e}"
     return _TRITON["ok"]
 
 
@@ -431,14 +496,20 @@ if _triton():
     @triton.jit
     def _mm(a, b, PREC: tl.constexpr, LOWP: tl.constexpr):
         if LOWP:
-            return tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+            return tl.dot(a.to(b.dtype), b)
         else:
             return tl.dot(a, b, input_precision=PREC)
 
     @triton.jit(do_not_specialize=["M", "N", "L", "S"])
-    def _k1_pre_attn(X, BASE, R, PR, WC, T2A, TOK, MOD, W1, COS, SIN, QKV, GATE,
-                     M, N, L, S, mod_stride, eps,
-                     PRO: tl.constexpr, HAS_PR: tl.constexpr, PREC: tl.constexpr, LOWP: tl.constexpr, BM: tl.constexpr):
+    def _k1_pre_attn(
+        X, BASE, R, PR, WC, T2A, TOK, MOD, W1, COS, SIN, QKV, GATE,
+        M, N, L, S, mod_stride, eps,
+        PRO: tl.constexpr,
+        HAS_PR: tl.constexpr,
+        PREC: tl.constexpr,
+        LOWP: tl.constexpr,
+        BM: tl.constexpr,
+    ):
         pid = tl.program_id(0)
         rows = pid * BM + tl.arange(0, BM)
         rm = rows < M
@@ -452,7 +523,7 @@ if _triton():
             p = rows % N
             bq = rows // N
             if PRO == 1:
-                brow = (bq // S) * N + p                                        # base c is [B, N, 128]; rows run over B*S samples
+                brow = (bq // S) * N + p  # Broadcast `BASE` over the S diffusion samples.
                 x = tl.load(BASE + brow[:, None] * 128 + cols[None, :], mask=rm[:, None], other=0.0)
                 for c in tl.static_range(3):
                     r_c = tl.load(R + rows * 3 + c, mask=rm, other=0.0)
@@ -478,7 +549,7 @@ if _triton():
         csb = tl.reshape(tl.broadcast_to(cs[:, None, :], (BM, 4, 16)), (BM, 64))
         snb = tl.reshape(tl.broadcast_to(sn[:, None, :], (BM, 4, 16)), (BM, 64))
         colo = (j64 // 16) * 32 + (j64 % 16)
-        for part in tl.static_range(2):                                         # q, k: two half-GEMMs (rotary halves), rms-norm per head, rope
+        for part in tl.static_range(2):
             w1 = tl.load(W1 + (part * 128 + j64)[:, None] * 128 + cols[None, :])
             w2 = tl.load(W1 + (part * 128 + 64 + j64)[:, None] * 128 + cols[None, :])
             a1 = _mm(xn, tl.trans(w1), PREC, LOWP)
@@ -503,11 +574,10 @@ if _triton():
         tl.store(GATE + xptr, g, mask=rm[:, None])
 
     @triton.jit(do_not_specialize=["N", "n_tiles"])
-    def _k2_swa(QKV, GATE, SEQLEN, O, N, n_tiles, scale,
-                HW: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, OBF: tl.constexpr):
-        """one (query tile, head): window-128 softmax attention off the bf16 q|k|v rows of K1 (bf16 x bf16 -> fp32, online softmax over <= 3 key
-        tiles), * gate (sigmoid already applied by K1) -> O[:, h*32:(h+1)*32] (bf16 when the out_proj GEMM of K3 takes bf16 operands, else fp32);
-        rows past the batch row's valid prefix write 0."""
+    def _k2_swa(
+        QKV, GATE, SEQLEN, O, N, n_tiles, scale, HW: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, OBF: tl.constexpr
+    ):
+        """Compute gated sliding-window attention for one (query tile, head)."""
         pid = tl.program_id(0)
         h = tl.program_id(1)
         b = pid // n_tiles
@@ -546,15 +616,20 @@ if _triton():
         g = tl.load(GATE + rows[:, None] * 128 + h * 32 + d32[None, :], mask=inrow[:, None], other=0.0)
         o = tl.where(qvalid[:, None], o * g, 0.0)
         if OBF:
-            tl.store(O + rows[:, None] * 128 + h * 32 + d32[None, :], o.to(tl.bfloat16), mask=inrow[:, None])
+            tl.store(O + rows[:, None] * 128 + h * 32 + d32[None, :], o.to(O.dtype.element_ty), mask=inrow[:, None])
         else:
             tl.store(O + rows[:, None] * 128 + h * 32 + d32[None, :], o, mask=inrow[:, None])
 
     @triton.jit(do_not_specialize=["M"])
-    def _k3_ffn(X, O, WOT, MOD, WUP, WDNT, XOUT, M, mod_stride, eps, LNW, LNB, WH, ROUT, ln_eps,
-                HEAD: tl.constexpr, PREC: tl.constexpr, LOWP: tl.constexpr, BM: tl.constexpr, BC: tl.constexpr):
-        """x2 = x + gate_a * (o @ Wo^T)  [attention out_proj + gated residual];  x3 = x2 + gate_f * W_down(silu*mul(W_up(rms-adaLN_f(x2))))
-        [+ HEAD: r = LayerNorm(x3) @ Wh^T, the decoder's output head]."""
+    def _k3_ffn(
+        X, O, WOT, MOD, WUP, WDNT, XOUT, M, mod_stride, eps, LNW, LNB, WH, ROUT, ln_eps,
+        HEAD: tl.constexpr,
+        PREC: tl.constexpr,
+        LOWP: tl.constexpr,
+        BM: tl.constexpr,
+        BC: tl.constexpr,
+    ):
+        """Apply out_proj and the FFN with gated residuals, then optionally the decoder head."""
         pid = tl.program_id(0)
         rows = pid * BM + tl.arange(0, BM)
         rm = rows < M
@@ -596,8 +671,21 @@ if _triton():
                 tl.store(ROUT + rows * 3 + c3, r, mask=rm)
 
     @triton.jit(do_not_specialize=["N", "L", "n_ttiles"])
-    def _k4_a2t(Q, WA, TSTART, OUT, N, L, n_ttiles,
-                DT: tl.constexpr, BT: tl.constexpr, BA: tl.constexpr, BD: tl.constexpr, PREC: tl.constexpr, LOWP: tl.constexpr):
+    def _k4_a2t(
+        Q,
+        WA,
+        TSTART,
+        OUT,
+        N,
+        L,
+        n_ttiles,
+        DT: tl.constexpr,
+        BT: tl.constexpr,
+        BA: tl.constexpr,
+        BD: tl.constexpr,
+        PREC: tl.constexpr,
+        LOWP: tl.constexpr,
+    ):
         pid = tl.program_id(0)
         pc = tl.program_id(1)
         b = pid // n_ttiles
@@ -611,29 +699,31 @@ if _triton():
         a_hi = tl.load(TSTART + b * (L + 1) + tl.minimum(t0 + BT, L))
         cols = tl.arange(0, 128)
         dcols = pc * BD + tl.arange(0, BD)
-        w = tl.load(WA + dcols[:, None] * 128 + cols[None, :])                 # [BD, 128] rows of W_a2t [DT, 128]
+        w = tl.load(WA + dcols[:, None] * 128 + cols[None, :])  # [BD, 128] slice of the atom_to_token_linear weight.
         acc = tl.zeros((BT, BD), dtype=tl.float32)
         for a0 in range(a_lo, a_hi, BA):
             arow = a0 + tl.arange(0, BA)
             ain = arow < a_hi
             qt = tl.load(Q + (b * N + arow)[:, None] * 128 + cols[None, :], mask=ain[:, None], other=0.0)
-            h = _mm(qt, tl.trans(w), PREC, LOWP)                              # [BA, BD]
-            h = tl.maximum(h, 0.0)
+            h = _mm(qt, tl.trans(w), PREC, LOWP)  # [BA, BD]
+            h = tl.maximum(h, 0.0, propagate_nan=tl.PropagateNan.ALL)  # Propagate NaN like torch.relu.
             sel = (arow[None, :] >= st[:, None]) & (arow[None, :] < en[:, None]) & ain[None, :] & tin[:, None]
-            acc += tl.dot(sel.to(tl.float32), h, input_precision="ieee")     # exact 0/1 selection: segment sums
+            # Per-token segment sums as a matmul with a 0/1 mask.
+            acc += tl.dot(sel.to(tl.float32), h, input_precision="ieee")
         cnt = (en - st).to(tl.float32)
         res = tl.where(cnt[:, None] > 0, acc / tl.maximum(cnt, 1.0)[:, None], 0.0)
         tl.store(OUT + (b * L + toks)[:, None] * DT + dcols[None, :], res, mask=tin[:, None])
 
-
-    # ---------------------------------------------------------------------------------------------------------------
-    # hybrid path (a5 fused_ew): fp32 cuBLAS GEMMs stay (F.linear, the stock kernels); everything between them is fused
-    # ---------------------------------------------------------------------------------------------------------------
+    # Hybrid path: fp32 cuBLAS GEMMs with fused Triton kernels between them.
     @triton.jit(do_not_specialize=["M", "N", "L", "S"])
-    def _e1_adaln(X, XN, BASE, R, PR, WC, T2A, TOK, XP, YP, MODG, goff, MODS, soff, scoff,
-                  M, N, L, S, mod_stride, eps,
-                  PRO: tl.constexpr, HAS_PR: tl.constexpr, BM: tl.constexpr):
-        """x = [X | c+coords_linear(r) | base+gather(t2a) | xp + gate*yp] ; store x (PRO != 0) ; XN = rms_norm(x)*(1+scale)+shift."""
+    def _e1_adaln(
+        X, XN, BASE, R, PR, WC, T2A, TOK, XP, YP, MODG, goff, MODS, soff, scoff,
+        M, N, L, S, mod_stride, eps,
+        PRO: tl.constexpr,
+        HAS_PR: tl.constexpr,
+        BM: tl.constexpr,
+    ):
+        """Load or compute x depending on PRO, then write adaLN(x) to XN."""
         pid = tl.program_id(0)
         rows = pid * BM + tl.arange(0, BM)
         rm = rows < M
@@ -679,7 +769,7 @@ if _triton():
 
     @triton.jit
     def _rope_norm_half(a1, a2, cs, sn, eps):
-        """per-head rms-norm over the 32 = 16 + 16 channels, then rotary on the (d, d+16) pairs; returns bf16 halves."""
+        """Apply RMSNorm and RoPE to a head split into two halves."""
         ssum = tl.sum(a1 * a1, axis=1) + tl.sum(a2 * a2, axis=1)
         rs = 1.0 / tl.sqrt_rn(ssum / 32 + eps)
         a1 = a1 * rs[:, None]
@@ -689,11 +779,13 @@ if _triton():
         return o1.to(tl.bfloat16), o2.to(tl.bfloat16)
 
     @triton.jit(do_not_specialize=["N", "n_tiles"])
-    def _e2_attn(QKVG, COS, SIN, SEQLEN, O, N, n_tiles, scale, eps,
-                 HW: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
-        """one (query tile, head) straight off the fp32 [M,512] QKV|gate GEMM output: qk rms-norm + 3D RoPE + bf16 cast on load (query tile once,
-        key tiles per visit), bf16 x bf16 -> fp32 products (stock's precision class), online softmax, * sigmoid(gate) -> O fp32 [M, h*32:(h+1)*32];
-        rows outside the batch row's valid prefix write 0 (pad_input's rows)."""
+    def _e2_attn(
+        QKVG, COS, SIN, SEQLEN, O, N, n_tiles, scale, eps, HW: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr
+    ):
+        """Compute gated windowed attention for one (query tile, head).
+
+        QKVG is the fp32 [M, 512] GEMM output.
+        """
         pid = tl.program_id(0)
         h = tl.program_id(1)
         b = pid // n_tiles
@@ -725,7 +817,9 @@ if _triton():
             csk = tl.load(COS + krows[:, None] * 16 + c16[None, :], mask=kin[:, None], other=0.0).to(tl.float32)
             snk = tl.load(SIN + krows[:, None] * 16 + c16[None, :], mask=kin[:, None], other=0.0).to(tl.float32)
             k1, k2 = _rope_norm_half(ka, kb, csk, snk, eps)
-            v = tl.load(QKVG + krows[:, None] * 512 + 256 + h * 32 + d32[None, :], mask=kin[:, None], other=0.0).to(tl.bfloat16)
+            v = tl.load(QKVG + krows[:, None] * 512 + 256 + h * 32 + d32[None, :], mask=kin[:, None], other=0.0).to(
+                tl.bfloat16
+            )
             sc = (tl.dot(q1, tl.trans(k1)) + tl.dot(q2, tl.trans(k2))) * scale
             diff = kpos[None, :] - prow[:, None]
             allowed = kin[None, :] & (diff <= HW) & (diff >= -HW)
@@ -755,8 +849,9 @@ if _triton():
         tl.store(H + rows[:, None] * 256 + cols[None, :], h, mask=rm[:, None])
 
     @triton.jit(do_not_specialize=["M"])
-    def _e5_residual(XP, YP, MOD, goff, XOUT, M, mod_stride, LNW, LNB, WH, ROUT, ln_eps,
-                     HEAD: tl.constexpr, BM: tl.constexpr):
+    def _e5_residual(
+        XP, YP, MOD, goff, XOUT, M, mod_stride, LNW, LNB, WH, ROUT, ln_eps, HEAD: tl.constexpr, BM: tl.constexpr
+    ):
         pid = tl.program_id(0)
         rows = pid * BM + tl.arange(0, BM)
         rm = rows < M
@@ -781,7 +876,7 @@ if _triton():
 
     @triton.jit(do_not_specialize=["N", "L"])
     def _e6_segmean(HT, TSTART, OUT, N, L, DT: tl.constexpr, BA: tl.constexpr, BD: tl.constexpr):
-        """OUT[b, t, cols] = mean over the token's valid atoms a in [tstart[t], tstart[t+1]) of relu(HT[b*N + a, cols]); 0 for atom-less tokens."""
+        """Average relu(HT) over each token's atoms, giving 0 for tokens without atoms."""
         pid = tl.program_id(0)
         pc = tl.program_id(1)
         b = pid // L
@@ -794,14 +889,16 @@ if _triton():
             arow = a0 + tl.arange(0, BA)
             ain = arow < en
             h = tl.load(HT + (b * N + arow)[:, None] * DT + dcols[None, :], mask=ain[:, None], other=0.0)
-            acc += tl.sum(tl.maximum(h, 0.0), axis=0)
+            acc += tl.sum(tl.maximum(h, 0.0, propagate_nan=tl.PropagateNan.ALL), axis=0)
         cnt = (en - st).to(tl.float32)
         res = tl.where(cnt > 0, acc / tl.maximum(cnt, 1.0), 0.0)
         tl.store(OUT + (b * L + t) * DT + dcols, res)
 
 
-_K = {"BM": 64, "BK": 64, "BC": 64, "BT": 16, "BA": 32, "BD": 128, "warps1": 8, "warps2": 4, "warps3": 8, "warps4": 4,
-      "EBM": 16, "ewarps": 4, "ABM": 64, "ABK": 64, "awarps": 4, "SBA": 8, "SBD": 256, "SMS": 132}
+_K = {
+    "BM": 64, "BK": 64, "BC": 64, "BT": 16, "BA": 32, "BD": 128, "warps1": 8, "warps2": 4, "warps3": 8, "warps4": 4,
+    "EBM": 16, "ewarps": 4, "ABM": 64, "ABK": 64, "awarps": 4, "SBA": 8, "SBD": 256, "SMS": 132,
+}
 
 
 def _sm_count():
@@ -812,7 +909,7 @@ def _sm_count():
 
 
 def _hy_weights(blk):
-    """fp32 weight views for the hybrid path: W1 = [Wq; Wk; Wv; Wgate] (512,128) for one merged projection GEMM; the rest are the stock Parameters."""
+    """Return cached hybrid-path weights, with q|k|v|gate merged into one [512, 128] matrix."""
     pk = blk.__dict__.get("_katom_hy")
     if pk is None:
         at = blk.attn
@@ -824,9 +921,11 @@ def _hy_weights(blk):
 
 
 def _hy_coder(blocks, fs, x0=None, prologue=None, head=None):
-    """Run a stack of SWAAtomBlocks on the hybrid kernels. x0: [M,128] fp32 residual input (PRO 0) or None with a prologue (coords | gather).
-    Returns (x_out [M,128] fp32, head_out [M,3] | None). Per block: E1(adaln; fused with the previous block's residual) -> GEMM(qkv|gate) ->
-    E2(attention) -> GEMM(out_proj) -> E1(residual + adaln_f) -> GEMM(w_up) -> E4(swiglu) -> GEMM(w_down); then E5 (last residual [+ head])."""
+    """Run a stack of SWAAtomBlocks with cuBLAS GEMMs and fused Triton kernels.
+
+    Returns:
+        (x_out [M, 128], head_out [M, 3] or None).
+    """
     M, N = fs["M"], fs["N"]
     mods = fs["mods"]
     dev = fs["cos"].device
@@ -837,86 +936,140 @@ def _hy_coder(blocks, fs, x0=None, prologue=None, head=None):
     n_tiles = triton.cdiv(N, ABM)
     f32 = dict(dtype=torch.float32, device=dev)
     x = x0
-    xp = yp = None; gprev = None                    # pending residual of the previous block: x = xp + mod_prev[:, 640:768] * yp
+    # Pending residual of the previous block: x = xp + gate_f * yp.
+    xp = yp = None
+    gprev = None
     for i, blk in enumerate(blocks):
         pk = _hy_weights(blk)
-        mod = mods[i]; ms_ = mod.stride(0)
+        mod = mods[i]
+        ms_ = mod.stride(0)
         xn = torch.empty(M, 128, **f32)
         if i == 0:
             if prologue is None:
-                _e1_adaln[grid_e](x, xn, x, x, x, x, x, x, x, x, mod, 0, mod, 0, 128, M, N, 1, 1, ms_, eps, PRO=0, HAS_PR=False, BM=EBM, num_warps=ew)
+                _e1_adaln[grid_e](
+                    x, xn, x, x, x, x, x, x, x, x, mod, 0, mod, 0, 128, M, N, 1, 1, ms_, eps,
+                    PRO=0,
+                    HAS_PR=False,
+                    BM=EBM,
+                    num_warps=ew,
+                )
             elif prologue[0] == "coords":
                 _, base, r, pr, wc, S = prologue
                 x = torch.empty(M, 128, **f32)
-                _e1_adaln[grid_e](x, xn, base, r, pr if pr is not None else r, wc, x, x, x, x, mod, 0, mod, 0, 128, M, N, 1, S, ms_, eps,
-                                  PRO=1, HAS_PR=pr is not None, BM=EBM, num_warps=ew)
+                _e1_adaln[grid_e](
+                    x, xn, base, r, pr if pr is not None else r, wc, x, x, x, x, mod, 0, mod, 0,
+                    128, M, N, 1, S, ms_, eps,
+                    PRO=1,
+                    HAS_PR=pr is not None,
+                    BM=EBM,
+                    num_warps=ew,
+                )
             else:
                 _, base, t2a, tok, L = prologue
                 x = torch.empty(M, 128, **f32)
-                _e1_adaln[grid_e](x, xn, base, x, x, x, t2a, tok, x, x, mod, 0, mod, 0, 128, M, N, L, 1, ms_, eps, PRO=2, HAS_PR=False, BM=EBM, num_warps=ew)
+                _e1_adaln[grid_e](
+                    x, xn, base, x, x, x, t2a, tok, x, x, mod, 0, mod, 0, 128, M, N, L, 1, ms_, eps,
+                    PRO=2,
+                    HAS_PR=False,
+                    BM=EBM,
+                    num_warps=ew,
+                )
         else:
-            x = torch.empty(M, 128, **f32)          # x = xp + gate_f(prev) * yp, then this block's adaln_a
-            _e1_adaln[grid_e](x, xn, x, x, x, x, x, x, xp, yp, gprev, 640, mod, 0, 128, M, N, 1, 1, ms_, eps, PRO=3, HAS_PR=False, BM=EBM, num_warps=ew)
-        qkvg = F.linear(xn, pk["W1"])                                            # [M, 512] fp32 (cuBLAS)
+            x = torch.empty(M, 128, **f32)  # Fuse the previous block's residual with this block's adaLN.
+            _e1_adaln[grid_e](
+                x, xn, x, x, x, x, x, x, xp, yp, gprev, 640, mod, 0, 128, M, N, 1, 1, ms_, eps,
+                PRO=3,
+                HAS_PR=False,
+                BM=EBM,
+                num_warps=ew,
+            )
+        qkvg = F.linear(xn, pk["W1"])  # [M, 512] fp32
         o = torch.empty(M, 128, **f32)
-        _e2_attn[(fs["Bp"] * n_tiles, 4)](qkvg, fs["cos"], fs["sin"], fs["seqlen"], o, N, n_tiles, float(blk.attn.scale), eps,
-                                         HW=int(blk.attn.half_window), BM=ABM, BK=_K["ABK"], num_warps=_K["awarps"])
-        y = F.linear(o, pk["Wo"])                                                # [M, 128]  (stock out_proj kernel)
-        x2 = torch.empty(M, 128, **f32); xn2 = torch.empty(M, 128, **f32)
-        _e1_adaln[grid_e](x2, xn2, x2, x2, x2, x2, x2, x2, x, y, mod, 256, mod, 384, 512, M, N, 1, 1, ms_, eps, PRO=3, HAS_PR=False, BM=EBM, num_warps=ew)
-        up = F.linear(xn2, pk["Wup"])                                            # [M, 512]  (stock w_up kernel)
+        _e2_attn[(fs["Bp"] * n_tiles, 4)](
+            qkvg, fs["cos"], fs["sin"], fs["seqlen"], o, N, n_tiles, float(blk.attn.scale), eps,
+            HW=int(blk.attn.half_window),
+            BM=ABM,
+            BK=_K["ABK"],
+            num_warps=_K["awarps"],
+        )
+        y = F.linear(o, pk["Wo"])  # [M, 128]
+        x2 = torch.empty(M, 128, **f32)
+        xn2 = torch.empty(M, 128, **f32)
+        _e1_adaln[grid_e](
+            x2, xn2, x2, x2, x2, x2, x2, x2, x, y, mod, 256, mod, 384, 512, M, N, 1, 1, ms_, eps,
+            PRO=3,
+            HAS_PR=False,
+            BM=EBM,
+            num_warps=ew,
+        )
+        up = F.linear(xn2, pk["Wup"])  # [M, 512]
         hmid = torch.empty(M, 256, **f32)
         _e4_swiglu[grid_e](up, hmid, M, BM=EBM, num_warps=ew)
-        y2 = F.linear(hmid, pk["Wdn"])                                           # [M, 128]  (stock w_down kernel)
+        y2 = F.linear(hmid, pk["Wdn"])  # [M, 128]
         xp, yp, gprev = x2, y2, mod
     xout = torch.empty(M, 128, **f32)
     if head is None:
-        _e5_residual[grid_e](xp, yp, gprev, 640, xout, M, gprev.stride(0), xp, xp, xp, xp, 0.0, HEAD=False, BM=EBM, num_warps=ew)
+        _e5_residual[grid_e](
+            xp, yp, gprev, 640, xout, M, gprev.stride(0), xp, xp, xp, xp, 0.0, HEAD=False, BM=EBM, num_warps=ew
+        )
         return xout, None
     lnw, lnb, wh, ln_eps = head
     rout = torch.empty(M, 3, **f32)
-    _e5_residual[grid_e](xp, yp, gprev, 640, xout, M, gprev.stride(0), lnw, lnb, wh, rout, float(ln_eps), HEAD=True, BM=EBM, num_warps=ew)
+    _e5_residual[grid_e](
+        xp, yp, gprev, 640, xout, M, gprev.stride(0), lnw, lnb, wh, rout, float(ln_eps), HEAD=True, BM=EBM, num_warps=ew
+    )
     return xout, rout
 
 
 def _prec():
-    """(triton input_precision, low-precision operands) of the fused tensor-core GEMMs for the configured gemm= value."""
+    """Return tl.dot's input_precision and whether to cast operands to low precision."""
     g = _CFG["gemm"]
-    if g == "bf16":
+    if g in ("bf16", "fp16"):
         return "ieee", True
     if g == "tf32":
         return "tf32", False
     if g == "tf32x3":
         return "tf32x3", False
-    raise ValueError(f"ef2_atom: gemm={g!r} has no fused tensor-core path (known: {GEMM_PRECISIONS}; 'fp32' is the cuBLAS hybrid)")
+    raise ValueError(
+        f"ef2_atom: gemm={g!r} is not supported by the fused tensor-core kernels, expected one of "
+        f"{GEMM_PRECISIONS} other than 'fp32'"
+    )
+
+
+def _operands():
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}.get(_CFG["gemm"], torch.float32)
 
 
 def _pack_block(blk, lowp):
-    """Per-block weight packs for the fused kernels (built once; plain attributes, not parameters/buffers)."""
-    key = ("bf16" if lowp else "fp32")
+    """Build and cache a block's packed weights for the fused kernels."""
+    key = _CFG["gemm"] if lowp else "fp32"
     packs = blk.__dict__.setdefault("_katom_packs", {})
     if key in packs:
         return packs[key]
     at = blk.attn
     H, hd = at.n_heads, at.head_dim
     assert H * hd == 128 and hd == 32 and H == 4, (H, hd)
-    W = at.Wqkv.weight.detach().float()                                      # [384, 128] rows (3, H, hd)
+    W = at.Wqkv.weight.detach().float()
     idx1 = torch.tensor([h * hd + d for h in range(H) for d in range(hd // 2)], device=W.device)
     idx2 = idx1 + hd // 2
     Wq, Wk, Wv = W[0:128], W[128:256], W[256:384]
-    W1 = torch.cat([Wq[idx1], Wq[idx2], Wk[idx1], Wk[idx2], Wv, at.gate_proj.weight.detach().float()], 0).contiguous()   # [512, 128]
-    WoT = at.out_proj.weight.detach().float().t().contiguous()              # [128 in, 128 out]
-    Wup = blk.ffn.w_up.weight.detach().float().contiguous()                  # [512, 128]
-    WdnT = blk.ffn.w_down.weight.detach().float().t().contiguous()           # [256, 128]
-    assert tuple(W1.shape) == (512, 128) and tuple(Wup.shape) == (512, 128) and tuple(WdnT.shape) == (256, 128), (W1.shape, Wup.shape, WdnT.shape)
-    dt = torch.bfloat16 if lowp else torch.float32
+    W1 = torch.cat([Wq[idx1], Wq[idx2], Wk[idx1], Wk[idx2], Wv, at.gate_proj.weight.detach().float()], 0).contiguous()
+    WoT = at.out_proj.weight.detach().float().t().contiguous()
+    Wup = blk.ffn.w_up.weight.detach().float().contiguous()
+    WdnT = blk.ffn.w_down.weight.detach().float().t().contiguous()  # [256, 128]
+    assert tuple(W1.shape) == (512, 128) and tuple(Wup.shape) == (512, 128) and tuple(WdnT.shape) == (256, 128), (
+        W1.shape,
+        Wup.shape,
+        WdnT.shape,
+    )
+    dt = _operands() if lowp else torch.float32
     pk = {"W1": W1.to(dt), "WoT": WoT.to(dt), "Wup": Wup.to(dt), "WdnT": WdnT.to(dt)}
     packs[key] = pk
     return pk
 
 
 def _row_tile(M):
-    """rows per program for the GEMM-carrying kernels: fill the SMs at small M (>= ~132 programs when possible), 64-row tiles at large M."""
+    """Return (rows per program, num_warps), with smaller tiles at small M."""
     if M >= 64 * _K["SMS"]:
         return 64, 8
     if M >= 32 * _K["SMS"]:
@@ -925,11 +1078,18 @@ def _row_tile(M):
 
 
 def _fused_block(blk, x, mod, fs, prologue=None, head=None):
-    """x: [M,128] fp32 contiguous (ignored values when prologue builds x); mod: [M, 768] fp32; fs: fold state. Returns (x_out [M,128], head_out|None).
-    K1 (rms-adaLN -> q|k|v|gate) ; K2 per (query tile, head) ; K3 (out_proj + residual -> rms-adaLN -> FFN + residual [-> head])."""
+    """Run one SWAAtomBlock as three fused kernels.
+
+    Args:
+        x: [M, 128] fp32, contiguous. Unused when `prologue` builds the input.
+        mod: [M, 768] fp32.
+    Returns:
+        (x_out [M, 128], head_out [M, 3] or None).
+    """
     prec, lowp = _prec()
     pk = _pack_block(blk, lowp)
-    M = fs["M"]; N = fs["N"]
+    M = fs["M"]
+    N = fs["N"]
     dev = mod.device
     eps = float(torch.finfo(torch.float32).eps)
     qkv = torch.empty(M, 384, dtype=torch.bfloat16, device=dev)
@@ -938,37 +1098,87 @@ def _fused_block(blk, x, mod, fs, prologue=None, head=None):
     grid = (triton.cdiv(M, BM),)
     if prologue is None:
         xin = x
-        _k1_pre_attn[grid](xin, xin, xin, xin, xin, xin, xin, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M, N, 1, 1, mod.stride(0), eps,
-                           PRO=0, HAS_PR=False, PREC=prec, LOWP=lowp, BM=BM, num_warps=nw)
+        _k1_pre_attn[grid](
+            xin, xin, xin, xin, xin, xin, xin, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M, N,
+            1, 1, mod.stride(0), eps,
+            PRO=0,
+            HAS_PR=False,
+            PREC=prec,
+            LOWP=lowp,
+            BM=BM,
+            num_warps=nw,
+        )
     elif prologue[0] == "coords":
         _, base, r, pr, wc, S = prologue
         xin = torch.empty(M, 128, dtype=torch.float32, device=dev)
-        _k1_pre_attn[grid](xin, base, r, pr if pr is not None else r, wc, xin, xin, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M, N, 1, S, mod.stride(0), eps,
-                           PRO=1, HAS_PR=pr is not None, PREC=prec, LOWP=lowp, BM=BM, num_warps=nw)
+        _k1_pre_attn[grid](
+            xin, base, r, pr if pr is not None else r, wc, xin, xin, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M,
+            N, 1, S, mod.stride(0), eps,
+            PRO=1,
+            HAS_PR=pr is not None,
+            PREC=prec,
+            LOWP=lowp,
+            BM=BM,
+            num_warps=nw,
+        )
     else:
         _, base, t2a, tok, L = prologue
         xin = torch.empty(M, 128, dtype=torch.float32, device=dev)
-        _k1_pre_attn[grid](xin, base, xin, xin, xin, t2a, tok, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M, N, L, 1, mod.stride(0), eps,
-                           PRO=2, HAS_PR=False, PREC=prec, LOWP=lowp, BM=BM, num_warps=nw)
-    o = torch.empty(M, 128, dtype=(torch.bfloat16 if lowp else torch.float32), device=dev)
+        _k1_pre_attn[grid](
+            xin, base, xin, xin, xin, t2a, tok, mod, pk["W1"], fs["cos"], fs["sin"], qkv, gate, M,
+            N, L, 1, mod.stride(0), eps,
+            PRO=2,
+            HAS_PR=False,
+            PREC=prec,
+            LOWP=lowp,
+            BM=BM,
+            num_warps=nw,
+        )
+    o = torch.empty(M, 128, dtype=_operands(), device=dev)
     ABM = 64 if fs["Bp"] * triton.cdiv(N, 64) * 4 >= 2 * _K["SMS"] else 32
     n_tiles = triton.cdiv(N, ABM)
-    _k2_swa[(fs["Bp"] * n_tiles, 4)](qkv, gate, fs["seqlen"], o, N, n_tiles, float(blk.attn.scale),
-                                       HW=int(blk.attn.half_window), BM=ABM, BK=_K["BK"], OBF=lowp, num_warps=_K["warps2"])
+    _k2_swa[(fs["Bp"] * n_tiles, 4)](
+        qkv,
+        gate,
+        fs["seqlen"],
+        o,
+        N,
+        n_tiles,
+        float(blk.attn.scale),
+        HW=int(blk.attn.half_window),
+        BM=ABM,
+        BK=_K["BK"],
+        OBF=lowp,
+        num_warps=_K["warps2"],
+    )
     x3 = torch.empty(M, 128, dtype=torch.float32, device=dev)
     if head is None:
-        _k3_ffn[grid](xin, o, pk["WoT"], mod, pk["Wup"], pk["WdnT"], x3, M, mod.stride(0), eps, x3, x3, x3, x3, 0.0,
-                      HEAD=False, PREC=prec, LOWP=lowp, BM=BM, BC=_K["BC"], num_warps=nw)
+        _k3_ffn[grid](
+            xin, o, pk["WoT"], mod, pk["Wup"], pk["WdnT"], x3, M, mod.stride(0), eps, x3, x3, x3, x3, 0.0,
+            HEAD=False,
+            PREC=prec,
+            LOWP=lowp,
+            BM=BM,
+            BC=_K["BC"],
+            num_warps=nw,
+        )
         return x3, None
     lnw, lnb, wh, ln_eps = head
     rout = torch.empty(M, 3, dtype=torch.float32, device=dev)
-    _k3_ffn[grid](xin, o, pk["WoT"], mod, pk["Wup"], pk["WdnT"], x3, M, mod.stride(0), eps, lnw, lnb, wh, rout, float(ln_eps),
-                  HEAD=True, PREC=prec, LOWP=lowp, BM=BM, BC=_K["BC"], num_warps=nw)
+    _k3_ffn[grid](
+        xin, o, pk["WoT"], mod, pk["Wup"], pk["WdnT"], x3, M, mod.stride(0), eps, lnw, lnb, wh, rout, float(ln_eps),
+        HEAD=True,
+        PREC=prec,
+        LOWP=lowp,
+        BM=BM,
+        BC=_K["BC"],
+        num_warps=nw,
+    )
     return x3, rout
 
 
 def _block_mod(blk, c_flat, hoist):
-    """[M, 768] fp32 modulation for a block: hoisted static (a1) or computed now with the stock Sequential."""
+    """Return a block's [M, 768] adaLN modulation, computed once per fold if `hoist`."""
     if hoist:
         key = (id(blk), "adaln_mod_flat", tuple(c_flat.shape), c_flat.dtype, str(c_flat.device))
         return _static(key, lambda: blk.adaln_modulation(c_flat).contiguous())
@@ -976,18 +1186,8 @@ def _block_mod(blk, c_flat, hoist):
 
 
 def _fused_fold_state(enc, layer_cache, attention_params, mask_exp, atom_to_token_exp, n_tokens, new_fold):
-    """Per-fold device tables for the fused path (static buffers) + the two layout decisions taken once at step 0:
-    row_prefix (each batch row's valid atoms are its first seqlen[b] atoms) and tok_sorted (valid atoms' token ids non-decreasing)."""
-    # GRAPH SAFETY (HAZARDS 29). The three per-fold device tables the fused kernels read BY ADDRESS inside a captured step graph (seqlen,
-    # tstart, tok_flat) come from the static registry (_static) on EVERY call, exactly like cos / sin below; the fold state keeps only the host
-    # layout facts and the step-0 SOURCE tensors, which feed _static() and are never handed to a kernel. A whole-generation reset in the MIDDLE of
-    # a fold — ef2_opt.clear_graphs -> clear_static() at the step-graph sampler's LRU reset (`sampler_budget`, step 1) or a pair-bias new-key
-    # reset — empties the registry AFTER this fold's step 0 filled it; the capture helper's eager warm-up then re-registers the tables from the
-    # kept sources (no host read; STATS a5_static_reregistered) and the graph captured next reads registry buffers that the next fold of the
-    # signature refreshes in place. Caching the _static() RESULTS here across calls is the hazard (seen once): after a mid-fold reset the graph captured next baked
-    # in buffers only this dict referenced, the next fold's fold.clear() freed them, and that graph's first replay on the next same-signature item
-    # read freed memory (cusolver gesvd INTERNAL_ERROR -> illegal address at 800 / 1200 tokens, `linalg.svd failed to converge` at 400: the
-    # composition sg + af, reached wherever ro steps aside by name).
+    """Return per-fold device tables and layout flags for the fused kernels."""
+    # Fetch these tables through _static() on every call, or a captured CUDA graph may read freed memory.
     fold = STATE.setdefault("fold", {})
     Bp, N = mask_exp.shape
     M = Bp * N
@@ -997,21 +1197,34 @@ def _fused_fold_state(enc, layer_cache, attention_params, mask_exp, atom_to_toke
         m = mask_exp.bool()
         seqlen = m.sum(-1).to(torch.int32).contiguous()
         ar = torch.arange(N, device=m.device)
-        row_prefix = bool((m == (ar[None, :] < seqlen[:, None])).all().item())          # host read at step 0 only
+        row_prefix = bool((m == (ar[None, :] < seqlen[:, None])).all().item())  # Host sync at step 0 only.
+        row_prefix &= M * 768 <= 2**31  # Fused kernels use 32-bit offsets into the [M, 768] modulation.
         tok = atom_to_token_exp.long()
         tokv = torch.where(m, tok, torch.full_like(tok, n_tokens))
-        srt = bool(((tokv[:, 1:] - tokv[:, :-1]) >= 0).all().item()) and row_prefix     # sorted within the valid prefix (dump id n_tokens after it)
+        srt = bool(((tokv[:, 1:] - tokv[:, :-1]) >= 0).all().item()) and row_prefix
         cnt = torch.zeros(Bp, n_tokens + 1, dtype=torch.int64, device=m.device)
         cnt.scatter_add_(1, tokv, torch.ones_like(tokv))
-        tstart = torch.cat([torch.zeros(Bp, 1, dtype=torch.int64, device=m.device), cnt[:, :n_tokens].cumsum(1)], 1).to(torch.int32).contiguous()   # [Bp, L+1]
-        fold["fused"] = {"row_prefix": row_prefix, "tok_sorted": srt, "Bp": int(Bp), "N": int(N), "M": int(M), "L": int(n_tokens),
-                         "_src": (seqlen, tstart, tok.reshape(-1).contiguous())}          # step-0 sources of the registry tables (never read by a graph)
+        # Offset of each token's first atom.
+        tstart = (
+            torch.cat([torch.zeros(Bp, 1, dtype=torch.int64, device=m.device), cnt[:, :n_tokens].cumsum(1)], 1)
+            .to(torch.int32)
+            .contiguous()
+        )
+        fold["fused"] = {
+            "row_prefix": row_prefix,
+            "tok_sorted": srt,
+            "Bp": int(Bp),
+            "N": int(N),
+            "M": int(M),
+            "L": int(n_tokens),
+            "_src": (seqlen, tstart, tok.reshape(-1).contiguous()),
+        }
         STATS["a5_rowprefix_folds" if row_prefix else "a5_nonprefix_folds"] += 1
         STATS["a6_sorted_folds" if srt else "a6_unsorted_folds"] += 1
     f = fold["fused"]
     seqlen, tstart, tokf = f["_src"]
     fs = {k: v for k, v in f.items() if k != "_src"}
-    if (not new_fold) and ks("seqlen", seqlen) not in _STATIC:                             # the registry was reset since this fold's step 0: re-register (eager warm-up before a capture)
+    if (not new_fold) and ks("seqlen", seqlen) not in _STATIC:
         STATS["a5_static_reregistered"] += 1
     fs["seqlen"] = _static(ks("seqlen", seqlen), lambda: seqlen)
     fs["tstart"] = _static(ks("tstart", tstart), lambda: tstart)
@@ -1021,8 +1234,11 @@ def _fused_fold_state(enc, layer_cache, attention_params, mask_exp, atom_to_toke
     return fs
 
 
-def _encoder_fused(self, layer_cache, c_base, attention_params, mask_exp, n_tokens, atom_to_token_exp, r_l, pred_r1, num_diffusion_samples, new_fold):
-    """The diffusion module's atom encoder on the fused kernels. Returns None when the fold's layout is not the supported class (caller runs unfused)."""
+def _encoder_fused(
+    self, layer_cache, c_base, attention_params, mask_exp, n_tokens, atom_to_token_exp, r_l, pred_r1,
+    num_diffusion_samples, new_fold,
+):
+    """Run the atom encoder on fused kernels, or return None if the layout is unsupported."""
     C = _common()
     fs = _fused_fold_state(self, layer_cache, attention_params, mask_exp, atom_to_token_exp, n_tokens, new_fold)
     if not fs["row_prefix"]:
@@ -1035,11 +1251,20 @@ def _encoder_fused(self, layer_cache, c_base, attention_params, mask_exp, n_toke
     blocks = list(self.atom_transformer.blocks)
     wc = self.__dict__.get("_katom_wc")
     if wc is None and self.structure_prediction:
-        wc = self.coords_linear.weight.detach().float().contiguous(); self.__dict__["_katom_wc"] = wc         # [128, 6]
+        # [128, 6]
+        wc = self.coords_linear.weight.detach().float().contiguous()
+        self.__dict__["_katom_wc"] = wc
     pro = None
     if self.structure_prediction and r_l is not None:
-        pro = ("coords", c_base.reshape(-1, 128).contiguous(), r_l.reshape(M, 3).contiguous().float(),
-               None if pred_r1 is None else pred_r1.reshape(M, 3).contiguous().float(), wc, S)   # x = c + coords_linear([r_l, pred_r1]) in the prologue
+        # The prologue adds coords_linear([r_l, pred_r1]) to c.
+        pro = (
+            "coords",
+            c_base.reshape(-1, 128).contiguous(),
+            r_l.reshape(M, 3).contiguous().float(),
+            None if pred_r1 is None else pred_r1.reshape(M, 3).contiguous().float(),
+            wc,
+            S,
+        )
     if _CFG["tc_gemm"]:
         prec, lowp = _prec()
         x = None
@@ -1057,19 +1282,39 @@ def _encoder_fused(self, layer_cache, c_base, attention_params, mask_exp, n_toke
         x, _ = _hy_coder(blocks, fs, x0=None if pro is not None else c_flat.contiguous().clone(), prologue=pro)
     q = x.view(Bp, N, 128)
     if _CFG["seg_mean"] and fs["tok_sorted"] and _CFG["tc_gemm"]:
-        wa = self.__dict__.get("_katom_wa_" + ("bf16" if lowp else "fp32"))
+        wa = self.__dict__.get("_katom_wa_" + (_CFG["gemm"] if lowp else "fp32"))
         if wa is None:
-            wa = self.atom_to_token_linear.weight.detach().to(torch.bfloat16 if lowp else torch.float32).contiguous(); self.__dict__["_katom_wa_" + ("bf16" if lowp else "fp32")] = wa
-        DT = int(wa.shape[0]); assert DT % _K["BD"] == 0, DT
+            wa = self.atom_to_token_linear.weight.detach().to(_operands()).contiguous()
+            self.__dict__["_katom_wa_" + (_CFG["gemm"] if lowp else "fp32")] = wa
+        DT = int(wa.shape[0])
+        assert DT % _K["BD"] == 0, DT
         a = torch.empty(Bp, L, DT, dtype=torch.float32, device=x.device)
         n_tt = triton.cdiv(L, _K["BT"])
-        _k4_a2t[(Bp * n_tt, DT // _K["BD"])](x, wa, fs["tstart"], a, N, L, n_tt, DT=DT, BT=_K["BT"], BA=_K["BA"], BD=_K["BD"], PREC=prec, LOWP=lowp, num_warps=_K["warps4"])
+        _k4_a2t[(Bp * n_tt, DT // _K["BD"])](
+            x,
+            wa,
+            fs["tstart"],
+            a,
+            N,
+            L,
+            n_tt,
+            DT=DT,
+            BT=_K["BT"],
+            BA=_K["BA"],
+            BD=_K["BD"],
+            PREC=prec,
+            LOWP=lowp,
+            num_warps=_K["warps4"],
+        )
         STATS["a6_calls"] += 1
     elif _CFG["seg_mean"] and fs["tok_sorted"]:
-        ht = F.linear(x, self.atom_to_token_linear.weight)                     # [M, DT] fp32 (stock GEMM; relu + mean fused below)
-        DT = int(ht.shape[1]); assert DT % _K["SBD"] == 0, DT
+        ht = F.linear(x, self.atom_to_token_linear.weight)  # [M, DT] fp32, with relu and mean fused below.
+        DT = int(ht.shape[1])
+        assert DT % _K["SBD"] == 0, DT
         a = torch.empty(Bp, L, DT, dtype=torch.float32, device=x.device)
-        _e6_segmean[(Bp * L, DT // _K["SBD"])](ht, fs["tstart"], a, N, L, DT=DT, BA=_K["SBA"], BD=_K["SBD"], num_warps=4)
+        _e6_segmean[(Bp * L, DT // _K["SBD"])](
+            ht, fs["tstart"], a, N, L, DT=DT, BA=_K["SBA"], BD=_K["SBD"], num_warps=4
+        )
         STATS["a6_calls"] += 1
     else:
         q_to_a = F.relu(self.atom_to_token_linear(q))
@@ -1084,12 +1329,18 @@ def _decoder_fused(self, a_i, q_l, c_l, fs, num_diffusion_samples):
     c_flat = c_l.reshape(M, 128)
     if not c_flat.is_contiguous():
         c_flat = c_flat.contiguous()
-    t2a = self.token_to_atom_linear(a_i).reshape(-1, 128).contiguous().float()            # [Bp*L, 128] (cuBLAS, stock op)
+    t2a = self.token_to_atom_linear(a_i).reshape(-1, 128).contiguous().float()  # [Bp*L, 128]
     blocks = list(self.atom_transformer.blocks)
-    x = None; rout = None
+    x = None
+    rout = None
     nw = self.__dict__.get("_katom_head")
     if nw is None:
-        nw = (self.norm.weight.detach().float().contiguous(), self.norm.bias.detach().float().contiguous(), self.output_linear.weight.detach().float().contiguous(), float(self.norm.eps))
+        nw = (
+            self.norm.weight.detach().float().contiguous(),
+            self.norm.bias.detach().float().contiguous(),
+            self.output_linear.weight.detach().float().contiguous(),
+            float(self.norm.eps),
+        )
         self.__dict__["_katom_head"] = nw
     pro = ("gather", q_l.reshape(M, 128).contiguous(), t2a, fs["tok"], L)
     if _CFG["tc_gemm"]:
@@ -1101,33 +1352,39 @@ def _decoder_fused(self, a_i, q_l, c_l, fs, num_diffusion_samples):
             else:
                 x, rout = _fused_block(blk, x, mod, fs, head=head)
     else:
-        fsd = dict(fs); fsd["mods"] = [_block_mod(blk, c_flat, hoist) for blk in blocks]
+        fsd = dict(fs)
+        fsd["mods"] = [_block_mod(blk, c_flat, hoist) for blk in blocks]
         x, rout = _hy_coder(blocks, fsd, x0=None, prologue=pro, head=nw)
     STATS["a5_dec_calls"] += 1
     return rout.view(Bp, N, 3)
 
 
-# =====================================================================================================================
-# install / uninstall / describe
-# =====================================================================================================================
 def parse_flags(text):
-    """'ax,af' | 'a1,a2,a3,a4' | 'hoist_adaln+prefix_varlen' | 'exact' (= a1..a4 = ax) | 'all' -> install kwargs; 'gemm=bf16' sets the GEMM precision."""
+    """Parse a flag string such as "ax,af,gemm=bf16" into install kwargs."""
     kw = {}
     for tok in str(text).replace("+", ",").split(","):
         tok = tok.strip()
         if not tok:
             continue
         if "=" in tok:
-            k, v = tok.split("=", 1); kw[k.strip()] = v.strip(); continue
+            k, v = tok.split("=", 1)
+            kw[k.strip()] = v.strip()
+            continue
         if tok == "exact":
-            kw.update({k: True for k in LEVERS_EXACT}); continue
+            kw.update({k: True for k in LEVERS_EXACT})
+            continue
         if tok == "all":
-            kw.update({k: True for k in LEVERS_EXACT + LEVERS_FAST}); continue
+            kw.update({k: True for k in LEVERS_EXACT + LEVERS_FAST})
+            continue
         if tok in GROUP_NAMES:
-            kw.update({k: True for k in GROUP_NAMES[tok]}); continue
+            kw.update({k: True for k in GROUP_NAMES[tok]})
+            continue
         name = FLAG_NAMES.get(tok, tok)
         if name not in _CFG:
-            raise ValueError(f"ef2_atom.parse_flags: unknown lever {tok!r} (known: {sorted(FLAG_NAMES)} / {sorted(_CFG)})")
+            raise ValueError(
+                f"ef2_atom.parse_flags: unknown optimization {tok!r}, expected one of "
+                f"{sorted(FLAG_NAMES)} or {sorted(_CFG)}"
+            )
         kw[name] = True
     return kw
 
@@ -1140,7 +1397,7 @@ def _patch(m, attr, fn):
 
 
 def _chain_clear_graphs():
-    """Tie clear_static() to ef2_opt.clear_graphs (graphs and the static buffers they read are dropped together, never one without the other)."""
+    """Make ef2_opt.clear_graphs also call clear_static()."""
     ef2_opt = sys.modules.get("ef2_opt")
     if ef2_opt is None:
         return False
@@ -1153,57 +1410,98 @@ def _chain_clear_graphs():
             return orig(*a, **k)
         finally:
             clear_static()
+
     ef2_opt.clear_graphs = clear_graphs
     ef2_opt._katom_chained = True
     return True
 
 
-def install(model, hoist_adaln=False, prefix_varlen=False, rope_tables=False, skip_copies=False, fused_block=False, seg_mean=False, gemm="fp32"):
-    """Patch the diffusion module's atom encoder / decoder (instance forwards) with the levers asked for. Returns the description (also STATE)."""
-    import ef2_srcguard                                                       # the encoder / decoder / block / attention forwards are re-issued: refuse by name on another upstream source
-    ef2_srcguard.check_many({"ax": bool(hoist_adaln or prefix_varlen or rope_tables or skip_copies), "af": bool(fused_block or seg_mean)})
+def install(
+    model,
+    hoist_adaln=False,
+    prefix_varlen=False,
+    rope_tables=False,
+    skip_copies=False,
+    fused_block=False,
+    seg_mean=False,
+    gemm="fp32",
+):
+    """Patch the diffusion atom encoder and decoder, and return describe()."""
+    import ef2_srcguard  # Checks that the upstream forwards repeated in this file are unchanged.
+
+    ef2_srcguard.check_many(
+        {"ax": bool(hoist_adaln or prefix_varlen or rope_tables or skip_copies), "af": bool(fused_block or seg_mean)}
+    )
     C = _common()
     gemm = str(gemm)
     if gemm not in GEMM_PRECISIONS:
-        raise ValueError(f"ef2_atom: gemm={gemm!r} (known: {GEMM_PRECISIONS})")
+        raise ValueError(f"ef2_atom: invalid gemm value {gemm!r}, expected one of {GEMM_PRECISIONS}")
     if (fused_block or seg_mean) and not _triton():
         raise RuntimeError("ef2_atom: fused_block / seg_mean need triton: " + _TRITON["why"])
     if seg_mean and not fused_block:
-        raise ValueError("ef2_atom: seg_mean rides on fused_block (it consumes the fused encoder's output)")
+        raise ValueError("ef2_atom: seg_mean requires fused_block")
     if gemm != "fp32" and not fused_block:
-        raise ValueError(f"ef2_atom: gemm={gemm!r} is the precision of the FUSED blocks (fused_block=True); the unfused levers keep stock's GEMMs")
+        raise ValueError(f"ef2_atom: gemm={gemm!r} requires fused_block=True")
     tc_gemm = bool(fused_block) and gemm != "fp32"
-    _CFG.update(hoist_adaln=bool(hoist_adaln), prefix_varlen=bool(prefix_varlen), rope_tables=bool(rope_tables), skip_copies=bool(skip_copies),
-                fused_block=bool(fused_block), seg_mean=bool(seg_mean), tc_gemm=tc_gemm, gemm=gemm)
+    _CFG.update(
+        hoist_adaln=bool(hoist_adaln),
+        prefix_varlen=bool(prefix_varlen),
+        rope_tables=bool(rope_tables),
+        skip_copies=bool(skip_copies),
+        fused_block=bool(fused_block),
+        seg_mean=bool(seg_mean),
+        tc_gemm=tc_gemm,
+        gemm=gemm,
+    )
     if tc_gemm:
         _prec()
     if fused_block:
         _sm_count()
     sh = getattr(model, "structure_head", None)
     dm = getattr(sh, "diffusion_module", None) if sh is not None else None
-    if dm is None or not isinstance(getattr(dm, "atom_encoder", None), C.ESMFold2AtomEncoder) or not isinstance(getattr(dm, "atom_decoder", None), C.ESMFold2AtomDecoder):
-        raise RuntimeError("ef2_atom.install: model.structure_head.diffusion_module.{atom_encoder, atom_decoder} not found (the atom path surface moved)")
+    if (
+        dm is None
+        or not isinstance(getattr(dm, "atom_encoder", None), C.ESMFold2AtomEncoder)
+        or not isinstance(getattr(dm, "atom_decoder", None), C.ESMFold2AtomDecoder)
+    ):
+        raise RuntimeError(
+            "ef2_atom.install: model.structure_head.diffusion_module.{atom_encoder, atom_decoder} not found"
+        )
     if STATE.get("installed"):
         uninstall(model)
     try:
-        import ef2_opt  # noqa: F401  (so clear_graphs is chained even when this install runs before ef2_opt's)
+        # Import ef2_opt here so clear_graphs is wrapped even if ef2_opt.install runs later.
+        import ef2_opt  # noqa: F401
     except Exception:
         pass
     mods = []
-    _patch(dm.atom_encoder, "forward", _encoder_forward); mods.append("atom_encoder")
-    _patch(dm.atom_decoder, "forward", _decoder_forward); mods.append("atom_decoder")
+    _patch(dm.atom_encoder, "forward", _encoder_forward)
+    mods.append("atom_encoder")
+    _patch(dm.atom_decoder, "forward", _decoder_forward)
+    mods.append("atom_decoder")
     nb = 0
     for coder in (dm.atom_encoder, dm.atom_decoder):
         for blk in coder.atom_transformer.blocks:
             assert isinstance(blk, C.SWAAtomBlock) and isinstance(blk.attn, C.SWA3DRoPEAttention)
             _patch(blk, "forward", _block_forward)
-            blk.__dict__["_katom_raw_adaln"] = getattr(blk, "_rms_adaln", None) is C._rms_adaln_raw   # hoist `1 + scale` only around the raw statements
-            _patch(blk.attn, "forward", _attn_forward)          # on top of ef2_opt's U1 forward if present (kept as _katom_eager_forward for the dense fallback)
+            # Hoist `1 + scale` only when the block uses _rms_adaln_raw.
+            blk.__dict__["_katom_raw_adaln"] = getattr(blk, "_rms_adaln", None) is C._rms_adaln_raw
+            _patch(blk.attn, "forward", _attn_forward)
             nb += 1
     chained = _chain_clear_graphs()
-    STATE.update(installed=True, levers={k: _CFG[k] for k in LEVERS_EXACT + LEVERS_FAST}, gemm=_CFG["gemm"], tc_gemm=_CFG["tc_gemm"], modules=mods, blocks=nb,
-                 flash_attn=bool(C.FLASH_ATTN_AVAILABLE), clear_chained=chained, version=VERSION)
-    STATE.pop("fold", None); STATE.pop("dec_link", None)
+    STATE.update(
+        installed=True,
+        levers={k: _CFG[k] for k in LEVERS_EXACT + LEVERS_FAST},
+        gemm=_CFG["gemm"],
+        tc_gemm=_CFG["tc_gemm"],
+        modules=mods,
+        blocks=nb,
+        flash_attn=bool(C.FLASH_ATTN_AVAILABLE),
+        clear_chained=chained,
+        version=VERSION,
+    )
+    STATE.pop("fold", None)
+    STATE.pop("dec_link", None)
     return describe()
 
 
@@ -1221,14 +1519,18 @@ def uninstall(model=None):
 
 
 def groups_on():
-    """The kit's lever names whose member levers are ALL on: {'ax': bool, 'af': bool} (STATE['levers'] holds the members)."""
     lev = STATE.get("levers") or {}
     return {g: bool(STATE.get("installed")) and all(lev.get(k) for k in members) for g, members in GROUP_NAMES.items()}
 
 
 def describe():
     on = [k for k in LEVERS_EXACT + LEVERS_FAST if _CFG.get(k)]
-    return f"{VERSION} levers={','.join(on) or 'none'} gemm={_CFG['gemm']}({'fused tensor-core blocks' if _CFG.get('tc_gemm') else ('cuBLAS fp32 + fused elementwise' if _CFG.get('fused_block') else 'stock')}) blocks={STATE.get('blocks', 0)} flash_attn={STATE.get('flash_attn')} clear_chained={STATE.get('clear_chained')}"
+    return (
+        f"{VERSION} levers={','.join(on) or 'none'} gemm={_CFG['gemm']}("
+        f"{'fused tensor-core blocks' if _CFG.get('tc_gemm') else ('cuBLAS fp32 + fused elementwise' if _CFG.get('fused_block') else 'stock')}) "
+        f"blocks={STATE.get('blocks', 0)} flash_attn={STATE.get('flash_attn')} "
+        f"clear_chained={STATE.get('clear_chained')}"
+    )
 
 
 def stats():

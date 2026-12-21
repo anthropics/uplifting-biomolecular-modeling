@@ -1,23 +1,65 @@
-"""ESMC kits — exact levers over the stock `esm` package forward — and the shared pieces every kit imports (one home each,
-never re-implemented):
+"""Optimization kits for ESM C."""
 
-    KIT_ENV                                  the kits' shared marker variable: set by every kit's apply(), asserted absent by the stock arm
-    make_inputs(batch, length, seed)         the seeded canonical-residue unit batch (<cls> … <eos>, ids 4..23; no padding => the
-                                             fused/default attention path)
-"""
 from __future__ import annotations
 
-KIT_ENV = "ESMC_KIT"                       # set => a kit is in force; the stock reference process refuses to run with it
+import hashlib
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import traceback
+from pathlib import Path
 
-RESIDUE_IDS = (4, 24)      # tokenizer.json: L A G V S E R T I D P K Q N F Y M H W C = 4..23
-CLS_ID, PAD_ID, EOS_ID, MASK_ID = 0, 1, 2, 32
+KIT_ENV = "ESMC_KIT"  # Environment variable that marks a kit as active.
 
 
-def make_inputs(batch: int, length: int, seed: int = 0, device="cuda"):
-    """Seeded unit batch of canonical residues with <cls>/<eos> (no padding => the fused/default attention path)."""
-    import torch
-    g = torch.Generator(device="cpu").manual_seed(seed * 1_000_003 + batch * 4099 + length)
-    ids = torch.randint(RESIDUE_IDS[0], RESIDUE_IDS[1], (batch, length), generator=g)
-    ids[:, 0] = CLS_ID
-    ids[:, -1] = EOS_ID
-    return ids.to(device)
+def temporary_root(size: int = 0, executable: bool = False) -> str:
+    """Choose a directory with `size` bytes free, and warn if other users can rename our temporary files in it."""
+    from .stock_faults import warn
+
+    def private(folder: Path) -> bool:
+        # In a container, root's directories can appear to belong to user 65534.
+        stats = [path.stat() for path in (folder, *folder.parents)]
+        return all(
+            s.st_uid in (0, 65534, os.geteuid()) and (s.st_mode & 0o1000 or not s.st_mode & 0o022) for s in stats
+        )
+
+    def fits(folder: Path) -> bool:
+        usable = os.access(folder, os.W_OK | os.X_OK) and shutil.disk_usage(folder).free >= size
+        return usable and not (executable and os.statvfs(folder).f_flag & os.ST_NOEXEC)
+
+    usual, *others, home = (
+        Path(os.path.realpath(n)) for n in (tempfile.gettempdir(), "/tmp", "/var/tmp", os.path.expanduser("~"))
+    )
+    choices = (usual, *others) if fits(usual) else (*others, home)
+    for folder in choices:
+        if fits(folder) and private(folder):
+            return str(folder)
+    if not private(usual):
+        warn(f"other users may be able to change files in {str(usual)!a}. Set TMPDIR to a private directory.")
+    return str(usual)
+
+
+def may_retry(error: Exception) -> bool:
+    """Return whether to run the original code after this error in ours. A caller's own errors must still stop the run."""
+    from .._oom import is_oom
+    from ..stack import _STATE
+
+    known = {"esmc_opt", "esm", "flash_attn", "torch", "transformer_engine", "triton", *sys.stdlib_module_names}
+    handlers = {getattr(signal.getsignal(number), "__code__", None) for number in signal.valid_signals()}
+    return (
+        not (_STATE.get("strict") or is_oom(error))
+        and all(
+            frame.f_globals.get("__name__", "").split(".")[0] in known and frame.f_code not in handlers
+            for frame, _ in traceback.walk_tb(error.__traceback__)
+        )
+        and type(error).__module__.split(".")[0] in known
+    )
+
+
+def failure_mark(path) -> Path:
+    """Return the path that records that this version of a weights file failed install's check."""
+    stat = os.stat(path)
+    name = hashlib.sha256(ascii((os.path.realpath(path), stat.st_size, stat.st_mtime_ns)).encode()).hexdigest()
+    return Path(os.path.expanduser("~/.cache"), "esmc_failed_weights", name)

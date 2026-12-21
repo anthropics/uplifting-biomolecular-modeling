@@ -1,11 +1,5 @@
-"""The driver's own file set, read back: results.json's run fields, which levers its manifest shows, the files written.
+"""Read back the outputs of a design run."""
 
-Every route of the package ends in the kit driver's own outputs under `<out>/<tag>/` — `results.json`, `pssm_seed<s>.npz` (x0, x1, best1,
-x2, best2, loss_traj), `refold_seed<s>.npz` (pae, plddt, coords) (the driver's two `np.savez` calls, `tools/public_design_run.py`); nothing is re-implemented
-or re-written. ``RUN_KEYS`` are the run's result fields the package reports (the trajectory hash, the PSSM / refold digests the driver
-records, the sequences, the refold metric, the numeric-state flag); ``classify()`` reads the levers the driver's manifest records
-(registry.LEVERS probes).
-"""
 from __future__ import annotations
 
 import glob
@@ -16,8 +10,21 @@ from typing import Dict, List, Optional
 from .registry import LEVERS
 
 RESULTS_NAME = "results.json"
-DIGEST_KEYS: List[str] = ["x1_sha16", "best1_sha16", "x2_sha16", "best2_sha16", "refold_coords_sha16", "refold_pae_sha16", "refold_plddt_sha16"]   # the driver's PSSM / refold digests (results.json run)
-RUN_KEYS: List[str] = ["loss_traj_sha256", "x0_sha16"] + DIGEST_KEYS + ["seq_stage2_x", "seq_stage2_best", "refold_iptm", "numeric_state_unchanged"]
+# PSSM and refold checksums in results.json.
+DIGEST_KEYS: List[str] = [
+    "x1_sha16",
+    "best1_sha16",
+    "x2_sha16",
+    "best2_sha16",
+    "refold_coords_sha16",
+    "refold_pae_sha16",
+    "refold_plddt_sha16",
+]
+RUN_KEYS: List[str] = (
+    ["loss_traj_sha256", "x0_sha16"]
+    + DIGEST_KEYS
+    + ["seq_stage2_x", "seq_stage2_best", "refold_iptm", "numeric_state_unchanged"]
+)
 META_KEYS_EXCLUDED = ("t_*", "host_class", "pid", "identity_key_pre", "identity_key_post", "jax_cache_listing_sha16")
 
 
@@ -39,20 +46,38 @@ def run_fields(results: Optional[dict]) -> dict:
 
 
 def run_summary(results: Optional[dict]) -> dict:
-    """What the driver's `[run]` line prints, from its record: tokens, timings, loss[0], loss[-1], the run fields."""
+    """Summarize a run's manifest, timings, loss and result fields."""
     if not results:
         return {"status": "no results.json"}
     m, run = results.get("manifest") or {}, results.get("run") or {}
     lt = run.get("loss_traj") or []
-    return {"status": results.get("status"), "tag": m.get("tag"), "n_tokens": m.get("n_tokens"), "load_path": m.get("load_path"),
-            "features_source": (m.get("features") or {}).get("source"), "features_sha256": (m.get("features") or {}).get("sha256"),
-            "t_load_boltz2_s": m.get("t_load_boltz2_s"), "t_features_s": m.get("t_features_s"), "t_first_iter_s": run.get("t_first_iter_s"),
-            "t_iter_stage1_steady_s": run.get("t_iter_stage1_steady_s"), "t_design_opt_s": run.get("t_design_opt_s"), "t_refold_s": run.get("t_refold_s"),
-            "t_process_total_s": results.get("t_process_total_s"), "loss_0": lt[0] if lt else None, "loss_last": lt[-1] if lt else None, "n_steps": len(lt),
-            "boltz2_ckpt_sha256": m.get("boltz2_ckpt_sha256"), "param_fingerprint": m.get("param_fingerprint"), "versions": m.get("versions"),
-            "jax_devices": m.get("jax_devices"), "gpu_nvidia_smi": (m.get("host_class") or {}).get("gpu_nvidia_smi"),
-            "identity_key_pre": m.get("identity_key_pre"), "identity_key_post": m.get("identity_key_post"), "error": results.get("error"),
-            **run_fields(results)}
+    return {
+        "status": results.get("status"),
+        "tag": m.get("tag"),
+        "n_tokens": m.get("n_tokens"),
+        "load_path": m.get("load_path"),
+        "features_source": (m.get("features") or {}).get("source"),
+        "features_sha256": (m.get("features") or {}).get("sha256"),
+        "t_load_boltz2_s": m.get("t_load_boltz2_s"),
+        "t_features_s": m.get("t_features_s"),
+        "t_first_iter_s": run.get("t_first_iter_s"),
+        "t_iter_stage1_steady_s": run.get("t_iter_stage1_steady_s"),
+        "t_design_opt_s": run.get("t_design_opt_s"),
+        "t_refold_s": run.get("t_refold_s"),
+        "t_process_total_s": results.get("t_process_total_s"),
+        "loss_0": lt[0] if lt else None,
+        "loss_last": lt[-1] if lt else None,
+        "n_steps": len(lt),
+        "boltz2_ckpt_sha256": m.get("boltz2_ckpt_sha256"),
+        "param_fingerprint": m.get("param_fingerprint"),
+        "versions": m.get("versions"),
+        "jax_devices": m.get("jax_devices"),
+        "gpu_nvidia_smi": (m.get("host_class") or {}).get("gpu_nvidia_smi"),
+        "identity_key_pre": m.get("identity_key_pre"),
+        "identity_key_post": m.get("identity_key_post"),
+        "error": results.get("error"),
+        **run_fields(results),
+    }
 
 
 def _get(d: dict, dotted: str):
@@ -77,12 +102,17 @@ def _predicate(value, pred: str) -> bool:
 
 
 def levers_record(results: Optional[dict]) -> dict:
-    """The driver's own record of the per-step levers live in its process (`manifest["levers"]`: {<id>: {"state": "on", …}}; {} when none)."""
+    """Return the optimizations recorded in the run's manifest."""
     return dict(((results or {}).get("manifest") or {}).get("levers") or {})
 
 
+def lost(results: dict, lever: str) -> bool:
+    """Return whether the run continued without this optimization after warning about it."""
+    return ((results.get("manifest") or {}).get("levers") or {}).get(lever) == {"state": "lost"}
+
+
 def classify(results: Optional[dict]) -> Dict[str, bool]:
-    """Per lever, whether the driver's manifest shows it applied in that process (registry probes)."""
+    """Map each optimization to whether the manifest shows it was applied."""
     man = (results or {}).get("manifest") or {}
     out = {}
     for name, lv in LEVERS.items():
@@ -92,8 +122,7 @@ def classify(results: Optional[dict]) -> Dict[str, bool]:
 
 
 def incomplete(rc: int, killed: bool, results: Optional[dict], requested: int = 1) -> Optional[str]:
-    """The driver's outputs short of the design — the driver exited 0, was not killed, and left no results file: the shared
-    ``"<ok>/<requested>"`` form (``"0/1"`` for the one design a verb runs); ``None`` when the design is there or the run failed outright."""
+    """Return "0/<requested>" if the driver exited cleanly without results, else None."""
     return f"0/{requested}" if rc == 0 and not killed and not results else None
 
 

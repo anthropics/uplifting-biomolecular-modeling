@@ -1,6 +1,5 @@
-"""``stock/PINS.json`` of the kit tree: the stock's package pins (evo2, vtx and their archives), the two stacks' library pins (with and without
-Transformer Engine), the checkpoints, the listed GPUs. The tree is ``EVO2_OPT_HOME`` when set (run.sh exports it), else the tree this
-package is installed editable from (``opt/..``)."""
+"""Read the version and checkpoint pins in the kit's stock/PINS.json."""
+
 import json
 import os
 from importlib import metadata as _md
@@ -29,13 +28,13 @@ def pins_path() -> str:
 def load(path: Optional[str] = None) -> dict:
     p = path or pins_path()
     if not os.path.isfile(p):
-        raise FileNotFoundError(f"stock/PINS.json is missing: {p}")
+        raise FileNotFoundError(f"Could not find the list of required versions: {p}")
     with open(p, encoding="utf-8") as fh:
         return json.load(fh)
 
 
 def dist_version(name: str) -> Optional[str]:
-    """The installed distribution's version by metadata (nothing imported); None when absent."""
+    """Return an installed package's version from its metadata, or None."""
     for n in (name, name.replace("_", "-")):
         try:
             return _md.version(n)
@@ -53,7 +52,7 @@ def te_version() -> Optional[str]:
 
 
 def stack_of(doc: dict, te_present: bool) -> str:
-    """The stack id whose Transformer Engine pin matches this process: ``present`` -> the stack pinning a version, ``absent`` -> the TE-free one."""
+    """Return the first `stacks` key whose Transformer Engine pin agrees with `te_present`."""
     for sid, st in (doc.get("stacks") or {}).items():
         want = (st.get("pins") or {}).get("transformer_engine")
         if te_present and want not in (None, "absent") or (not te_present and want == "absent"):

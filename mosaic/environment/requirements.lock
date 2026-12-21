@@ -1,13 +1,7 @@
-# mosaic optimization kit — the tested stack: `python -m pip freeze --all` of its interpreter, the virtual environment /kit/venv made by
-# Python 3.12.1 (/usr/local/bin/python3, python-build-standalone 20240107) on Ubuntu 22.04 with the CUDA 12.8.1 runtime base and gcc 11.4.
-# This kit (mosaic/opt) and its shared core (common/opt_core) are not part of it: they install editable on top, and the kit's lever files go
-# into the installed mosaic package (`run.sh install`, README.md 'Setup'). jax 0.10.2 runs on the GPU through jax-cuda12-plugin /
-# jax-cuda12-pjrt 0.10.2, which load the CUDA 12.9 runtime, cuBLAS 12.9, cuDNN 9.24, NCCL 2.31 and ptxas from the nvidia-*-cu12 wheels below;
-# nothing here compiles CUDA source. torch 2.7.1 is the CPU build (checkpoint conversion and the ProteinMPNN weights only): its +cpu wheel and
-# torchvision's are named by direct URL on download.pytorch.org with their sha256, everything else is the PyPI file. The three upstream
-# packages install from their pinned commits on GitHub (STOCK.md; mosaic/stock/ holds the same commits as source archives); their declared
-# dependencies are not resolved — this list is complete and environment/Dockerfile installs it with --no-deps. The GPU driver is the host's and
-# must run CUDA 12 (driver 550 or newer, STOCK.md).
+# Pinned Python 3.12 environment for the mosaic kit, from `pip freeze --all`.
+# This list is complete, so install it with --no-deps, then install the kit with `run.sh install`.
+# JAX runs on the GPU through the nvidia-*-cu12 wheels, and torch is the CPU build. The host driver
+# must support CUDA 12 (driver 550 or newer).
 absl-py==2.5.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.3
@@ -19,7 +13,7 @@ asttokens==3.0.2
 attrs==26.1.0
 biopython==1.84
 boltz @ git+https://github.com/escalante-bio/boltz.git@1acc397b6e81f30dc07a80d17a26c38f9c6f6942
-certifi==2026.7.22
+certifi==2026.10.18
 charset-normalizer==3.5.1
 chembl-structure-pipeline==1.2.2
 click==8.1.7
@@ -89,7 +83,7 @@ narwhals==2.25.0
 networkx==3.6.1
 numba==0.67.0
 numpy==2.5.2
-nvidia-cublas-cu12==12.9.2.10
+nvidia-cublas-cu12==12.9.3.13
 nvidia-cuda-cccl-cu12==12.9.27
 nvidia-cuda-cupti-cu12==12.9.79
 nvidia-cuda-nvcc-cu12==12.9.86

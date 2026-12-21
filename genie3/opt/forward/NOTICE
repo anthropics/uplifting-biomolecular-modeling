@@ -41,5 +41,5 @@ with the portions taken from them and is reproduced here exactly as printed:
 # limitations under the License.
 
 The Apache License 2.0 text is ../../third_party_licenses/Genie.Apache-2.0.txt (upstream's LICENSE, byte-identical) and ../../LICENSE.
-No upstream file is redistributed in this directory; the unmodified upstream sources are under ../../stock/. No model weights and no
+The unmodified upstream sources are under ../../stock/. No model weights and no
 third-party data files are in this directory. The kit-level summary is ../../THIRD_PARTY_NOTICES.md.

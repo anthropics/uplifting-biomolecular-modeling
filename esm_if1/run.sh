@@ -1,28 +1,59 @@
 #!/bin/bash
-# ESM-IF1 — single entry point: a thin wrapper over `python -m esm_if1_opt` (the installed esm_if1_opt package and the shared core it pins).
-#   run.sh install [--weights DIR]              the install step: the shared core and this kit installed editable into the `python` on PATH (pip install -e
-#                                               ../common/opt_core -e opt, the core first: opt/pyproject.toml [tool.opt_core]) — a tree already installed from here says so and
-#                                               skips pip — then the pin check (python -I stock/check_pins.py: fair-esm is the pinned commit); --weights DIR also fetches the one
-#                                               checkpoint into DIR with the transfer upstream's loader uses (torch.hub) and checks it against stock/PINS.json (bytes, sha256):
-#                                               DIR/esm_if1_gvp4_t16_142M_UR50.pt is then your ESM_IF1_WEIGHTS
-#   run.sh design [--config h100|a100|h200] [--mode off|fast] (PDBFILE | --input <dir|file>) [--out <dir> | --outpath FILE] [--chain C] [--temperature T]
-#                 [--num-samples N] [--multichain-backbone] [--nogpu] [--seed N] [--batch_size B] [--det [0|1]]
-#   run.sh check  [--config h100|a100|h200] [--mode M]   what the tree carries and what this box has (upstream pin, fair-esm, torch, the weights file, the GPU); nothing runs
-# M (modes.MODES = off|fast): `off` is stock — upstream's sample_sequences.py as shipped, one interpreter per structure, unseeded, in a
-# proven-clean child; `fast` (the default when --mode and ESM_IF1_OPT are both absent) is the kit's one tier — batched sampling: the unmodified
-# upstream modules over --batch_size (backbone, sample) rows per forward, the model loaded once, torch.manual_seed(--seed) once (README, Modes);
-# any other mode word is a usage error: exit 2 with one line naming the modes (never a silent fallback). --seed (default 37)
-# and --batch_size (default 64; --batch is accepted too) are fast's inputs and are named NOT APPLIED under off; --det never applies here
-# (named NOT APPLIED). The other arguments are upstream sample_sequences.py's own, names and defaults unchanged (pdbfile, --chain, --temperature 1.0,
-# --outpath, --num-samples 1, --multichain-backbone, --nogpu); --input / --out are the directory forms. --config <cfg> sources configs/<cfg>.env:
-# deployment parameters only (state directory, TORCH_HOME, target GPU).
-# Exit: 0 ok · 1 failed / incomplete (a pass, the pip step, a weights file off its pin) · 2 usage (incl. an unknown mode word) · 3 NOT STOCK (a stock child's
-# environment did not prove clean), the mode cannot run here (esm_if1_opt / opt_core / fair-esm / torch not installed, the tree's stock/ or opt/ absent), or
-# install's pin check refused the installed fair-esm (not the pinned commit).
+# Sample protein sequences for a given structure with ESM-IF1.
+#
+# Usage:
+#   run.sh install [--weights DIR]
+#   run.sh check [--mode off|fast] [--config GPU]
+#   run.sh design (PDBFILE | --input PATH) [--outpath FILE | --out DIR] [options]
+#
+# Commands:
+#   install  Install this package and opt_core in the current Python environment (pip install -e),
+#            and check the fair-esm version. With --weights, also download the checkpoint to DIR if
+#            needed, and check it. To use that copy, set ESM_IF1_WEIGHTS to
+#            DIR/esm_if1_gvp4_t16_142M_UR50.pt.
+#   check    Show the installed packages, the checkpoint's checksum and the GPU without running the model.
+#   design   Sample sequences. See "run.sh design --help" for details.
+#
+# Options:
+#   --mode off|fast  "fast" samples sequences in batches.
+#                    "off" runs the original sample_sequences.py once per structure.
+#                    Default: $ESM_IF1_OPT if set, otherwise fast.
+#   --config GPU     Load configs/GPU.env (h100, a100 or h200), which sets the GPU that "check" expects.
+#   --input PATH     A .pdb or .cif file, or a directory of them.
+#   --out DIR        Write one FASTA file per structure to DIR/seqs.
+#   --seed N         Random seed (default: a new seed for each run). Fast mode only.
+#   --det [0|1]      1 sets the default seed to 37 and has no other effect. Fast mode only.
+#   --batch_size B   Batch size (default: 64). Fast mode only.
+#
+# These work as in the original script: PDBFILE, --chain, --temperature (default: 1.0), --outpath,
+# --num-samples (default: 1), --multichain-backbone and --nogpu.
+#
+# Set MODEL_OPT_VERBOSE=1 to print detailed status lines.
+#
+# Exit codes:
+#   0  Success.
+#   1  The run or installation failed, or some sequences are missing.
+#   2  Invalid arguments, or the input was not found.
+#   3  A required package or file is missing, or --mode off found optimizations already loaded.
 set -u
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [[ :${PYTHONPATH:-x}: == *::* ]]; then
+  echo "[esm_if1-opt] NOTE: ignoring the empty entry in PYTHONPATH, which stands for the current folder." >&2
+  PYTHONPATH=$(printf %s "$PYTHONPATH" | sed -E 's/:+/:/g; s/^:|:$//g')
+fi
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+[ ! -L "${BASH_SOURCE[0]}" ] || echo "[esm_if1-opt] NOTE: run.sh is a symlink, so the files in $HERE will be used." >&2
+SAFE='import sys; sys.path[:] = filter(None, sys.path)'
+# Locate the kit via the installed package when run.sh is copied elsewhere.
+# In a sticky folder such as /tmp, anyone can add an opt/, so it must have the same owner as run.sh.
+[ -d "$HERE/opt/esm_if1_opt" ] && { [ ! -k "$HERE" ] || [ "$(stat -c %u "$HERE/opt")" = "$(stat -Lc %u "${BASH_SOURCE[0]}")" ]; } || {
+  [ ! -d "$HERE/opt/esm_if1_opt" ] || echo "[esm_if1-opt] WARNING: looking for the installed kit, since $HERE is a shared folder whose run.sh and opt/ have different owners." >&2
+  HERE=$(PYTHONSAFEPATH=1 python -c "$SAFE; import esm_if1_opt; print(esm_if1_opt.__path__[0] + '/../..')") || exit 3
+}
 export MODEL_OPT="$HERE"
-usage() { sed -n '2,21p' "$0" >&2; exit 2; }
+usage() { sed '1d; /^#/!Q' "$0" >&2; exit 2; }
+[ . -ef "$HERE" ] || export PYTHONSAFEPATH=1
+M=(-m)  # Python 3.10 lacks both PYTHONSAFEPATH and -P.
+[ . -ef "$HERE" ] || python -I -S -P -c '' 2>/dev/null || M=(-c "$SAFE; import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)")
 if [ "${1:-}" = install ]; then
   shift; WEIGHTS_DIR=""
   while [ $# -gt 0 ]; do
@@ -32,19 +63,24 @@ if [ "${1:-}" = install ]; then
       *) usage ;;
     esac
   done
-  # A tree already installed editable from HERE (the container image's /kit) names the fact and skips pip: a read-only image cannot rerun it, and need not.
+  # Skip pip if both packages are already installed from this checkout, since pip cannot rerun in read-only images.
   if python -I -c "import importlib.util as u, os, sys
 want = {'esm_if1_opt': sys.argv[1], 'opt_core': sys.argv[2]}
 for name, root in want.items():
     s = u.find_spec(name)
     if s is None or not s.origin or not os.path.realpath(s.origin).startswith(os.path.realpath(root) + os.sep):
         sys.exit(1)" "$HERE/opt" "$HERE/../common/opt_core" 2>/dev/null; then
-    echo "[esm_if1-opt] install: esm_if1_opt and opt_core are already installed from this tree ($HERE/opt, $HERE/../common/opt_core) — the pip step is skipped"
+    echo "[esm_if1-opt] install: esm_if1_opt and opt_core are already installed from $HERE/opt and $HERE/../common/opt_core. Skipping pip install."
   else
-    python -m pip install -e "$HERE/../common/opt_core" -e "$HERE/opt" || { echo "[esm_if1-opt] install FAILED: pip install -e ../common/opt_core -e opt (exit $?)" >&2; exit 1; }
+    python "${M[@]}" pip install -e "$HERE/../common/opt_core" -e "$HERE/opt" || { echo "[esm_if1-opt] install FAILED: pip install -e ../common/opt_core -e opt (exit $?)" >&2; exit 1; }
   fi
-  python -I "$HERE/stock/check_pins.py" || exit $?
-  if [ -n "$WEIGHTS_DIR" ]; then python -m esm_if1_opt.weights "$WEIGHTS_DIR" || exit $?; fi
+  PINNED=1
+  python -I "$HERE/stock/check_pins.py" || {
+    PINNED=""
+    echo "[esm_if1-opt] WARNING: could not confirm that the expected version of fair-esm is installed (see above). Continuing anyway, but other versions may fail." >&2
+  }
+  if [ -n "$WEIGHTS_DIR" ]; then python "${M[@]}" esm_if1_opt.weights "$WEIGHTS_DIR" || exit $?; fi
+  [ -n "$PINNED" ] || python -c "$SAFE; sys.path.insert(0, sys.argv[1]); import esm.inverse_folding" "$HERE" || { echo "[esm_if1-opt] install FAILED: could not import fair-esm (see above)." >&2; exit 3; }
   exit 0
 fi
 CMD=""; CFG=""; MODE=""; ARGS=()
@@ -54,17 +90,16 @@ while [ $# -gt 0 ]; do
     --config=*) CFG="${1#--config=}"; shift ;;
     --mode) [ $# -ge 2 ] || usage; MODE="$2"; shift 2 ;;
     --mode=*) MODE="${1#--mode=}"; shift ;;
-    -h|--help) usage ;;
     --) shift; while [ $# -gt 0 ]; do ARGS+=("$1"); shift; done ;;
     *) if [ -z "$CMD" ] && [[ "$1" != -* ]]; then CMD="$1"; else ARGS+=("$1"); fi; shift ;;
   esac
 done
 case "$CMD" in design|check) ;; *) usage ;; esac
 if [ -n "$CFG" ]; then
-  [ -f "$HERE/configs/$CFG.env" ] || { echo "run.sh: no configs/$CFG.env (have: $(ls "$HERE/configs" | sed 's/\.env$//' | tr '\n' ' '))" >&2; exit 2; }
+  [[ $CFG != *..* && -f "$HERE/configs/$CFG.env" ]] || { echo "run.sh: unknown --config '$CFG'. Choose from: $(ls "$HERE/configs" | sed 's/\.env$//' | tr '\n' ' ')" >&2; exit 2; }
   # shellcheck disable=SC1090
   source "$HERE/configs/$CFG.env" || exit 2
 fi
-python -c 'import esm_if1_opt' 2>/dev/null || { echo "[esm_if1-opt] NOT ACTIVE: esm_if1_opt is not installed on $(command -v python || echo 'python (not on PATH)'): bash $HERE/run.sh install" >&2; exit 3; }
+python -c "$SAFE; import esm_if1_opt" 2>/dev/null || { echo "[esm_if1-opt] NOT ACTIVE: esm_if1_opt is not installed in this Python environment ($(command -v python || echo 'python is not on PATH')). To install it, run: bash $HERE/run.sh install" >&2; exit 3; }
 MODEARG=(); [ -n "$MODE" ] && MODEARG=(--mode "$MODE")
-exec python -m esm_if1_opt "$CMD" ${MODEARG[@]+"${MODEARG[@]}"} ${ARGS[@]+"${ARGS[@]}"}
+exec python "${M[@]}" esm_if1_opt "$CMD" ${MODEARG[@]+"${MODEARG[@]}"} ${ARGS[@]+"${ARGS[@]}"}

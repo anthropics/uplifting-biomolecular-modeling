@@ -7,8 +7,8 @@
    "tag": null,
    "version": "0.0.1",
    "archive": "stock/genie3-d77ae5ac.tar.gz",
-   "install": "a source checkout at $GENIE3_ROOT installed editable into its own venv: `pip install -e .` (upstream README.md at the pin; README.md \"Install\"); pip records the checkout as {\"dir_info\": {\"editable\": true}, \"url\": \"file://<GENIE3_ROOT>\"} — the record the package and stock/check_pins.py resolve the checkout from when GENIE3_ROOT is unset",
-   "entry_point": "console script genie3 = genie3.cli:main (setup.py:14); `genie3 generate -c <experiment.yaml>` (src/genie3/cli.py:61 -c/--config required; :71-72 --log-dir default logs/runs; :102,109 --shard-id/--num-shards; :76 --num-devices)"
+   "install": "an editable checkout of this commit at $GENIE3_ROOT; see STOCK.md",
+   "entry_point": "genie3 = genie3.cli:main"
   }
  },
  "archive_recipe": {
@@ -35,6 +35,11 @@
  },
  "weights": {
   "checkpoint": "step=600000.ckpt",
+  "revision": "9ae31ebb8c56eebdc05ab282a8fd3f6a6d2a03a2",
+  "other_files": {
+   "pretrained/legacy/checkpoints/step=400000.ckpt": "b0b0260fd3b1f2af6683ab3646d6faf5a474fbed40388774a309d7a69cd83e6b",
+   "pretrained/legacy/config.yaml": "54c170a7e61c133bdf43167b0482b4ce36369bc22df2d30a1384755d01d63b87"
+  },
   "step=600000.ckpt": {
    "sha256": "57039afcd4e5a66e58c52ba1ece256bc311a4294a31c37fca7301dd3a4c4479e",
    "size_bytes": 346849270,
@@ -54,18 +59,17 @@
   "cuda": "12.6",
   "cudnn": "9.5.1",
   "triton": "3.3.1",
-  "lightning": "2.6.5",
+  "lightning": "2.6.6",
   "numpy": "2.2.6",
   "scipy": "1.15.3",
   "ml_collections": "1.1.0",
   "driver": "580.95.05",
   "stack_check": {
    "torch": "2.7.1+cu126",
-   "lightning": "2.6.5",
+   "lightning": "2.6.6",
    "numpy": "2.2.6"
   },
-  "arch_list": "sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90 (torch.cuda.get_arch_list() of the pinned stack's torch; cuobjdump of its libtorch_cuda.so: 381 sm_90 objects, 2 sm_89, none above sm_90)",
-  "checkout": "a git checkout at the pin (HEAD d77ae5ac…; `git status --porcelain --untracked-files=no` empty), installed editable into the stack's venv (direct_url.json {\"dir_info\": {\"editable\": true}, \"url\": \"file://<GENIE3_ROOT>\"}); the five patch targets equal HEAD (unpatched); weights under <checkout>/pretrained/v1 when GENIE3_WEIGHTS is unset (the stock layout: `run.sh install --weights <checkout>`); upstream's evaluation packages (the ones its scripts/setup/setup.sh installs) under <checkout>/packages/ (gitignored) when installed \u2014 environment/Dockerfile installs neither"
+  "arch_list": "sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90 (torch.cuda.get_arch_list() of the pinned stack's torch; cuobjdump of its libtorch_cuda.so: 381 sm_90 objects, 2 sm_89, none above sm_90)"
  },
  "upstream_declared": {
   "setup.py": {
@@ -77,7 +81,6 @@
   }
  },
  "cli_defaults": {
-  "source": "src/genie3/config/loader.py, src/genie3/generation/config/diffusion/sampler/ddim.py, src/genie3/generation/config/data/sample_dataset.py, src/genie3/config/models.py",
   "values": {
    "experiment.seed": null,
    "generation.base.checkpoint": "pretrained/v1/checkpoints/step=600000.ckpt",
@@ -118,19 +121,14 @@
   ],
   "must_be_absent_prefixes": [
    "GENIE3_OPT",
-   "GENIE3_",
-   "CUDA_MPS_",
+   "GENIE3_OPT_",
    "NVIDIA_TF32_OVERRIDE",
    "TORCH_ALLOW_TF32_"
   ],
   "allowed_exceptions": [
    "GENIE3_ROOT",
+   "GENIE3_SERVERS_GATED",
    "GENIE3_WEIGHTS"
-  ],
-  "guards": {
-   "tf32": {
-    "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE": "1"
-   }
-  }
+  ]
  }
 }

@@ -1,13 +1,8 @@
-# ESMFold2 optimization kit — the tested stack (torch 2.13.0+cu130 · triton 3.7.1 · CUDA 13.0 / cuDNN 9.20 / NCCL 2.29 runtime wheels · numpy 2.3.5 ·
-# stock esm 3.3.0 and the transformers 4.57.6 fork at their pinned commits · flash-attn 2.8.3.post1 · transformer_engine 2.15.0 · xformers 0.0.35),
-# read back with `pip freeze --all` from the image the kit is tested on: every distribution of that environment, CPython 3.12.10, less nothing.
-# Three lines name wheels that exist on no index — flash_attn, transformer_engine, xformers: CUDA extensions built from their public sources for
-# sm_90 against this torch (stock/PINS.json "image" has each wheel's file name, sha256 and build) — the Dockerfile filters those three lines out of
-# the `pip install -r` pass and installs the wheel files from esmfold2/stock/wheels/ (built there by its WHEELS_FROM=build route, or placed). esm,
-# transformers and dockq install from git at the commits written here (git on PATH). pip 25.1.1 is this stack's pip, newer than the
-# interpreter's bundled one: the Dockerfile installs that line first (read from this file) and it installs every other line. torch==2.13.0 on
-# PyPI's default index is the CUDA 13.0 build (+cu130).
-# Install exactly as esmfold2/environment/Dockerfile does: `pip install --no-deps -r` this file minus those three lines, then the three wheels --no-deps.
+# Pinned Python 3.12 environment for the ESMFold2 kit.
+# The pinned flash_attn, transformer_engine and xformers wheels are not on any package index. They
+# are built from source against this torch and installed from esmfold2/stock/wheels/.
+# Install the other packages with `pip install --no-deps -r`, then those wheels with --no-deps too.
+# cuBLAS is pinned newer than torch requires, so --no-deps is needed.
 accelerate==1.14.0
 annotated-types==0.8.0
 anyio==4.14.2
@@ -18,8 +13,8 @@ biotite==1.7.1
 biotraj==1.2.2
 boto3==1.43.64
 botocore==1.43.64
-brotli==1.2.0
-certifi==2026.7.22
+brotli==1.2.1
+certifi==2026.10.18
 charset-normalizer==3.4.9
 cloudpathlib==0.24.0
 colorama==0.4.6
@@ -67,7 +62,7 @@ narwhals==2.24.0
 networkx==3.6.1
 numpy==2.3.5
 nvdlfw_inspect==0.2.2
-nvidia-cublas==13.1.1.3
+nvidia-cublas==13.1.2.11
 nvidia-cuda-cupti==13.0.85
 nvidia-cuda-nvrtc==13.0.88
 nvidia-cuda-runtime==13.0.96

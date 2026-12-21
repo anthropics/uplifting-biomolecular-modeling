@@ -1,5 +1,8 @@
-"""A per-step lever module with the uniform API (ENV_REQUIRED / configure / install / uninstall / describe), for tests/test_levers.py:
-it patches nothing real — it records the calls. `BEHAVIOUR` lets a test make describe() incomplete or install() refuse."""
+"""Fake optimization module for tests that records calls instead of patching anything.
+
+Set `BEHAVIOUR` to override describe() or make install() or gate() raise.
+"""
+
 ENV_REQUIRED: dict = {}
 CALLS: list = []
 BEHAVIOUR: dict = {"describe": None, "install_raises": None, "gate_raises": None}
@@ -8,7 +11,8 @@ _ON = [False]
 
 
 def configure(spec):
-    CALLS.append(("configure", spec)); _SPEC[0] = spec
+    CALLS.append(("configure", spec))
+    _SPEC[0] = spec
 
 
 def install():
@@ -19,7 +23,8 @@ def install():
 
 
 def uninstall():
-    CALLS.append(("uninstall", None)); _ON[0] = False
+    CALLS.append(("uninstall", None))
+    _ON[0] = False
 
 
 def describe() -> dict:
@@ -29,7 +34,11 @@ def describe() -> dict:
 
 
 def reset():
-    CALLS.clear(); BEHAVIOUR.update({"describe": None, "install_raises": None, "gate_raises": None}); _SPEC[0] = None; _ON[0] = False; ENV_REQUIRED.clear()
+    CALLS.clear()
+    BEHAVIOUR.update({"describe": None, "install_raises": None, "gate_raises": None})
+    _SPEC[0] = None
+    _ON[0] = False
+    ENV_REQUIRED.clear()
 
 
 def emit_line(tag=""):

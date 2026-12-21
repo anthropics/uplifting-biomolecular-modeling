@@ -1,14 +1,9 @@
-"""The `triatt_exact` lever (exact class; the `exact` line): the trunk's triangle attention — the cuEquivariance library call stock's
-`_cueq_triangle_attn` makes for every pair stack above the library's 100-token threshold (pairformer, MSA-module, confidence head; the
-template stack's head dim 16 stays the library's by the cell table) — served through the core's triangle-attention provider on word `exact`
-(`opt_core.kernels.triattn`, cell table `TRIATTN_CELLS.json`): the provider answers with the stock library call itself on every card, by
-name — issued one head at a time (`exact_headsplit`, identical bits, less transient memory) where the cell table says so, as stock makes it
-elsewhere.  Bitwise the line without it.  The binding is `openfold3_opt.of3_triattn` (this code family's);
-this module binds openfold3_opt's switch, prefix and engine module and re-exports the record for the stack's probe and the exit census.
+"""Route OpenFold3's cuEquivariance triangle attention through `opt_core.kernels.triattn`.
 
-Switch: OPENFOLD3_OPT_TRIATT_EXACT=1.  Evidence `[openfold3-opt/triattn] triatt_exact: installed …` at install (of3_triattn's prefix) and the
-exit line `[openfold3-opt/triatt_exact] LEVER name=triatt_exact state=on word=exact rows=… fallback=… cells=… proven=… bits_differ=…`
-(state=refused reason=no_cueq:triangle_attention | no_cuda_device | of3t_triatt_routes when it cannot bind)."""
+Output is bit-identical with or without this optimization. Enabled by OPENFOLD3_OPT_TRIATT_EXACT=1.
+Kernel fallbacks are logged under `[openfold3-opt/triattn]`.
+"""
+
 import atexit
 import os
 import sys
@@ -45,11 +40,17 @@ def install(environ=None) -> dict:
     if STATE.get("installed") or not requested(environ):
         return STATE
     env = os.environ if environ is None else environ
-    if (env.get("OF3T_TRIATT") or "").strip():                       # the trunk-kernels add-on routes TriangleAttention's kernel flags on that switch (no kit line
-        STATE.update(installed=True, state="refused", reason="of3t_triatt_routes")   #  sets it beside this lever): one owner per statement, by name
-        sys.stderr.write(f"{PREFIX} REFUSED: OF3T_TRIATT={env.get('OF3T_TRIATT')} routes TriangleAttention (trunk_kernels add-on) — nothing rebound\n")
+    # Skip when OF3T_TRIATT is set, so only one optimization handles triangle attention.
+    if (env.get("OF3T_TRIATT") or "").strip():
+        STATE.update(installed=True, state="refused", reason="of3t_triatt_routes")
+        sys.stderr.write(
+            f"{PREFIX} Skipping triatt_exact: OF3T_TRIATT={env.get('OF3T_TRIATT')} is set. Falling back to the "
+            "trunk_kernels optimization for TriangleAttention.\n"
+        )
         atexit.register(lambda: sys.stderr.write(census_line() + "\n"))
         return STATE
     _t.install_exact(M_ATT, word="exact", tag="triatt_exact")
-    atexit.register(lambda: sys.stderr.write(census_line() + "\n"))
+    from opt_core.report import print_status
+
+    atexit.register(lambda: print_status(census_line()))
     return STATE

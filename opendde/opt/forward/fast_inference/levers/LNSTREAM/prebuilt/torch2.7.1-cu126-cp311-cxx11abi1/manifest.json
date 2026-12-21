@@ -7,7 +7,8 @@
  "name": "fast_layer_norm_cuda_v2_cs",
  "sites_patched": 25,
  "so_bytes": 1494720,
- "so_sha256": "6407b1634db48dce9aab22a6efbe39be94e7c85aac1d74d8eb5be9fb787a47f0",
+ "so_sha256": "c0ea73c6f6f428994bab070e1197740476a52fb71cce41e67da56ef543aac8fd",
+ "edited_after_build": "The .so's required libstdc++ version was changed from GLIBCXX_3.4.32 to GLIBCXX_3.4.21, so it loads on Ubuntu 22.04. Its code is unchanged.",
  "source_sha16": "f13a9ff77d6a5cc1",
  "stack": "torch2.7.1-cu126-cp311-cxx11abi1",
  "torch": "2.7.1+cu126"

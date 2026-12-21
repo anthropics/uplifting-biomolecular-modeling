@@ -1,3 +1,5 @@
+# From trimul_with_residual.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17): pads the operands of the triangle multiplication.
 --- a/src/transformers/models/esmfold2/kernels/trimul_with_residual.py	2026-08-23 02:16:59.095770847 +0000
 +++ b/src/transformers/models/esmfold2/kernels/trimul_with_residual.py	2026-08-23 02:16:59.115770832 +0000
 @@ -53,6 +53,27 @@

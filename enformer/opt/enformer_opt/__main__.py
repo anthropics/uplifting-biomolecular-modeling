@@ -1,8 +1,11 @@
-"""python -m enformer_opt check [--json] — the dry run: resolve the kit on this machine (device, build, kit files, upstream pin), print the one line
-(``[enformer-opt] DRY ...`` and exit 0, or ``[enformer-opt] NOT ACTIVE ...`` and exit 3), apply nothing."""
+"""Check whether the Enformer kit can run on this machine, without applying it.
+
+Usage: python -m enformer_opt check [--json]
+"""
+
 from __future__ import annotations
 
-import json
+import os
 import sys
 
 from . import _runtime
@@ -20,9 +23,13 @@ def main(argv=None) -> int:
         return 2
     rep = _runtime.check()
     if "--json" in argv:
+        import json
+
         print(json.dumps(rep, indent=1, default=str))
     return 0 if rep.get("active") else 3
 
 
 if __name__ == "__main__":
+    if not getattr(sys.flags, "safe_path", False) and sys.path[0] == os.getcwd():
+        del sys.path[0]  # "python -m" adds the working directory to the import path.
     sys.exit(main())

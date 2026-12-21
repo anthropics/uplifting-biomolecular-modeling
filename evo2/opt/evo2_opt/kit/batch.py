@@ -1,8 +1,10 @@
-"""S1: ``evo2.scoring.prepare_batch`` (the token batch every ``score_sequences`` call builds before the forward) with each row built as one
-numpy int64 array instead of a Python list of numpy scalars handed to ``torch.tensor``: the same (input_ids, seq_lengths) — vortex's
-CharLevelTokenizer tokenizes a string to its UTF-8 bytes, a row is ``[eod_id] * prepend_bos + bytes + [pad_id] * (max_len - len(seq))``
-as torch.long on ``device``, rows concatenated along dim 0 — for a fraction of the host time, which the device otherwise waits out between
-two scoring forwards. Any other tokenizer object takes the stock function."""
+# Restates code from Evo 2's scoring.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-11): builds each token row in NumPy.
+"""Faster `evo2.scoring.prepare_batch` that builds each token row as one NumPy array.
+
+Outputs are unchanged. Falls back to upstream unless given strings and a CharLevelTokenizer.
+"""
+
 from __future__ import annotations
 
 import numpy as np
@@ -16,7 +18,10 @@ _ORIG = {"prepare_batch": _scoring.prepare_batch}
 
 
 def _char_level(tokenizer) -> bool:
-    return isinstance(tokenizer, CharLevelTokenizer) and type(tokenizer).tokenize is CharLevelTokenizer.tokenize
+    if not (isinstance(tokenizer, CharLevelTokenizer) and type(tokenizer).tokenize is CharLevelTokenizer.tokenize):
+        return False
+    # A patch to the instance or to its class is defined in another module.
+    return getattr(tokenizer.tokenize, "__globals__", {}).get("__name__") == CharLevelTokenizer.__module__
 
 
 def prepare_batch(seqs, tokenizer, prepend_bos: bool = False, device: str = "cuda:0"):
@@ -27,7 +32,8 @@ def prepare_batch(seqs, tokenizer, prepend_bos: bool = False, device: str = "cud
     bos = np.full(int(prepend_bos), tokenizer.eod_id, dtype=np.int64)
     input_ids = []
     for seq in seqs:
-        ids = np.frombuffer(seq.encode("utf-8"), dtype=np.uint8).astype(np.int64)          # CharLevelTokenizer.tokenize(seq), as one array
+        # Token ids are the UTF-8 bytes, as in CharLevelTokenizer.tokenize(seq).
+        ids = np.frombuffer(seq.encode("utf-8"), dtype=np.uint8).astype(np.int64)
         padding = np.full(max_seq_length - len(seq), tokenizer.pad_id, dtype=np.int64)
         row = np.concatenate([bos, ids, padding])
         input_ids.append(torch.from_numpy(row).to(device).unsqueeze(0))

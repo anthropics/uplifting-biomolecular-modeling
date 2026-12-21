@@ -1,44 +1,40 @@
-"""The row-block confidence head — the `confhead` lever of the `big` mode (the `resident` line at and above `modes.CONF_MIN_TOKENS` tokens).
+"""Compute confidence-head logits lazily, per row block, to avoid materializing them.
 
-The stock confidence heads (`openfold3.core.model.heads.prediction_heads.PredictedAlignedErrorHead` / `PredictedDistanceErrorHead`) project the
-head pairformer's pair representation zij [*, S, N, N, C_z] to logits [*, S, N, N, 64] — two fp32 tensors of S x N² x 64 x 4 B each (11 GB each
-at N = 2956, S = 5) materialised BEFORE the confidence scorer reads them in row blocks: on the resident line they are the process peak of the
-confidence phase (the port's chunked scorer `of3o_confidence.pair_row_pass` streams the logits row block by row block, so the full tensors exist
-only to be sliced).
+Patches the forward of `openfold3.core.model.heads.prediction_heads.PredictedAlignedErrorHead` /
+`PredictedDistanceErrorHead` to return `RowBlockLogits`, which applies the head's LayerNorm and
+Linear to each requested row block. PAE follows the upstream function `_compute_logits`, and PDE
+follows upstream's formula (f(z) + f(z)ᵀ, the block of it). Requires the chunked confidence scorer
+(`OF3O_CONF_MODE=chunked`). Results can differ slightly from upstream.
 
-This lever never materialises them: the heads' forward returns a `RowBlockLogits` — the pair representation kept as it is (already resident) and
-the head's LayerNorm + Linear evaluated per row block on demand, exactly where the scorer slices (`pde_l[sl, i0:i1]`, `pae_l[sl, i0:i1]`):
-    PAE:  logits[s, i0:i1] = linear(ln(z[s, i0:i1, :]))                                                         (stock `_compute_logits`)
-    PDE:  logits[s, i0:i1] = linear(ln(z[s, i0:i1, :])) + linear(ln(z[s, :, i0:i1])).transpose(-2, -3)          (stock: f(z) + f(z)ᵀ, the block of it)
-under the autocast state the stock head ran in, cast to the dtype the caller asked for (`.to(dtype=)` is honoured lazily). The statement per
-(i, j) is the stock one (a LayerNorm over C and a C -> 64 GEMM per pair; the PDE add in stock's operand order); the GEMM's M dimension changes
-(cuBLAS may pick a different kernel for a row block than for the full slab), so the lever is tolerance-class: the mode's band decides the word.
-
-Requires the port's chunked scorer (`OF3O_CONF_MODE=chunked`: `of3o_confidence.pair_row_pass` is the only consumer that slices; the stock
-scorer indexes the logits as one tensor and would fail by name on the lazy object) — the line exports both switches together and the size
-gate (`modes.conf_gate`) removes both together.
-
-Installed by the hook `opt/openfold3_opt/hooks/confhead/sitecustomize.py` (the resident line's entry hook; `OPENFOLD3_OPT_CONFHEAD=1`) after
-`openfold3.core.model.heads.prediction_heads` executes; the record: `STATE` (installed, blocks evaluated, rows per block, the dtypes) read by the
-kit's levers record (`stack` probe `confhead`) and `census()`.
-
-No core code: the row-block statement is the port's scorer loop (one loop); `opt_core.mem.chunk.confidence_head_chunked` takes a materialised
-logits tensor (its `statement` runs on blocks of logits) and is the wrong shape for a head whose logits must never exist.
+The code per (i, j) is upstream's (a LayerNorm over C and a C -> 64 GEMM per pair; the PDE add in
+upstream's operand order).
 """
+
 from __future__ import annotations
 
+import copy
 import sys
 import threading
 from typing import Any, Optional, Sequence, Tuple
 
 import torch
+from torch.utils._pytree import tree_map_only
 
-STATE: dict = {"installed": False, "blocks": 0, "rows_max": 0, "objects": 0, "released": 0, "dtype_out": None, "autocast": None, "errors": []}
+STATE: dict = {
+    "installed": False,
+    "blocks": 0,
+    "rows_max": 0,
+    "objects": 0,
+    "released": 0,
+    "dtype_out": None,
+    "autocast": None,
+    "errors": [],
+}
 _LOCK = threading.Lock()
 _ORIG: dict = {}
 
 
-MARKER = "[openfold3-opt/confhead]"           # the stderr line prefix of the lever's record (registry.LEVERS["confhead"].marker)
+MARKER = "[openfold3-opt/confhead]"
 
 
 def _log(msg: str) -> None:
@@ -46,28 +42,39 @@ def _log(msg: str) -> None:
     sys.stderr.flush()
 
 
-class RowBlockLogits(torch.Tensor):
-    """The head's logits [*, S, N, N, C_out] evaluated per row block on demand from the pair representation zij [*, S, N, N, C_z] — a
-    torch.Tensor WRAPPER subclass (torch.Tensor._make_wrapper_subclass: no storage; every aten op arrives at __torch_dispatch__), so the port's
-    tree maps (`tensor_tree_map(slice_batch)`, `slice_sample`: `isinstance(t, torch.Tensor)` then `t[i]` / `t[j:j+1]`) and the scorer's
-    `.reshape(S, n, n, -1)` / `pde_l[sl, i0:i1]` treat it as the logits tensor they expect.
+class _NotByRows(RuntimeError):
+    """The operation needs more than row blocks of the logits."""
 
-    Ops covered (the only ones the port's confidence path issues on the logits): select / slice on a LEAD dim (batch, sample) -> a view
-    (the pair representation narrowed, nothing computed); slice on the ROW dim -> the head's block, a real tensor [lead..., r, N, C_out]
-    (`pde_l[sl, i0:i1]`, `obj[..., i0:i1, :, :]`); view / reshape that only re-groups the lead dims (the pair axes and the bins stay) -> a
-    view; `.to(dtype=)` / `.to(device=)` / `.float()` -> recorded, applied per block; detach / clone / contiguous -> the same lazy object;
-    metadata reads (shape, dtype, device, size(), dim(), …) answer from the wrapper. Everything else is refused BY NAME (RuntimeError) at the
-    Python level (`__getitem__`, `__torch_function__`) — the refusal does not depend on how a torch version lowers indexing or a method into
-    aten calls — with `__torch_dispatch__` as the backstop for calls that arrive below the Python API: the logits are never materialised.
+
+def _on_whole_logits(error: _NotByRows, func, args, kwargs):
+    """For a script, compute the logits in full and call `func` on them. Otherwise raise `error`."""
+    from opt_core.of3_scripts import in_a_script, tell
+
+    # A write would only reach the temporary copy.
+    name = getattr(func, "__name__", "").split(".")[0]
+    in_place = kwargs.get("inplace") or name.startswith("__set") or name.endswith("_") and not name.endswith("__")
+    if not in_a_script() or isinstance(args[0] if in_place else kwargs.get("out"), RowBlockLogits):
+        raise error
+    tell("big mode's row-by-row logits", "your code reads them in full, so each read makes a copy, and writes are lost")
+    args, kwargs = tree_map_only(RowBlockLogits, RowBlockLogits.whole, (args, kwargs))
+    return func(*args, **kwargs)
+
+
+class RowBlockLogits(torch.Tensor):
+    """Lazy logits [*, S, N, N, C_out], computed per row block from the pair representation.
+
+    Supports leading-dim indexing and reshapes, row slices and casts.
+    In a script, other reads compute the logits in full.
     """
 
     @staticmethod
     def __new__(cls, box, head, symmetric: bool, name: str, autocast, dtype, device, z_view, released_ok: bool = False):
-        n = int(z_view.shape[-2]); c_out = int(head.c_out)
+        n = int(z_view.shape[-2])
+        c_out = int(head.c_out)
         shape = (*tuple(int(s) for s in z_view.shape[:-3]), n, n, c_out)
         r = torch.Tensor._make_wrapper_subclass(cls, shape, dtype=dtype, device=device, requires_grad=False)
-        r._box = box                        # {"zij": the head's input as received, "released": bool} shared by every view of one head call
-        r._z = z_view                       # this view's pair representation: [*lead, N, N, C_z] narrowed / re-grouped by the lead ops so far
+        r._box = box
+        r._z = z_view  # Pair representation for this view, [*lead, N, N, C_z].
         r.head = head
         r.symmetric = bool(symmetric)
         r._name = name
@@ -75,10 +82,16 @@ class RowBlockLogits(torch.Tensor):
         r._out_device = torch.device(device)
         return r
 
-    # ---- construction -----------------------------------------------------------------------------------------------------------------
     @classmethod
     def of(cls, zij, head, symmetric: bool, name: str, autocast=None, dtype=None):
-        ac = autocast if autocast is not None else (torch.is_autocast_enabled(), torch.get_autocast_dtype("cuda") if hasattr(torch, "get_autocast_dtype") else None)
+        ac = (
+            autocast
+            if autocast is not None
+            else (
+                torch.is_autocast_enabled(),
+                torch.get_autocast_dtype("cuda") if hasattr(torch, "get_autocast_dtype") else None,
+            )
+        )
         box = {"zij": zij, "released": False}
         obj = cls(box, head, symmetric, name, ac, dtype if dtype is not None else zij.dtype, zij.device, zij)
         with _LOCK:
@@ -87,10 +100,17 @@ class RowBlockLogits(torch.Tensor):
         return obj
 
     def _view(self, z_view=None, dtype=None, device=None):
-        return RowBlockLogits(self._box, self.head, self.symmetric, self._name, self._autocast, dtype if dtype is not None else self.dtype,
-                              device if device is not None else self._out_device, z_view if z_view is not None else self._z)
+        return RowBlockLogits(
+            self._box,
+            self.head,
+            self.symmetric,
+            self._name,
+            self._autocast,
+            dtype if dtype is not None else self.dtype,
+            device if device is not None else self._out_device,
+            z_view if z_view is not None else self._z,
+        )
 
-    # ---- surface ----------------------------------------------------------------------------------------------------------------------------
     @property
     def zij(self):
         return self._box["zij"]
@@ -108,36 +128,48 @@ class RowBlockLogits(torch.Tensor):
         return tuple(int(s) for s in self._z.shape[:-3])
 
     def release(self) -> None:
-        """Drop the pair representation (after the scorer ran): a later block request refuses by name."""
         self._box["zij"] = None
         self._box["released"] = True
         with _LOCK:
             STATE["released"] += 1
 
-    def __repr__(self) -> str:   # never materialise for a repr
-        return f"RowBlockLogits({self._name}, shape={tuple(self.shape)}, dtype={self.dtype}, symmetric={self.symmetric}, released={self._released})"
+    def __repr__(self) -> str:
+        return (
+            f"RowBlockLogits({self._name}, shape={tuple(self.shape)}, dtype={self.dtype}, symmetric={self.symmetric}, "
+            f"released={self._released})"
+        )
 
     __str__ = __repr__
 
-    # ---- the row block --------------------------------------------------------------------------------------------------------------------
     def block(self, i0: int, i1: int):
-        """logits[..., i0:i1, :, :] over this view's lead ([*lead, r, N, C_out]) computed now, under the head's autocast state, in the recorded
-        dtype and on the recorded device: PAE = linear(ln(z[rows])); PDE = that + linear(ln(z[:, rows])).transpose(-2, -3) (stock's operand order)."""
+        """Compute logits[..., i0:i1, :, :] for this view as [*lead, r, N, C_out].
+
+        Uses the recorded autocast state, dtype and device. PDE adds the transposed column block in
+        upstream's operand order.
+        """
         if self._released or self._z is None or self._box["zij"] is None:
-            raise RuntimeError(f"{self._name}: RowBlockLogits released (the scorer ran): the logits are not materialised by design")
+            raise RuntimeError(
+                f"{self._name}: RowBlockLogits was released after the confidence scorer ran, so no more "
+                "row blocks can be computed"
+            )
         z = self._z
         n = int(z.shape[-2])
         lead = self.lead
-        zf = z.reshape(-1, n, n, z.shape[-1]) if len(lead) != 1 else z          # [S', N, N, C_z]
+        zf = z.reshape(-1, n, n, z.shape[-1]) if len(lead) != 1 else z
         head = self.head
         enabled, ac_dtype = self._autocast
-        ctx = torch.autocast("cuda", dtype=ac_dtype, enabled=bool(enabled)) if (zf.is_cuda and ac_dtype is not None) else torch.autocast("cuda", enabled=False)
+        ctx = (
+            torch.autocast("cuda", dtype=ac_dtype, enabled=bool(enabled))
+            if (zf.is_cuda and ac_dtype is not None)
+            else torch.autocast("cuda", enabled=False)
+        )
         with torch.no_grad(), ctx:
-            rows = zf[:, i0:i1]                                                     # [S', r, N, C_z]
-            out = head.linear(head.layer_norm(rows))                                # stock `_compute_logits` on the block
+            rows = zf[:, i0:i1]  # [prod(lead), r, N, C_z]
+            out = head.linear(head.layer_norm(rows))  # Same as upstream's `_compute_logits` on the block.
             if self.symmetric:
-                cols = zf[:, :, i0:i1]                                              # [S', N, r, C_z]
-                out = out + head.linear(head.layer_norm(cols)).transpose(-2, -3)    # stock: logits + logits.transpose(-2, -3), the block of it
+                cols = zf[:, :, i0:i1]  # [prod(lead), N, r, C_z]
+                # This block of upstream's logits + logits.transpose(-2, -3).
+                out = out + head.linear(head.layer_norm(cols)).transpose(-2, -3)
         out = out.to(dtype=self.dtype)
         if out.device != self._out_device:
             out = out.to(device=self._out_device)
@@ -147,23 +179,26 @@ class RowBlockLogits(torch.Tensor):
             STATE["rows_max"] = max(STATE["rows_max"], int(i1 - i0))
         return out
 
-    # ---- the op surface: ONE implementation per op as shipped, reached from Python (`__getitem__`, `__torch_function__`) and from aten
-    # (`__torch_dispatch__`, the backstop for calls that arrive below the Python API). Every other op refuses BY NAME at the Python level —
-    # the refusal does not depend on how a torch version lowers an indexing expression or a method into aten calls.
+    def whole(self):
+        n, out = self.shape[-3], torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        for i in range(0, n, 128):
+            out[..., i : i + 128, :, :] = self.block(i, min(i + 128, n))
+        return out
+
     def _refuse(self, what: str):
-        raise RuntimeError(f"{self._name}: RowBlockLogits: {what} — the logits are never materialised by design (the confidence path reads row blocks only)")
+        raise _NotByRows(f"{self._name}: RowBlockLogits: {what}. Only row blocks of the logits can be read.")
 
     def _n_lead(self) -> int:
         return self.ndim - 3
 
     def _select(self, dim: int, index: int):
-        """One index on one dim: a lead dim -> the pair representation narrowed (a view, nothing computed); the row dim -> that row's block
-        with the row axis dropped; a pair-column / bin dim -> refused by name."""
-        nd = self.ndim; dim = dim + nd if dim < 0 else dim
+        nd = self.ndim
+        dim = dim + nd if dim < 0 else dim
         size = int(self.shape[dim]) if 0 <= dim < nd else 0
         if not 0 <= dim < nd:
             self._refuse(f"select on dim {dim} of a {nd}-dim object")
-        index = int(index); index = index + size if index < 0 else index
+        index = int(index)
+        index = index + size if index < 0 else index
         if not 0 <= index < size:
             raise IndexError(f"{self._name}: RowBlockLogits index {index} out of range for dim {dim} of size {size}")
         n_lead = self._n_lead()
@@ -174,9 +209,9 @@ class RowBlockLogits(torch.Tensor):
         self._refuse(f"select on dim {dim} (a pair-column / bin axis)")
 
     def _slice(self, dim: int, start, end, step=1):
-        """A slice on one dim: a lead dim -> a view; the row dim -> the head's block [*lead, r, N, C_out] computed now; a pair-column / bin dim ->
-        refused by name unless it is the whole axis (a no-op)."""
-        nd = self.ndim; dim = dim + nd if dim < 0 else dim
+        """Return a lazy view when slicing a leading dim, or computed logits when slicing rows."""
+        nd = self.ndim
+        dim = dim + nd if dim < 0 else dim
         if not 0 <= dim < nd:
             self._refuse(f"slice on dim {dim} of a {nd}-dim object")
         if step is not None and int(step) != 1:
@@ -193,18 +228,18 @@ class RowBlockLogits(torch.Tensor):
         self._refuse(f"slice [{s0}:{s1}] on dim {dim} (a pair-column / bin axis)")
 
     def _regroup(self, shape):
-        """view / reshape that re-groups the LEAD dims only ([*lead, N, N, C_out] -> [*lead', N, N, C_out|-1]) -> a view; anything that touches the
-        pair axes or the bins is refused by name."""
+        """Reshape only the leading dims, returning a lazy view."""
         shape = [int(s) for s in shape]
-        n = int(self.shape[-2]); c = self.c_out
+        n = int(self.shape[-2])
+        c = self.c_out
         if len(shape) < 3 or shape[-3] != n or shape[-2] != n or shape[-1] not in (-1, c):
-            self._refuse(f"reshape{tuple(shape)}: only a lead re-grouping of [*, {n}, {n}, {c}] is supported")
+            self._refuse(f"reshape{tuple(shape)}: only regrouping the leading dims of [*, {n}, {n}, {c}] is supported")
         lead_new = shape[:-3]
         numel = 1
         for s in self.lead:
             numel *= s
         if lead_new.count(-1) > 1:
-            self._refuse(f"reshape{tuple(shape)}: one inferred lead dim at most")
+            self._refuse(f"reshape{tuple(shape)}: at most one leading dim can be inferred")
         if -1 in lead_new:
             known = 1
             for s in lead_new:
@@ -215,11 +250,11 @@ class RowBlockLogits(torch.Tensor):
         for s in lead_new:
             prod *= s
         if prod != numel:
-            self._refuse(f"reshape{tuple(shape)}: lead {lead_new} != {numel} elements")
+            self._refuse(f"reshape{tuple(shape)}: leading dims {lead_new} do not match {numel} elements")
         return self._view(self._z.reshape(*lead_new, n, n, self._z.shape[-1]))
 
     def _cast(self, *args, **kwargs):
-        """`.to(...)` / `.float()` / `.cpu()` …: the dtype and device are recorded and applied per block (nothing is copied now)."""
+        """Record a dtype or device cast to apply to each block."""
         dtype, device = kwargs.get("dtype"), kwargs.get("device")
         for a in args:
             if isinstance(a, torch.dtype):
@@ -228,63 +263,98 @@ class RowBlockLogits(torch.Tensor):
                 device = a
             elif isinstance(a, torch.Tensor) and not isinstance(a, RowBlockLogits):
                 dtype, device = a.dtype, a.device
-            elif isinstance(a, bool):                                                   # non_blocking / copy: nothing to do for a lazy object
+            elif isinstance(a, bool):
                 pass
             else:
                 self._refuse(f".to({type(a).__name__} argument)")
         return self._view(dtype=dtype, device=torch.device(device) if device is not None else None)
 
     def __getitem__(self, idx):
-        """Indexing in Python, independent of how a torch version lowers it: ints / step-1 slices on the lead dims (views), an int or a step-1
-        slice on the row dim (the block), `...`, and whole-axis `:` on the pair-column / bin dims; None (newaxis), tensors, lists, bools and
-        steps are refused by name."""
+        try:
+            return self._index(idx)
+        except _NotByRows as e:
+            return _on_whole_logits(e, torch.Tensor.__getitem__, (self, idx), {})
+
+    def _index(self, idx):
+        """Handle indexing in Python, independent of how torch lowers it."""
         if not isinstance(idx, tuple):
             idx = (idx,)
         for i in idx:
-            if i is None or isinstance(i, (bool, list, torch.Tensor)) or not (i is Ellipsis or isinstance(i, (int, slice)) or hasattr(i, "__index__")):
+            if (
+                i is None
+                or isinstance(i, (bool, list, torch.Tensor))
+                or getattr(i, "ndim", 0)
+                or not (i is Ellipsis or isinstance(i, (int, slice)) or hasattr(i, "__index__"))
+            ):
                 self._refuse(f"index of type {type(i).__name__}")
         nd = self.ndim
         if idx.count(Ellipsis) > 1:
             self._refuse("more than one Ellipsis in an index")
         if Ellipsis in idx:
             p = idx.index(Ellipsis)
-            idx = idx[:p] + (slice(None),) * (nd - (len(idx) - 1)) + idx[p + 1:]
+            idx = idx[:p] + (slice(None),) * (nd - (len(idx) - 1)) + idx[p + 1 :]
         if len(idx) > nd:
             self._refuse(f"{len(idx)} indices for a {nd}-dim object")
         idx = idx + (slice(None),) * (nd - len(idx))
         n_lead = nd - 3
-        cur, d = self, 0                                                                # d: the position in `cur` of the next lead dim
+        cur, d = self, 0
         for i in idx[:n_lead]:
             if isinstance(i, slice):
-                cur = cur._slice(d, i.start, i.stop, i.step); d += 1
+                cur = cur._slice(d, i.start, i.stop, i.step)
+                d += 1
             else:
-                cur = cur._select(d, int(i))                                            # the dim is dropped: d stays
-        for k, i in enumerate(idx[n_lead + 1:]):                                        # the pair-column and bin axes: whole-axis only
+                cur = cur._select(d, int(i))
+        for k, i in enumerate(idx[n_lead + 1 :]):
             size = int(self.shape[n_lead + 1 + k])
-            if not (isinstance(i, slice) and (i.step is None or int(i.step) == 1) and slice(i.start, i.stop).indices(size)[:2] == (0, size)):
+            if not (
+                isinstance(i, slice)
+                and (i.step is None or int(i.step) == 1)
+                and slice(i.start, i.stop).indices(size)[:2] == (0, size)
+            ):
                 cur._refuse(f"index {i!r} on dim {n_lead + 1 + k} (a pair-column / bin axis)")
         i = idx[n_lead]
         row_dim = cur.ndim - 3
         if isinstance(i, slice):
-            if (i.step is None or int(i.step) == 1) and slice(i.start, i.stop).indices(int(cur.shape[row_dim]))[:2] == (0, int(cur.shape[row_dim])) and (i.start is None and i.stop is None):
-                return cur                                                              # `[:]` on the row dim: still lazy
+            if (
+                (i.step is None or int(i.step) == 1)
+                and slice(i.start, i.stop).indices(int(cur.shape[row_dim]))[:2] == (0, int(cur.shape[row_dim]))
+                and (i.start is None and i.stop is None)
+            ):
+                return cur  # Keep a bare `:` on the row dim lazy instead of computing every row.
             return cur._slice(row_dim, i.start, i.stop, i.step)
         return cur._select(row_dim, int(i))
 
-    # the Python-level surface (torch routes every Tensor method / function / property read on a subclass through __torch_function__)
-    _TF_META = ("shape", "dtype", "device", "ndim", "is_cuda", "layout", "requires_grad", "is_sparse", "is_meta", "is_quantized", "is_leaf", "grad_fn")   # property reads: no data
-    _TF_META_METHODS = ("size", "dim", "ndimension", "numel", "nelement", "__len__", "is_floating_point", "is_complex", "get_device", "element_size", "is_contiguous", "type")
+    _TF_META = (
+        "shape", "dtype", "device", "ndim", "is_cuda", "layout", "requires_grad", "is_sparse", "is_meta",
+        "is_quantized", "is_leaf", "grad_fn",
+    )
+    _TF_META_METHODS = (
+        "size", "dim", "ndimension", "numel", "nelement", "__len__", "is_floating_point", "is_complex", "get_device",
+        "element_size", "is_contiguous", "type",
+    )
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        flat = [a for a in args if isinstance(a, RowBlockLogits)] + [b for a in args if isinstance(a, (list, tuple)) for b in a if isinstance(b, RowBlockLogits)]
+        try:
+            return cls._by_rows(func, args, kwargs or {})
+        except _NotByRows as e:
+            return _on_whole_logits(e, func, args, kwargs or {})
+
+    @classmethod
+    def _by_rows(cls, func, args, kwargs):
+        flat = [a for a in args if isinstance(a, RowBlockLogits)] + [
+            b for a in args if isinstance(a, (list, tuple)) for b in a if isinstance(b, RowBlockLogits)
+        ]
         self = flat[0] if flat else next((v for v in kwargs.values() if isinstance(v, RowBlockLogits)), None)
         qual = getattr(func, "__qualname__", None) or getattr(func, "__name__", None) or repr(func)
         if self is None:
-            raise RuntimeError(f"RowBlockLogits: {qual} reached RowBlockLogits.__torch_function__ without a RowBlockLogits argument")
-        if any(func == getattr(torch.Tensor, p).__get__ for p in cls._TF_META if hasattr(torch.Tensor, p)) or func in tuple(getattr(torch.Tensor, m) for m in cls._TF_META_METHODS if hasattr(torch.Tensor, m)):
-            with torch._C.DisableTorchFunctionSubclass():                              # metadata reads: the wrapper's own sizes / dtype / device
+            raise RuntimeError(
+                f"RowBlockLogits: {qual} reached RowBlockLogits.__torch_function__ without a RowBlockLogits argument"
+            )
+        if any(
+            func == getattr(torch.Tensor, p).__get__ for p in cls._TF_META if hasattr(torch.Tensor, p)
+        ) or func in tuple(getattr(torch.Tensor, m) for m in cls._TF_META_METHODS if hasattr(torch.Tensor, m)):
+            with torch._C.DisableTorchFunctionSubclass():
                 return func(*args, **kwargs)
         if func is torch.Tensor.__getitem__:
             return args[0].__getitem__(args[1])
@@ -298,50 +368,65 @@ class RowBlockLogits(torch.Tensor):
         if func is torch.Tensor.to:
             return self._cast(*args[1:], **{k: v for k, v in kwargs.items() if k in ("dtype", "device")})
         if func in (torch.Tensor.float, torch.Tensor.half, torch.Tensor.bfloat16, torch.Tensor.double):
-            return self._cast({torch.Tensor.float: torch.float32, torch.Tensor.half: torch.float16, torch.Tensor.bfloat16: torch.bfloat16, torch.Tensor.double: torch.float64}[func])
+            return self._cast(
+                {
+                    torch.Tensor.float: torch.float32,
+                    torch.Tensor.half: torch.float16,
+                    torch.Tensor.bfloat16: torch.bfloat16,
+                    torch.Tensor.double: torch.float64,
+                }[func]
+            )
         if func is torch.Tensor.cpu:
             return self._cast(torch.device("cpu"))
         if func is torch.Tensor.cuda:
             dev = kwargs.get("device", args[1] if len(args) > 1 else None)
-            return self._cast(torch.device("cuda") if dev is None else (torch.device("cuda", dev) if isinstance(dev, int) else torch.device(dev)))
+            return self._cast(
+                torch.device("cuda")
+                if dev is None
+                else (torch.device("cuda", dev) if isinstance(dev, int) else torch.device(dev))
+            )
         if func in (torch.Tensor.detach, torch.Tensor.clone, torch.Tensor.contiguous, torch.clone, torch.detach):
-            return self._view()                                                         # the same lazy object (nothing to copy, nothing to lay out)
+            return self._view()
+        # Upstream's writer squeezes the logits to save them, so materialize them on the host.
+        if func is torch.Tensor.squeeze:
+            return func(
+                torch.cat([self[..., i : i + 128, :, :].cpu() for i in range(0, self.shape[-3], 128)], -3),
+                *args[1:],
+                **kwargs,
+            )
         self._refuse(f"unsupported op {qual}")
 
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-        """The backstop below the Python API (a call that arrives as an aten op with torch-function handling off): the same ops as shipped through
-        the same implementations, everything else refused by name."""
-        kwargs = kwargs or {}
-        self = next((a for a in args if isinstance(a, RowBlockLogits)), None) or next((b for a in args if isinstance(a, (list, tuple)) for b in a if isinstance(b, RowBlockLogits)), None)
-        if self is None:
-            raise RuntimeError(f"RowBlockLogits: {func} reached RowBlockLogits.__torch_dispatch__ without a RowBlockLogits argument")
-        aten = torch.ops.aten
-        if func in (aten.select.int,):
-            return self._select(int(args[1]), int(args[2]))
-        if func in (aten.slice.Tensor,):
-            return self._slice(int(args[1]) if len(args) > 1 else 0, args[2] if len(args) > 2 else None, args[3] if len(args) > 3 else None, args[4] if len(args) > 4 else 1)
-        if func in (aten.view.default, aten.reshape.default, aten._unsafe_view.default, aten._reshape_alias.default):
-            return self._regroup(list(args[1]))
-        if func in (aten.alias.default, aten.detach.default, aten.clone.default, aten.lift_fresh.default):
-            return self._view()
-        if func in (aten._to_copy.default,):
-            return self._cast(**{k: v for k, v in kwargs.items() if k in ("dtype", "device") and v is not None})
-        self._refuse(f"unsupported op {func}")
+        return _on_whole_logits(_NotByRows(f"RowBlockLogits: unsupported op {func}"), func, args, kwargs or {})
 
 
 def _forward_factory(symmetric: bool, name: str):
     def forward(self, zij, apply_per_sample: bool = False):
-        return RowBlockLogits.of(zij, self, symmetric=symmetric, name=name,
-                                 autocast=(torch.is_autocast_enabled(), torch.get_autocast_dtype("cuda") if hasattr(torch, "get_autocast_dtype") else None))
+        from opt_core.of3_scripts import CALL, in_a_script
+
+        if not CALL.fused:
+            return _ORIG[name](self, zij, apply_per_sample)
+        return RowBlockLogits.of(
+            zij,
+            copy.deepcopy(self) if in_a_script() else self,  # A script may read the logits after changing the model.
+            symmetric=symmetric,
+            name=name,
+            autocast=(
+                torch.is_autocast_enabled(),
+                torch.get_autocast_dtype("cuda") if hasattr(torch, "get_autocast_dtype") else None,
+            ),
+        )
+
     forward.__name__ = f"{name}_rowblock_forward"
     forward._of3_confhead = True
     return forward
 
 
 def install() -> dict:
-    """Replace the two heads' forward (class level; idempotent). Returns the record."""
+    """Patch both heads' forward methods. Idempotent."""
     from openfold3.core.model.heads import prediction_heads as PH
+
     with _LOCK:
         if STATE["installed"]:
             return dict(STATE)
@@ -350,21 +435,30 @@ def install() -> dict:
         PH.PredictedAlignedErrorHead.forward = _forward_factory(False, "pae")
         PH.PredictedDistanceErrorHead.forward = _forward_factory(True, "pde")
         STATE["installed"] = True
-        STATE["sites"] = ["openfold3.core.model.heads.prediction_heads.PredictedAlignedErrorHead.forward", "openfold3.core.model.heads.prediction_heads.PredictedDistanceErrorHead.forward"]
-    _log("installed: PredictedAlignedErrorHead.forward / PredictedDistanceErrorHead.forward -> RowBlockLogits (the head evaluated per scorer row block)")
+        STATE["sites"] = [
+            "openfold3.core.model.heads.prediction_heads.PredictedAlignedErrorHead.forward",
+            "openfold3.core.model.heads.prediction_heads.PredictedDistanceErrorHead.forward",
+        ]
+    _log(
+        "installed: PredictedAlignedErrorHead.forward and PredictedDistanceErrorHead.forward return RowBlockLogits "
+        "(logits computed per row block)"
+    )
     return dict(STATE)
 
 
 def installed() -> Optional[bool]:
-    """The probe: True when the heads' forward is this module's, False when the heads module is imported and it is not, None before the import."""
+    """Return whether the heads are patched, or None before they are imported."""
     PH = sys.modules.get("openfold3.core.model.heads.prediction_heads")
     if PH is None:
         return None
-    return bool(getattr(PH.PredictedAlignedErrorHead.forward, "_of3_confhead", False) and getattr(PH.PredictedDistanceErrorHead.forward, "_of3_confhead", False))
+    return bool(
+        getattr(PH.PredictedAlignedErrorHead.forward, "_of3_confhead", False)
+        and getattr(PH.PredictedDistanceErrorHead.forward, "_of3_confhead", False)
+    )
 
 
 def release_outputs(outputs: dict) -> int:
-    """After the scorer ran: drop the pair representation held by the lazy logits in `outputs` (the writer never reads them). Returns the count."""
+    """After scoring, release the lazy logits in `outputs` and return their count."""
     k = 0
     for key in ("pae_logits", "pde_logits"):
         v = outputs.get(key)

@@ -1,15 +1,12 @@
-"""
-g3fast_patches — value-identical, host-sync-free replacements for five constructs in Genie 3's denoiser forward.
+# Parts are from Genie 3's tensor_utils.py, encode_utils.py, affine_utils.py and geo_utils.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): four functions
+# are changed to avoid host syncs.
+"""Replacements for parts of the Genie 3 denoiser that avoid host syncs.
 
-Stock forward performs, per denoiser call: CPU index-tensor construction + implicit H2D copies
-(`batched_gather`, `sinusoidal_encoding`, `quat_to_rot`), and two device->host syncs
-(`torch.sum(token_mask[i]).long()` used as a Python slice bound in `_compute_frenet_frames`;
-`range(1, 1 + batch["cond_group"].max())` in the pair embedder).  These make the forward un-capturable by
-CUDA graphs and add host round trips.  Each replacement below produces bit-identical tensors for every valid
-token (eager patched vs eager stock: max|delta| == 0), so applying them is
-numerics class 1.  `apply()` monkeypatches the loaded genie3 modules in place, in memory; the checkout's source
-files are never edited.
+Replaces `batched_gather`, `sinusoidal_encoding`, `quat_to_rot`, `_compute_frenet_frames` and the
+pair embedder's `cond_group.max()` loop bound. Outputs match upstream for valid tokens.
 """
+
 from __future__ import annotations
 
 import inspect
@@ -20,7 +17,6 @@ import torch.nn.functional as F
 
 
 def _batched_gather(data: torch.Tensor, inds: torch.Tensor, dim: int = 0, no_batch_dims: int = 0) -> torch.Tensor:
-    # stock builds `torch.arange(s)` on the CPU and lets advanced indexing copy it to the GPU (H2D per call)
     ranges = []
     for i, s in enumerate(data.shape[:no_batch_dims]):
         r = torch.arange(s, device=inds.device)
@@ -34,7 +30,8 @@ def _batched_gather(data: torch.Tensor, inds: torch.Tensor, dim: int = 0, no_bat
 
 def _sinusoidal_encoding(v: torch.Tensor, N: int, D: int) -> torch.Tensor:
     import math
-    k = torch.arange(1, D + 1, device=v.device)                  # stock: torch.arange(1, D + 1).to(v.device)
+
+    k = torch.arange(1, D + 1, device=v.device)
     sin_div_term = N ** (2 * k / D)
     sin_div_term = sin_div_term.view(*((1,) * len(v.shape) + (len(sin_div_term),)))
     sin_enc = torch.sin(v.unsqueeze(-1) * math.pi / sin_div_term)
@@ -52,10 +49,11 @@ _QTR_CACHE = {}
 
 def _quat_to_rot(quat: torch.Tensor) -> torch.Tensor:
     from genie3.generation.utils import affine_utils as au
+
     key = (quat.device, quat.dtype)
     m = _QTR_CACHE.get(key)
     if m is None:
-        m = au._qtr_mat.to(device=quat.device)                    # stock: .to(quat.device) on every call (H2D)
+        m = au._qtr_mat.to(device=quat.device)
         _QTR_CACHE[key] = m
     quat = quat[..., None] * quat[..., None, :]
     shaped_qtr_mat = m.view((1,) * len(quat.shape[:-2]) + (4, 4, 3, 3))
@@ -63,19 +61,29 @@ def _quat_to_rot(quat: torch.Tensor) -> torch.Tensor:
     return torch.sum(quat, dim=(-3, -4))
 
 
-def _compute_frenet_frames(token_mask, trans_mask, rot_mask, trans_atom_positions, rot_catom_positions,
-                           rot_latom_positions, rot_ratom_positions, legacy: bool = False):
-    """Stock computes rotations for tokens [:l] with l = int(token_mask[i].sum()) (a device->host sync and a
-    Python loop over the batch) and leaves zeros for tokens >= l.  Valid tokens are always a prefix (padding is
-    appended), so computing all tokens elementwise and zeroing tokens >= l gives identical values: the per-token
-    math (cross products, F.normalize with eps clamp) is independent across tokens; NaN cannot arise (0/eps=0)."""
+def _compute_frenet_frames(
+    token_mask,
+    trans_mask,
+    rot_mask,
+    trans_atom_positions,
+    rot_catom_positions,
+    rot_latom_positions,
+    rot_ratom_positions,
+    legacy: bool = False,
+):
+    """Compute Frenet frames for all tokens, zeroing rotations past each sample's token count.
+
+    Assumes valid tokens form a prefix of `token_mask`.
+    """
     from genie3.generation.utils.geo_utils import _compute_frenet_rotations
     from genie3.generation.utils.affine_utils import T
+
     n_token = token_mask.shape[1]
-    l = torch.sum(token_mask, dim=1).long()                        # [B] on device
+    l = torch.sum(token_mask, dim=1).long()
     prefix = (torch.arange(n_token, device=token_mask.device)[None, :] < l[:, None]).to(rot_catom_positions.dtype)
-    rots = _compute_frenet_rotations(catom=rot_catom_positions, latom=rot_latom_positions,
-                                      ratom=rot_ratom_positions, legacy=legacy)
+    rots = _compute_frenet_rotations(
+        catom=rot_catom_positions, latom=rot_latom_positions, ratom=rot_ratom_positions, legacy=legacy
+    )
     rots = rots * prefix[..., None, None]
     trans = trans_atom_positions * trans_mask[..., None]
     rots = rots * rot_mask[..., None, None]
@@ -85,8 +93,8 @@ def _compute_frenet_frames(token_mask, trans_mask, rot_mask, trans_atom_position
 def _cond_group_max(batch):
     v = batch.get("_g3fast_cond_group_max", None)
     if v is not None:
-        return v                                                   # python int precomputed once per batch
-    return batch["cond_group"].max()                               # stock behaviour (device->host sync)
+        return v
+    return batch["cond_group"].max()
 
 
 def apply(verbose: bool = True):
@@ -104,7 +112,8 @@ def apply(verbose: bool = True):
     backbone_update.quat_to_rot = _quat_to_rot
     geo_utils._compute_frenet_frames = _compute_frenet_frames
 
-    # pair embedder: replace the host-synchronising `.max()` loop bound; everything else verbatim
+    # Patch the source of the pair embedder: replace the host-synchronising `.max()` loop bound;
+    # everything else verbatim.
     cls = pair_v1.V1PairFeatureNet
     if not getattr(cls, "_g3fast_patched", False):
         src = textwrap.dedent(inspect.getsource(cls.forward))
@@ -117,10 +126,13 @@ def apply(verbose: bool = True):
         cls.forward = ns["forward"]
         cls._g3fast_patched = True
     if verbose:
-        print("[g3fast_patches] applied: batched_gather, sinusoidal_encoding, quat_to_rot, _compute_frenet_frames, pair cond_group.max")
+        print(
+            "[g3fast_patches] applied: batched_gather, sinusoidal_encoding, quat_to_rot, "
+            "_compute_frenet_frames, pair cond_group.max"
+        )
 
 
 def add_static_ints(batch: dict) -> dict:
-    """Precompute the python ints the patched forward can use instead of device->host syncs (once per batch)."""
+    """Cache `cond_group.max()` in the batch so the pair embedder skips a host sync."""
     batch["_g3fast_cond_group_max"] = int(batch["cond_group"].max().item())
     return batch

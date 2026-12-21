@@ -1,12 +1,13 @@
-"""Where the tree is, for the tests that run run.sh / check_pins.py / read PINS.json (skipped when the package is not inside a gpnstar/ tree)."""
+"""Paths into the kit directory for tests that need run.sh or PINS.json."""
+
 import os
 import sys
 
 import pytest
 
-PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))          # .../opt/gpnstar_opt
-OPT = os.path.dirname(PKG)                                                  # .../opt
-TREE = os.path.dirname(OPT)                                                 # .../gpnstar
+PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OPT = os.path.dirname(PKG)
+TREE = os.path.dirname(OPT)
 RUN_SH = os.path.join(TREE, "run.sh")
 PINS_JSON = os.path.join(TREE, "stock", "PINS.json")
 CHECK_PINS = os.path.join(TREE, "stock", "check_pins.py")
@@ -15,7 +16,7 @@ PY = sys.executable
 
 def tree_or_skip():
     if not (os.path.isfile(RUN_SH) and os.path.isfile(PINS_JSON)):
-        pytest.skip("the package is not inside a gpnstar/ tree (run.sh, stock/PINS.json)")
+        pytest.skip("requires a source checkout with run.sh and stock/PINS.json")
     return TREE
 
 

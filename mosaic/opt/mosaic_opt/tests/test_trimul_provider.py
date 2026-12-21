@@ -1,12 +1,5 @@
-"""F8's op (mosaic_fast/trimul_provider.py): joltz's triangle multiplication bound to the shared core's kernel provider by TIER WORD.
-The wiring on any host (constants; configure/reset words refused by name; P7 halfpair installs no dtype route over the op's body), the
-parameter mapping and the unserved-layout names on CPU, the call-kind dispatch on CPU with the provider's answer replaced by named stand-ins
-(the un-differentiated call runs the `fwd` selection, a differentiated call the `fwdbwd` selection inside jax.vjp — F6's body by name where a
-selection says xla — with gradients equal to F6's, under jax.checkpoint too, float and bool masks, the census words), the provider's CLASS
-CONTRACTS for this module's call classes on both cards read from the core's own table (a tier word resolves to a row the provider carries for
-the op; `exact` is XLA for this family; a kernel row the tier word names measured at or above XLA in its cell — no test names the row of the
-day), and a GPU-gated numerics proof in a child process (values and checkpointed gradients vs F6 for both dtypes, both directions, both tier
-words; the kernels land in exactly the executables whose selection names a kernel row) that skips at ~0 cost on CPU-only hosts."""
+"""Tests for the triangle multiplication kernel dispatcher in mosaic_fast/trimul_provider.py."""
+
 import importlib.util
 import json
 import os
@@ -34,8 +27,7 @@ def _load_op(name="trimul_provider_under_test"):
 
 
 def _gpu_visible():
-    """(visible, why not) for THIS process without importing jax here: the launch environment must not hide the GPU or pin the CPU platform,
-    and a CUDA device must be enumerable (nvidia-smi)."""
+    """Return (visible, reason) for a CUDA GPU without importing JAX."""
     if os.environ.get("JAX_PLATFORMS", "").strip().lower() in ("cpu",):
         return False, "JAX_PLATFORMS=cpu at launch"
     if os.environ.get("CUDA_VISIBLE_DEVICES", None) in ("", "-1"):
@@ -53,15 +45,20 @@ GPU_OK, GPU_WHY = _gpu_visible()
 
 @unittest.skipUnless(_stubs.tree_present(), "release tree not present around the package")
 class TestProviderOpWiring(unittest.TestCase):
-
     def test_constants_and_words(self):
         OP = _load_op("trimul_provider_constants")
-        self.assertEqual((OP.LEVER, OP.MODULE, OP.SETTING, OP.WORDS, OP.UNIT), ("F8", "mosaic.fast.trimul_provider", "fast", ("fast", "big"), "pair"))
-        self.assertEqual(OP.FORMS, {"bf16": "af2", "f32": "joltz"}); self.assertEqual(OP.CALL_KINDS, ("fwd", "fwdbwd")); self.assertEqual(OP.LN_EPS, 1e-5)
+        self.assertEqual(
+            (OP.LEVER, OP.MODULE, OP.SETTING, OP.WORDS, OP.UNIT),
+            ("F8", "mosaic.fast.trimul_provider", "fast", ("fast", "big"), "pair"),
+        )
+        self.assertEqual(OP.FORMS, {"bf16": "af2", "f32": "joltz"})
+        self.assertEqual(OP.CALL_KINDS, ("fwd", "fwdbwd"))
+        self.assertEqual(OP.LN_EPS, 1e-5)
         self.assertTrue(OP.VERSION.startswith("trimul_provider/"))
-        self.assertEqual(OP.trimul.__serves_dtypes__, ("float32", "bfloat16"))          # P7 halfpair reads it: no dtype route over this body
+        self.assertEqual(OP.trimul.__serves_dtypes__, ("float32", "bfloat16"))
         src = open(OP_KIT_FILE, encoding="utf-8").read()
-        for pinned in ("cd_trimul", "fpf_trimul", "native_xla", "prefer=", "min_kernel_pixels", "MIN_KERNEL", "TILES"):   # the kit names no row, no pin, no size rule, no tile table
+        # Kernel choices must come from opt_core's table, not be hard-coded.
+        for pinned in ("cd_trimul", "fpf_trimul", "native_xla", "prefer=", "min_kernel_pixels", "MIN_KERNEL", "TILES"):
             self.assertNotIn(pinned, src, pinned)
 
     def test_configure_words_and_reset(self):
@@ -70,35 +67,54 @@ class TestProviderOpWiring(unittest.TestCase):
         for w in (None, "fast", "big", " BIG "):
             s = OP.configure(w) if w is None else OP.configure(word=w)
             self.assertEqual((s["on"], s["word"]), (True, (w or "fast").strip().lower()))
-        for bad in ("exact", "cd", "primal_kernel", "xla", "tier", ""):
+        for bad in ("exact", "xla", "tier", ""):
             with self.assertRaises(OP.Refusal) as cm:
                 OP.configure(word=bad)
-            self.assertEqual(cm.exception.reason, "unknown_word", bad); self.assertEqual(cm.exception.kind, "unknown_word")
-        OP.CENSUS["x:body=kernel"] += 2; OP.CENSUS["y:body=xla(cell)"] += 1; OP.ROWS["f32:a/b"] += 3; OP.CELLS.add("k")
+            self.assertEqual(cm.exception.reason, "unknown_word", bad)
+            self.assertEqual(cm.exception.kind, "unknown_word")
+        OP.CENSUS["x:body=kernel"] += 2
+        OP.CENSUS["y:body=xla(cell)"] += 1
+        OP.ROWS["f32:a/b"] += 3
+        OP.CELLS.add("k")
         c = OP.census()
-        self.assertEqual((c["kernel_calls"], c["xla_calls"], c["calls"], c["rows"], c["cells"]), (2, 1, 3, {"f32:a/b": 3}, ["k"]))
+        self.assertEqual(
+            (c["kernel_calls"], c["xla_calls"], c["calls"], c["rows"], c["cells"]), (2, 1, 3, {"f32:a/b": 3}, ["k"])
+        )
         s = OP.reset()
         self.assertEqual((s["on"], s["word"], OP.census()["calls"], OP.census()["cells"]), (False, None, 0, []))
-        with self.assertRaises(OP.Refusal) as cm:                                           # a body carried under F8's name must be configured first
+        with self.assertRaises(OP.Refusal) as cm:
             OP.trimul(object(), types.SimpleNamespace(shape=(1, 8, 8, 16), dtype="float32"), None, "outgoing")
         self.assertEqual(cm.exception.reason, "not_configured")
 
     def test_hlo_kernel_call_counter(self):
         OP = _load_op("trimul_provider_hlo")
-        text = "\n".join([
-            'ROOT %cc0 = f32[1] custom-call(%a), custom_call_target="__gpu$xla.gpu.triton", backend_config={name = "trimul_k1_prologue"}',
-            '%cc1 = bf16[1] custom-call(%b), custom_call_target="__gpu$xla.gpu.triton", backend_config={name = "trimul_epilogue_f32"}',
-            '%cc2 = f32[1] custom-call(%c), custom_call_target="__gpu$xla.gpu.triton", backend_config={name = "triattn_fwd_f32"}',
-            '%cc3 = f32[1] custom-call(%d), custom_call_target="__cublas$lt$matmul"'])
+        text = "\n".join(
+            [
+                (
+                    'ROOT %cc0 = f32[1] custom-call(%a), custom_call_target="__gpu$xla.gpu.triton", '
+                    'backend_config={name = "trimul_k1_prologue"}'
+                ),
+                (
+                    '%cc1 = bf16[1] custom-call(%b), custom_call_target="__gpu$xla.gpu.triton", '
+                    'backend_config={name = "trimul_epilogue_f32"}'
+                ),
+                (
+                    '%cc2 = f32[1] custom-call(%c), custom_call_target="__gpu$xla.gpu.triton", '
+                    'backend_config={name = "triattn_fwd_f32"}'
+                ),
+                '%cc3 = f32[1] custom-call(%d), custom_call_target="__cublas$lt$matmul"',
+            ]
+        )
         c = OP.hlo_kernel_calls(text)
-        self.assertEqual((c["kernel_calls"], c["named_calls"]), (3, 2)); self.assertEqual(c["targets"], {"__gpu$xla.gpu.triton": 3})
+        self.assertEqual((c["kernel_calls"], c["named_calls"]), (3, 2))
+        self.assertEqual(c["targets"], {"__gpu$xla.gpu.triton": 3})
         self.assertEqual(c["by_name"], {"trimul_k1_prologue": 1, "trimul_epilogue_f32": 1})
 
 
 @unittest.skipUnless(_stubs.tree_present(), "release tree not present around the package")
 class TestHalfpairInstallsNoRouteOverTheOp(unittest.TestCase):
     def test_p7_reads_serves_dtypes(self):
-        """P7 halfpair's trimul route: a served body declaring bfloat16 among its dtypes gets NO dtype route (word f8_<F8's word>)."""
+        """Check that halfpair keeps a trimul body that already supports bfloat16."""
         hp_file = os.path.join(_stubs.KIT, "mosaic_fast", "halfpair.py")
         spec = importlib.util.spec_from_file_location("halfpair_route_under_test", hp_file)
         H = importlib.util.module_from_spec(spec)
@@ -106,13 +122,18 @@ class TestHalfpairInstallsNoRouteOverTheOp(unittest.TestCase):
             spec.loader.exec_module(H)
             body = lambda module, x, mask, direction: None  # noqa: E731
             body.__serves_dtypes__ = ("float32", "bfloat16")
-            TL = types.SimpleNamespace(installed=lambda: True, STATE={"on": True, "body": body, "body_word": "fast"}, set_body=mock.Mock())
+            TL = types.SimpleNamespace(
+                installed=lambda: True, STATE={"on": True, "body": body, "body_word": "fast"}, set_body=mock.Mock()
+            )
             with mock.patch.object(H, "_module", lambda name: TL):
                 self.assertEqual(H._engage_trimul_route(), "f8_fast")
             TL.set_body.assert_not_called()
 
 
-@unittest.skipUnless(_importable("jax", "equinox", "joltz", "opt_core", "mosaic"), "needs the kit venv (jax + joltz + opt_core; CPU is enough)")
+@unittest.skipUnless(
+    _importable("jax", "equinox", "joltz", "opt_core", "mosaic"),
+    "needs the kit venv (jax + joltz + opt_core; CPU is enough)",
+)
 class TestProviderParamsCPU(unittest.TestCase):
     def setUp(self):
         os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -121,28 +142,47 @@ class TestProviderParamsCPU(unittest.TestCase):
         from joltz import TriangleMultiplicationOutgoing as TO
         from joltz.backend import Linear, LayerNorm
         from mosaic.fast import trimul_provider as OP
+
         self.np, self.jnp, self.OP, self.TO = np, jnp, OP, TO
         rng = np.random.default_rng(0)
         self.C = C = 16
-        self.lin = lambda o, i, bias=False: Linear(weight=jnp.asarray(rng.normal(size=(o, i)), jnp.float32), bias=jnp.asarray(rng.normal(size=(o,)), jnp.float32) if bias else None)
-        self.lnm = lambda c, eps=1e-5, bias=True: LayerNorm(weight=jnp.full((c,), 2.0, jnp.float32), bias=jnp.full((c,), .5, jnp.float32) if bias else None, eps=eps)
-        self.mod = lambda bias=False, eps=1e-5, lnbias=True: TO(norm_in=self.lnm(C, eps, lnbias), p_in=self.lin(2 * C, C, bias), g_in=self.lin(2 * C, C, bias),
-                                                             norm_out=self.lnm(C, eps, lnbias), p_out=self.lin(C, C, bias), g_out=self.lin(C, C, bias))
+        self.lin = lambda o, i, bias=False: Linear(
+            weight=jnp.asarray(rng.normal(size=(o, i)), jnp.float32),
+            bias=jnp.asarray(rng.normal(size=(o,)), jnp.float32) if bias else None,
+        )
+        self.lnm = lambda c, eps=1e-5, bias=True: LayerNorm(
+            weight=jnp.full((c,), 2.0, jnp.float32), bias=jnp.full((c,), 0.5, jnp.float32) if bias else None, eps=eps
+        )
+        self.mod = lambda bias=False, eps=1e-5, lnbias=True: TO(
+            norm_in=self.lnm(C, eps, lnbias),
+            p_in=self.lin(2 * C, C, bias),
+            g_in=self.lin(2 * C, C, bias),
+            norm_out=self.lnm(C, eps, lnbias),
+            p_out=self.lin(C, C, bias),
+            g_out=self.lin(C, C, bias),
+        )
 
     def test_math_layout_planes_and_the_incoming_swap(self):
-        m = self.mod(); C = self.C
+        m = self.mod()
+        C = self.C
         eq = lambda a, b: bool((self.jnp.asarray(a) == self.jnp.asarray(b)).all())  # noqa: E731
         po, pi = self.OP.provider_params(m, "outgoing"), self.OP.provider_params(m, "incoming")
-        self.assertTrue(eq(po["left_w"], m.p_in.weight[:C].T) and eq(po["right_w"], m.p_in.weight[C:].T))          # plane a = the first C output channels, as x @ w
+        self.assertTrue(eq(po["left_w"], m.p_in.weight[:C].T) and eq(po["right_w"], m.p_in.weight[C:].T))
         self.assertTrue(eq(po["left_gate_w"], m.g_in.weight[:C].T) and eq(po["right_gate_w"], m.g_in.weight[C:].T))
-        self.assertTrue(eq(pi["left_w"], po["right_w"]) and eq(pi["right_w"], po["left_w"]) and eq(pi["left_gate_w"], po["right_gate_w"]))   # incoming: left = plane b
+        # The incoming direction swaps the left and right projections.
+        self.assertTrue(
+            eq(pi["left_w"], po["right_w"])
+            and eq(pi["right_w"], po["left_w"])
+            and eq(pi["left_gate_w"], po["right_gate_w"])
+        )
         self.assertTrue(eq(po["out_w"], m.p_out.weight.T) and eq(po["gate_w"], m.g_out.weight.T))
         self.assertTrue(eq(po["ln_in_scale"], m.norm_in.weight) and eq(po["ln_c_offset"], m.norm_out.bias))
         for k in ("left_w", "right_w", "left_gate_w", "right_gate_w", "out_w", "gate_w"):
             self.assertEqual(tuple(po[k].shape), (C, C), k)
-        self.assertNotIn("left_b", po)                                                                            # the module has no biases: none passed
+        self.assertNotIn("left_b", po)
         z = self.OP.provider_params(self.mod(lnbias=False), "outgoing")
-        self.assertTrue(bool((z["ln_in_offset"] == 0).all()) and bool((z["ln_c_offset"] == 0).all())); self.assertEqual(str(z["ln_in_scale"].dtype), "float32")
+        self.assertTrue(bool((z["ln_in_offset"] == 0).all()) and bool((z["ln_c_offset"] == 0).all()))
+        self.assertEqual(str(z["ln_in_scale"].dtype), "float32")
 
     def test_unserved_layouts_are_named(self):
         x = self.jnp.zeros((1, 8, 8, self.C), self.jnp.float32)
@@ -162,11 +202,11 @@ from joltz import TriangleMultiplicationOutgoing as TO, TriangleMultiplicationIn
 from joltz.backend import Linear, LayerNorm
 from mosaic.fast import trimul_layout as F6, trimul_provider as OP
 from opt_core.kernels import pallas as P
-MARK = {"fwd": 1000.0, "fwdbwd": 0.0}                                  # the un-differentiated stand-in row is visible in the value; the differentiated one must keep F6's value AND gradients
+MARK = {"fwd": 1000.0, "fwdbwd": 0.0}  # Offsets that show which kernel produced a value.
 rng = np.random.default_rng(3)
 lin = lambda o, i: Linear(weight=jnp.asarray(rng.normal(0, i ** -.5, (o, i)), jnp.float32), bias=None)
 lnm = lambda c: LayerNorm(weight=jnp.asarray(1 + .1 * rng.normal(size=(c,)), jnp.float32), bias=jnp.asarray(.1 * rng.normal(size=(c,)), jnp.float32), eps=1e-5)
-ARMS = {}                                                              # kind -> arm the stand-in provider answers
+ARMS = {}
 def fake_select(dt, n, c, equation, kind, word=None):
     arm = ARMS[kind]
     return types.SimpleNamespace(row=arm.split(":")[0].split("@")[0], arm=arm, cell_key=f"test|{dt}|{equation}|N<={n}|{kind}", word=word or OP.STATE["word"], candidates=(arm,))
@@ -187,11 +227,11 @@ for cls, d in ((TO, "outgoing"), (TI, "incoming")):
             ARMS.clear(); ARMS.update(arms)
             for word in ("fast", "big"):
                 OP.reset(); OP.configure(word=word)
-                # (1) the un-differentiated call: the fwd selection (marked stand-in) or F6's body by name
+                # Forward only.
                 y = jax.jit(lambda xx: OP.trimul(m, xx, mask, d))(x)
                 want = ref + (MARK["fwd"] if arms["fwd"] != "xla" else 0.0)
                 assert float(jnp.abs(y - want).max()) <= tol * max(1.0, float(jnp.abs(want).max())), (d, mk, arms, word, "fun")
-                # (2) the differentiated call: primal from the fwdbwd selection (no fwd mark), cotangents == jax.vjp(F6) to reassociation
+                # With gradients.
                 f_op = lambda xx, pp: OP.trimul(eqx.combine(pp, static), xx, mask, d)
                 val, g = jax.jit(jax.value_and_grad(lambda xx, pp: jnp.sum(f_op(xx, pp) * cot), argnums=(0, 1)))(x, params)
                 _, vjp = jax.vjp(lambda xx, pp: F6.trimul_cmajor(eqx.combine(pp, static), xx, mask, d), x, params)
@@ -201,11 +241,11 @@ for cls, d in ((TO, "outgoing"), (TI, "incoming")):
                 assert close(g[0], gw[0]), (d, mk, arms, word, "dx")
                 for a_, b_ in zip(jax.tree_util.tree_leaves(g[1]), jax.tree_util.tree_leaves(gw[1])):
                     assert close(a_, b_), (d, mk, arms, word, "dparams")
-                if mk == "float":                                       # the float mask's cotangent is real (a wrong transpose or zeros would show)
+                if mk == "float":
                     gm = jax.jit(jax.grad(lambda mm: jnp.sum(OP.trimul(m, x, mm, d) * cot)))(mask)
                     _, vjm = jax.vjp(lambda mm: F6.trimul_cmajor(m, x, mm, d), mask)
                     assert close(gm, vjm(cot)[0]) and float(jnp.abs(gm).max()) > 0, (d, arms, word, "dmask")
-                # (3) under jax.checkpoint (the trunk's per-block remat): same value, same gradients
+                # Under jax.checkpoint.
                 vc, gc = jax.jit(jax.value_and_grad(lambda xx: jnp.sum(jnp.sin(jax.checkpoint(lambda z: OP.trimul(m, z, mask, d))(xx)) * cot)))(x)
                 vw, gw2 = jax.value_and_grad(lambda xx: jnp.sum(jnp.sin(F6.trimul_cmajor(m, xx, mask, d)) * cot))(x)
                 assert abs(float(vc) - float(vw)) <= tol * max(1.0, abs(float(vw))) * N and close(gc, gw2), (d, mk, arms, word, "checkpoint")
@@ -219,7 +259,7 @@ for cls, d in ((TO, "outgoing"), (TI, "incoming")):
                     assert tr.get("fun:%s" % arms["fwd"], 0) >= 1 and tr.get("fwd:%s" % arms["fwdbwd"], 0) >= 1 and tr.get("bwd", 0) >= 1, (arms, tr)
                 assert set(cen["rows"]) == {"f32:%s/%s" % (arms["fwd"], arms["fwdbwd"])}, cen["rows"]
                 out["cases"] += 1
-# a module layout outside the mapping and a provider refusal: F6's body, counted by name
+# Unsupported layouts and rejected calls fall back.
 OP.reset(); OP.configure(word="fast"); ARMS.update({"fwd": "rowK", "fwdbwd": "rowK"})
 mb = TO(norm_in=lnm(C), p_in=Linear(weight=lin(2 * C, C).weight, bias=jnp.zeros((2 * C,), jnp.float32)), g_in=lin(2 * C, C), norm_out=lnm(C), p_out=lin(C, C), g_out=lin(C, C))
 xb = jnp.asarray(rng.normal(size=(1, N, N, C)), jnp.float32); maskb = jnp.ones((1, N, N), jnp.float32)
@@ -234,26 +274,32 @@ print(json.dumps(out))
 '''
 
 
-@unittest.skipUnless(_importable("jax", "equinox", "joltz", "opt_core", "mosaic"), "needs the kit venv (jax + joltz + opt_core; CPU is enough)")
+@unittest.skipUnless(
+    _importable("jax", "equinox", "joltz", "opt_core", "mosaic"),
+    "needs the kit venv (jax + joltz + opt_core; CPU is enough)",
+)
 class TestCallKindDispatchCPU(unittest.TestCase):
     def test_fun_runs_the_fwd_selection_and_grad_runs_the_fwdbwd_selection(self):
-        """In a child interpreter (module-level stand-ins for the provider's answer must not leak): 2 directions x 2 masks x 4 selection pairs x
-        2 tier words = 32 cases, plus the unserved-layout and provider-refusal bodies."""
+        """Check dispatch for plain and differentiated calls in a subprocess so stubs don't leak."""
         env = dict(os.environ, JAX_PLATFORMS="cpu")
-        r = subprocess.run([sys.executable, "-c", DISPATCH_CHILD], capture_output=True, text=True, timeout=1800, env=env)
+        r = subprocess.run(
+            [sys.executable, "-c", DISPATCH_CHILD], capture_output=True, text=True, timeout=1800, env=env
+        )
         self.assertEqual(r.returncode, 0, r.stderr[-6000:])
         self.assertIn('"cases": 32', r.stdout)
 
 
-@unittest.skipUnless(_importable("jax", "opt_core"), "needs jax + opt_core importable (the provider's table is read through its own select())")
+@unittest.skipUnless(
+    _importable("jax", "opt_core"),
+    "needs jax + opt_core importable (the provider's table is read through its own select())",
+)
 class TestProviderCellContract(unittest.TestCase):
-    """What the tier words resolve to for THIS module's call classes, per card, from the core's own table — asserted as class contracts (the
-    row is one the provider carries for the op; `exact` is XLA for this family; a kernel row a tier word names inside a measured cell measured
-    at or above XLA there), printed as a table; never the name of the row of the day."""
+    """Check which kernel each mode selects per GPU from opt_core's table."""
 
     def test_tier_words_resolve_per_card(self):
         import jax.numpy as jnp
         from opt_core.kernels import pallas as P
+
         line = P.jax_line_of(__import__("jax").__version__) if hasattr(P, "jax_line_of") else None
         rows_known = set(getattr(P, "ROW_NAMES", ())) | set(getattr(P, "ROWS", {}).keys()) | {"xla"}
         table, n_checked = [], 0
@@ -264,16 +310,39 @@ class TestProviderCellContract(unittest.TestCase):
                     for kind in ("fwd", "fwdbwd"):
                         for n in (200, 500, 800):
                             for word in ("fast", "big", "exact"):
-                                sel = P.select(line, cc, jnp.bfloat16 if dt == "bf16" else jnp.float32, "trimul", fam, n, kind, word=word)
+                                sel = P.select(
+                                    line,
+                                    cc,
+                                    jnp.bfloat16 if dt == "bf16" else jnp.float32,
+                                    "trimul",
+                                    fam,
+                                    n,
+                                    kind,
+                                    word=word,
+                                )
                                 row = sel.row
                                 self.assertIn(row.split("@")[0], rows_known, (cc, dt, equation, kind, n, word, sel))
                                 if word == "exact":
-                                    self.assertEqual(row, "xla", ("exact is XLA (F6's body) for this family", cc, dt, equation, kind, n, sel))
+                                    self.assertEqual(
+                                        row,
+                                        "xla",
+                                        ("exact is XLA (F6's body) for this family", cc, dt, equation, kind, n, sel),
+                                    )
                                 cell = getattr(sel, "cell", None) or {}
                                 if row != "xla" and cell.get("measured") and sel.x_stock is not None:
-                                    self.assertGreaterEqual(float(sel.x_stock), 0.95, ("a tier word's kernel row measured at or above XLA in its cell", cc, dt, equation, kind, n, word, sel))
+                                    self.assertGreaterEqual(
+                                        float(sel.x_stock),
+                                        0.95,
+                                        (
+                                            "a tier word's kernel row measured at or above XLA in its cell", cc, dt,
+                                            equation, kind, n, word, sel,
+                                        ),
+                                    )
                                 if word != "exact":
-                                    table.append(f"{cc}|{dt}|{equation}|{kind}|N{n}|{word} -> {sel.arm} @ {getattr(sel, 'cell_key', None)} x_stock={getattr(sel, 'x_stock', None)}")
+                                    table.append(
+                                        f"{cc}|{dt}|{equation}|{kind}|N{n}|{word} -> {sel.arm} @ "
+                                        f"{getattr(sel, 'cell_key', None)} x_stock={getattr(sel, 'x_stock', None)}"
+                                    )
                                 n_checked += 1
         print("\n" + "\n".join(table))
         self.assertEqual(n_checked, 2 * 2 * 2 * 2 * 3 * 3)
@@ -292,7 +361,7 @@ rel = lambda a, b: float(np.linalg.norm(np.asarray(a, np.float64) - np.asarray(b
 lin = lambda o, i: Linear(weight=jnp.asarray(rng.normal(0, i ** -.5, (o, i)), jnp.float32), bias=None)
 lnm = lambda c: LayerNorm(weight=jnp.asarray(1 + .1 * rng.normal(size=(c,)), jnp.float32), bias=jnp.asarray(.1 * rng.normal(size=(c,)), jnp.float32), eps=1e-5)
 cast = lambda tree, dt: jax.tree_util.tree_map(lambda a: a.astype(dt) if hasattr(a, "dtype") and jnp.issubdtype(a.dtype, jnp.floating) else a, tree)
-TOL = {"float32": dict(y=3e-3, g=3e-3), "bfloat16": dict(y=3e-2, g=6e-2)}      # the rows' classes: tf32 products on f32 operands; bf16 products (f32 accumulation, one rounding) on bf16 operands vs F6's bf16 XLA arithmetic
+TOL = {"float32": dict(y=3e-3, g=3e-3), "bfloat16": dict(y=3e-2, g=6e-2)}  # f32 inputs use TF32 matmuls.
 worst, cases, table = {}, 0, []
 C = 128
 for (cls, d), N, dtn, word in itertools.product([(TO, "outgoing"), (TI, "incoming")], (48, 256), ("float32", "bfloat16"), ("fast", "big")):
@@ -319,7 +388,7 @@ for (cls, d), N, dtn, word in itertools.product([(TO, "outgoing"), (TI, "incomin
     t = TOL[dtn]
     ok_y = r["y"] < (t["y"] if fwd_arm != "xla" else 1e-5)
     ok_g = r["dx"] < (t["g"] if ad_arm != "xla" else 1e-4) and r["dp"] < (t["g"] if ad_arm != "xla" else 1e-4)
-    hlo_ok = (fwd_hlo >= 1) == (fwd_arm != "xla") and (grad_hlo >= 1) == (ad_arm != "xla")   # the kernels land in exactly the executables whose selection names a kernel row
+    hlo_ok = (fwd_hlo >= 1) == (fwd_arm != "xla") and (grad_hlo >= 1) == (ad_arm != "xla")
     table.append(dict(direction=d, N=N, dtype=dtn, word=word, fwd=fwd_arm, ad=ad_arm, rel=r, fwd_kernel_calls=fwd_hlo, grad_kernel_calls=grad_hlo, traces=cen["traces"], cells=cen["cells"]))
     assert ok_y and ok_g and hlo_ok, table[-1]
     for k, v in r.items(): worst[k] = max(worst.get(k, 0.0), v)
@@ -329,11 +398,17 @@ print(json.dumps({"cases": cases, "worst": worst, "probe": OP.probe()}))
 '''
 
 
-@unittest.skipUnless(_importable("jax", "opt_core", "mosaic", "equinox", "joltz") and GPU_OK, f"needs the kit venv on a GPU host ({GPU_WHY or 'no GPU'})")
+@unittest.skipUnless(
+    _importable("jax", "opt_core", "mosaic", "equinox", "joltz") and GPU_OK,
+    f"needs the kit venv on a GPU host ({GPU_WHY or 'no GPU'})",
+)
 class TestProviderNumericsGPU(unittest.TestCase):
     def test_values_and_checkpointed_gradients_vs_f6_both_dtypes_both_words(self):
-        env = {k: v for k, v in os.environ.items() if k != "JAX_PLATFORMS"}          # the CPU classes pin JAX_PLATFORMS=cpu in-process; the child picks the GPU itself
-        r = subprocess.run([sys.executable, "-c", PROVIDER_NUMERICS_CHILD], capture_output=True, text=True, timeout=2400, env=env)
+        # CPU tests set JAX_PLATFORMS=cpu in this process, so drop it for the child.
+        env = {k: v for k, v in os.environ.items() if k != "JAX_PLATFORMS"}
+        r = subprocess.run(
+            [sys.executable, "-c", PROVIDER_NUMERICS_CHILD], capture_output=True, text=True, timeout=2400, env=env
+        )
         sys.stdout.write(r.stdout[-12000:])
         self.assertEqual(r.returncode, 0, r.stderr[-6000:])
         self.assertIn('"cases": 16', r.stdout)

@@ -1,31 +1,33 @@
-"""One Triton kernel = one hyena block's whole decode-step filter path (vtx 1.1.0 `HyenaCascade.sequential_forward`):
-outer short FIR (3 taps, state of 2) on the three projection rows feeding each channel, then the inner FIR (hcs 7 taps / hcm 128 taps,
-state of N-1) or the modal IIR (hcl, 16 poles), the gating products, the bf16 casts, and the state updates. States are read from one
-buffer and written, physically rolled exactly as `engine.step_fir` leaves them, to a second buffer (ping-pong): a Triton program is a
-tile program executed by many threads, so an in-place roll (thread A stores slot k while thread B still has to load slot k+1) and the
-replicated 1-D layouts of the outer rows would race; separate in/out buffers make every load independent of every store.
+# Restates code from vortex's model.py and engine.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): rewrites the filter's decode step as
+# one Triton kernel.
+"""Triton kernel for one decode step of a Hyena block's filter.
 
-Bitwise contract (why the arithmetic is spelled out instead of using tl.sum / FMAs):
-  * every product and every sum is a separately rounded fp32 op (launch with enable_fp_fusion=False); bf16 products (x1*v, D*x1v, y*x2)
-    are exact fp32 products of bf16 values rounded once to bf16 (== torch's bf16 mul);
-  * torch.sum over the tap dimension (N contiguous fp32 values, N <= 128) is reproduced in ATen Reduce.cuh order: L = min(lastpow2(N), 32)
-    threads, thread t owns elements t, t+L, t+2L, t+3L in four accumulators that start at +0.0f (hence the `+ 0.0` on every product: it is the
-    `0.0f + x` of the first accumulate, which canonicalises -0.0), folded ((acc0+acc1)+acc2)+acc3, then the shfl-down pairwise tree over lanes
-    (adjacent pairs first). `_lane_tree` is that tree.
-`__init__` builds the constants (projection-row map, fp32 taps, poles) from the live parameters with vortex's own functions and launches this kernel with enable_fp_fusion=False; the in/out state buffers it passes never alias."""
+Follows vtx 1.1.0 `HyenaCascade.sequential_forward`.
+
+Launch with enable_fp_fusion=False to match upstream's rounding. Input and output state buffers must
+not alias, since the state shift would race.
+
+bf16 products are computed in fp32 and rounded once to bf16 (== torch's bf16 mul). `torch.sum` over
+the filter taps (N contiguous fp32 values, N <= 128) is reproduced in ATen Reduce.cuh order: L =
+min(lastpow2(N), 32) threads, thread t owns elements t, t+L, t+2L, t+3L in four accumulators that
+start at +0.0f, folded ((acc0+acc1)+acc2)+acc3, then the shfl-down pairwise tree over lanes
+(adjacent pairs first).
+"""
+
 import triton
 import triton.language as tl
 
 
 @triton.jit
 def _bf16r(x):
-    """fp32 -> bf16 (RNE) -> fp32: the value torch's `.to(torch.bfloat16)` produces, held in fp32."""
+    """Round fp32 to bf16 and back, as torch's `.to(torch.bfloat16)` does."""
     return x.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit
 def _lane_tree(v, BLOCK_C: tl.constexpr, L: tl.constexpr):
-    """[BLOCK_C, L] -> [BLOCK_C]: pairwise tree over adjacent lanes ((v0+v1)+(v2+v3))+..., L a power of two <= 32."""
+    """Sum each row of `v` by repeatedly adding adjacent pairs."""
     if L >= 2:
         a, b = tl.split(tl.reshape(v, [BLOCK_C, L // 2, 2]))
         v = a + b
@@ -46,8 +48,7 @@ def _lane_tree(v, BLOCK_C: tl.constexpr, L: tl.constexpr):
 
 @triton.jit
 def _outer_fir(Z, z_sb, z_sc, WS, SS, SSO, ss_sb, ss_sc, ss_sk, b, j, cm):
-    """engine.step_fir for filter length 3 / state 2 on rows j: y = h0*u + (s0*w0 + s1*w1) in fp32; new state [s1, u] written to SSO.
-    Returns the bf16-rounded output held in fp32."""
+    """Apply a 3-tap FIR to channels `j`, as in engine.step_fir."""
     u = tl.load(Z + b * z_sb + j * z_sc, mask=cm, other=0.0).to(tl.float32)
     w0 = tl.load(WS + j * 3 + 0, mask=cm, other=0.0)
     w1 = tl.load(WS + j * 3 + 1, mask=cm, other=0.0)
@@ -65,19 +66,19 @@ def _outer_fir(Z, z_sb, z_sc, WS, SS, SSO, ss_sb, ss_sc, ss_sk, b, j, cm):
 
 @triton.jit
 def _hyena_decode_step(
-    Z, z_sb, z_sc,                      # projections output u[:, -1]: [B, 3H] bf16
-    MAP,                                # int32 [3, H]: row of Z feeding (x2, x1, v) of channel c
-    WS,                                 # fp32 [3H, 3]: outer taps (w0, w1 on state[0], state[1]; h0 on u)
-    SS, SSO, ss_sb, ss_sc, ss_sk,       # fp32 [B, 3H, 2] outer state: read SS, write SSO (same strides)
-    WI, BI,                             # fp32 [G, NI+1] inner taps (tap k on state[k], index NI = h0); fp32 [H] gated bias (hcm)
-    SI, SIO, si_sb, si_sc, si_sk,       # fp32 [B, H, NI] inner FIR state: read SI, write SIO
-    PO, RE, DD,                         # fp32 [H, NS] poles (exp(log_poles) precomputed), fp32 [H, NS] residues, bf16 [H] D
-    SR, SRO, sr_sb, sr_sc, sr_sk,       # fp32 [B, H, NS] IIR state: read SR, write SRO
-    Y, y_sb, y_sc,                      # bf16 [B, H] output
-    H, CPG,                             # channels, channels per filter group
-    MODE: tl.constexpr,                 # 0 = inner FIR (hcs / hcm), 1 = modal IIR (hcl)
-    NI: tl.constexpr,                   # inner state length (FIR: filter_len - 1; IIR: state size)
-    L: tl.constexpr,                    # reduction lanes = min(lastpow2(NI), 32)
+    Z, z_sb, z_sc,
+    MAP,
+    WS,
+    SS, SSO, ss_sb, ss_sc, ss_sk,
+    WI, BI,
+    SI, SIO, si_sb, si_sc, si_sk,
+    PO, RE, DD,
+    SR, SRO, sr_sb, sr_sc, sr_sk,
+    Y, y_sb, y_sc,
+    H, CPG,
+    MODE: tl.constexpr,
+    NI: tl.constexpr,
+    L: tl.constexpr,  # Reduction lanes: the largest power of two <= min(NI, 32), to match torch's sum order.
     GATED_BIAS: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -93,14 +94,15 @@ def _hyena_decode_step(
     x1 = _outer_fir(Z, z_sb, z_sc, WS, SS, SSO, ss_sb, ss_sc, ss_sk, b, j1, cm)
     v = _outer_fir(Z, z_sb, z_sc, WS, SS, SSO, ss_sb, ss_sc, ss_sk, b, jv, cm)
 
-    x1v = _bf16r(x1 * v)                # bf16 product
+    x1v = _bf16r(x1 * v)
 
     if MODE == 0:
         g = c // CPG
         t = tl.arange(0, L)
         row = SI + b * si_sb + c[:, None] * si_sc
         wrow = WI + g[:, None] * (NI + 1)
-        # four accumulators per thread, element n = i*L + t (NI <= 4L); masked slots are untouched +0.0 accumulators
+        # Adding 0.0 turns -0.0 into +0.0, matching torch's accumulators.
+        # Requires NI <= 4 * L, since each lane sums only four elements.
         n0 = t[None, :]
         m0 = cm[:, None] & (n0 < NI)
         vs = (tl.load(row + n0 * si_sk, mask=m0, other=0.0) * tl.load(wrow + n0, mask=m0, other=0.0)) + 0.0
@@ -119,14 +121,13 @@ def _hyena_decode_step(
         if GATED_BIAS:
             bi = tl.load(BI + c, mask=cm, other=0.0)
             y = y + (bi * x1v)
-        out = _bf16r(_bf16r(y) * x2)     # step_fir output cast to bf16, then the bf16 gate y * x2
-        # new state = old rolled left by one with u (= x1v) appended, written to the other buffer
+        out = _bf16r(_bf16r(y) * x2)
         k = tl.arange(0, 4 * L)[None, :]
         nxt = tl.load(row + (k + 1) * si_sk, mask=cm[:, None] & ((k + 1) < NI), other=0.0)
         newst = tl.where(k == (NI - 1), x1v[:, None], nxt)
         tl.store(SIO + b * si_sb + c[:, None] * si_sc + k * si_sk, newst, mask=cm[:, None] & (k < NI))
     else:
-        t = tl.arange(0, L)[None, :]    # L == NI == state size
+        t = tl.arange(0, L)[None, :]  # The IIR path requires L == NI, the state size.
         m = cm[:, None] & (t < NI)
         soff = b * sr_sb + c[:, None] * sr_sc + t * sr_sk
         st = tl.load(SR + soff, mask=m, other=0.0)

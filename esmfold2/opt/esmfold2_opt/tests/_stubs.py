@@ -1,10 +1,5 @@
-"""Shared fixtures for the CPU tests: where the kit is, a stub upstream (esm / transformers / torch) that needs no GPU, and a
-stub kit directory whose server carries the REAL server's MODES table (copied at test time from the kit, never typed in)
-with a configure() that records its calls instead of patching a model.
+"""Stub upstream packages, kit and repository for the CPU tests."""
 
-The kit is found through the package's own lookup (stack.kit_home(): opt/<class>/*/driver/ef2_server.py, or
-$ESMFOLD2_OPT_KIT); tests that need it call `require_kit()` and SKIP with a printed reason when it is absent (the kit files are
-carried by the tree, not by this package)."""
 import ast
 import json
 import os
@@ -25,7 +20,10 @@ def kit_or_none():
 def require_kit():
     k = kit_or_none()
     if k is None:
-        raise unittest.SkipTest("kit not found (no opt/<class>/*/driver/ef2_server.py and no ESMFOLD2_OPT_KIT): kit-dependent test skipped")
+        raise unittest.SkipTest(
+            "kit not found (no opt/<class>/*/driver/ef2_server.py and ESMFOLD2_OPT_KIT not set): "
+            "skipping kit-dependent test"
+        )
     return k
 
 
@@ -37,7 +35,10 @@ def pins_or_none():
 def require_pins():
     p = pins_or_none()
     if p is None:
-        raise unittest.SkipTest(f"stock/PINS.json not found at {stack.pins_path()} (set MODEL_OPT to the esmfold2/ directory): test skipped")
+        raise unittest.SkipTest(
+            f"stock/PINS.json not found at {stack.pins_path()} (set MODEL_OPT to the esmfold2/ "
+            "directory): skipping test"
+        )
     return p
 
 
@@ -65,12 +66,14 @@ STUB_UPSTREAM = {
     "numpy_stub_marker.txt": "",
     "esm/__init__.py": "",
     "esm/models/__init__.py": "",
+    "esm/models/esmfold2/prepare_input.py": "build_chains_from_input = id\n",
     "esm/models/esmfold2/__init__.py": "",
+    "esm/models/esmfold2/conformers.py": "_get_ccd_mol_with_significant_h, _CCD_CONFORMERS, _CCD_ATOM_CACHE, _CCD_BONDS_CACHE = id, {}, {}, {}\n",
     "esm/models/esmfold2/processor.py": textwrap.dedent('''
         import json, os
         CALLS = []
         class _T:
-            """A stand-in tensor: the two calls the kit's writer and loop make (.numpy(), [0], .cpu(), .sum().item())."""
+            """Minimal stub of a tensor."""
             def __init__(self, a):
                 import numpy as np
                 self._a = np.asarray(a)
@@ -89,7 +92,7 @@ STUB_UPSTREAM = {
             n = len(asym)
             return {"asym_id": _T(np.array([asym])), "mol_type": _T(np.array([mol])), "token_attention_mask": _T(np.ones((1, n), dtype=np.int64))}
         class _Result:
-            """A stand-in MolecularComplexResult with deterministic content derived from the input."""
+            """Stub of MolecularComplexResult with deterministic content."""
             def __init__(self, spi, seed, n, complex_id):
                 import numpy as np
                 L = sum(len(s.sequence) for s in spi.sequences if getattr(s, "sequence", None)) + sum(1 for s in spi.sequences if not getattr(s, "sequence", None))
@@ -122,15 +125,15 @@ STUB_UPSTREAM = {
                                   num_diffusion_samples=num_diffusion_samples, lm_dropout=lm_dropout, msa_max_depth=msa_max_depth,
                                   msa_column_mask_rate=msa_column_mask_rate, complex_id=complex_id,
                                   msa_depths=[getattr(getattr(s, "msa", None), "depth", 0) or 0 for s in input.sequences]))
-                if os.environ.get("STUB_RECORD"):                                      # the tests' record of what reached the stock API (one JSON line per fold call)
-                    rec = dict(CALLS[-1], event="fold", model=None, cublas_workspace=os.environ.get("CUBLAS_WORKSPACE_CONFIG"), scatter_switch=os.environ.get("ESMFOLD2_DETERMINISTIC_SCATTER"),
+                if os.environ.get("STUB_RECORD"):
+                    rec = dict(CALLS[-1], event="fold", model=None, cublas_workspace=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
                                kernel_backend=getattr(model, "kernel_backend", "unread"), chunk=getattr(model, "chunk", "unread"))
                     try:
                         import torch; rec["deterministic_algorithms"] = [torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()]
                     except Exception:  # noqa: BLE001
                         rec["deterministic_algorithms"] = None
                     with open(os.environ["STUB_RECORD"], "a") as fh: fh.write(json.dumps(rec, default=str) + "\\n")
-                if complex_id == os.environ.get("STUB_FOLD_FAIL_ON"):                  # a fold that dies (the tests' stand-in for an OOM)
+                if complex_id == os.environ.get("STUB_FOLD_FAIL_ON"):  # Simulate a failed fold.
                     raise RuntimeError(f"CUDA out of memory (stub) on {complex_id}")
                 if num_diffusion_samples == 1:
                     return _Result(input, seed or 0, 0, complex_id)
@@ -205,12 +208,12 @@ STUB_UPSTREAM = {
     "transformers/__init__.py": "__version__ = '0.0.0+stub'\n",
     "transformers/models/__init__.py": "",
     "transformers/models/esmfold2/__init__.py": "",
-    "transformers/models/esmfold2/modeling_esmfold2_common.py": "FLASH_ATTN_AVAILABLE = False   # upstream's try-import switch (:25-41) on a box without flash-attn\nclass SWA3DRoPEAttention:\n    def forward(self, x, attention_params):\n        return x\nclass ResIdxAsymIdSymIdEntityIdEncoding:   # the relative-position encoder whose stock forward the XL census probes (big.XL_PROBES relpos)\n    def forward(self, *a, **k):\n        return None\n",
+    "transformers/models/esmfold2/modeling_esmfold2_common.py": "FLASH_ATTN_AVAILABLE = False  # Upstream's flag (:25-41) when flash-attn is not installed.\nclass SWA3DRoPEAttention:\n    def forward(self, x, attention_params):\n        return x\nclass ResIdxAsymIdSymIdEntityIdEncoding:\n    def forward(self, *a, **k):\n        return None\n",
     "transformers/models/esmfold2/configuration_esmfold2.py": textwrap.dedent('''
         class _LM:
             def __init__(self): self.lm_dropout = 0.25; self.per_loop_lm_dropout = True
         class ESMFold2Config:
-            """The shipped config's values that matter here (class defaults differ: the checkpoint carries lm_dropout 0.25 per loop)."""
+            """Config values of the checkpoint, which differ from the class defaults."""
             def __init__(self, repo): self.repo = repo; self.lm_encoder = _LM(); self.num_loops = 3
             @classmethod
             def from_pretrained(cls, repo, *a, **k): return cls(repo)
@@ -230,22 +233,20 @@ STUB_UPSTREAM = {
             @classmethod
             def from_pretrained(cls, repo, *a, **k):
                 LOADS.append((repo, {kk: (vv if kk != "config" else vv.as_dict()) for kk, vv in k.items()}))
-                if os.environ.get("STUB_RECORD"):                                          # the tests' record of the load (repo, the config it was given)
+                if os.environ.get("STUB_RECORD"):
                     with open(os.environ["STUB_RECORD"], "a") as fh: fh.write(json.dumps(dict(event="load", repo=repo, config=(k["config"].as_dict() if k.get("config") is not None else None)), default=str) + "\\n")
                 m = cls(repo); m.config = k.get("config"); return m
             def to(self, device): self.device = device; return self
             def eval(self): return self
             def set_kernel_backend(self, b): self.kernel_backend = b
             def set_chunk_size(self, c): self.chunk = c
-            def _init_pair_state(self, *a, **k): return None                                # the stock pair-state init the XL census probes (big.XL_PROBES init)
+            def _init_pair_state(self, *a, **k): return None
     '''),
 }
 
 
 def write_stub_upstream(root: str, pins: dict = None, commits: dict = None) -> str:
-    """Write the stub packages under root/site (with dist-info carrying the pinned versions from `pins` and a PEP 610 direct_url.json at
-    the pinned commit — or `commits[name]` when given — so the package's version and commit gates pass) and return that directory
-    (for sys.path / PYTHONPATH)."""
+    """Write stub upstream packages and their version and commit metadata."""
     site = os.path.join(root, "site")
     for rel, src in STUB_UPSTREAM.items():
         p = os.path.join(site, rel)
@@ -262,32 +263,46 @@ def write_stub_upstream(root: str, pins: dict = None, commits: dict = None) -> s
         commit = (commits or {}).get(name, pin.get("commit"))
         if commit:
             with open(os.path.join(d, "direct_url.json"), "w", encoding="utf-8") as fh:
-                json.dump({"url": pin.get("repo") or f"https://example.invalid/{name}", "vcs_info": {"vcs": "git", "commit_id": commit}}, fh)
+                json.dump(
+                    {
+                        "url": pin.get("repo") or f"https://example.invalid/{name}",
+                        "vcs_info": {"vcs": "git", "commit_id": commit},
+                    },
+                    fh,
+                )
     return site
 
 
 def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
-    """A kit directory whose driver/ef2_server.py carries the REAL server's MODES table (copied at test time) and a recording configure()
-    that leaves the records of a COMPLETE application of the mode's lever set (the base calls in its desc, ef2_opt's install info in its
-    desc, an ``ef2_w4`` / ``ef2_msa`` record module and the fourth field's group record modules (ef2_atom / ef2_feats / ef2_msa_v2 / ef2_pair_v2 / ef2_transition_cute / ef2_xte / ef2_hoist / ef2_xln / ef2_dit) in sys.modules, the MK instance flag) — except the levers named in ``unapplied``,
-    recorded as not applied with the reason ``stub: cannot launch on this device`` (a kernel that could not run); the real
-    driver/run_ef2_om.py (copied verbatim); and beside the kit a stub XL add-on (``EF2_XL_ADDON_v1/ef2_xl.py``) recording a complete
-    engagement of the fast / big line's memory levers once per fold. Returns the kit root."""
+    """Write a stub kit whose configure() records the mode's optimizations.
+
+    Those in `unapplied` are recorded as not applied.
+    """
     from esmfold2_opt import modes
+
     table = modes.server_table(os.path.join(real_kit, modes.SERVER_RELPATH))
     kit = os.path.join(root, "kit")
     drv = os.path.join(kit, "driver")
     os.makedirs(drv, exist_ok=True)
     real_server_src = open(os.path.join(real_kit, modes.SERVER_RELPATH), encoding="utf-8").read()
-    real_fns = {node.name: ast.get_source_segment(real_server_src, node) for node in ast.parse(real_server_src).body
-                if isinstance(node, ast.FunctionDef) and node.name in ("utc", "result_array", "write_outputs")}
-    real_consts = {node.targets[0].id: ast.get_source_segment(real_server_src, node) for node in ast.parse(real_server_src).body
-                   if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("NPZ_SUFFIX", "ROW_RESULT_FIELDS", "NPZ_RESULT_FIELDS")}
+    real_fns = {
+        node.name: ast.get_source_segment(real_server_src, node)
+        for node in ast.parse(real_server_src).body
+        if isinstance(node, ast.FunctionDef) and node.name in ("utc", "result_array", "write_outputs")
+    }
+    real_consts = {
+        node.targets[0].id: ast.get_source_segment(real_server_src, node)
+        for node in ast.parse(real_server_src).body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in ("NPZ_SUFFIX", "ROW_RESULT_FIELDS", "NPZ_RESULT_FIELDS")
+    }
     with open(os.path.join(drv, "ef2_server.py"), "w", encoding="utf-8") as fh:
         fh.write("import os, sys, json, time, datetime\nimport numpy as np, torch\nimport run_ef2_om as KIT\n")
         fh.write("MODES = " + repr(table) + "\n")
         fh.write(f"UNAPPLIED = {tuple(unapplied)!r}\n")
-        fh.write(textwrap.dedent('''
+        fh.write(
+            textwrap.dedent('''
             import types
             CALLS = []
             OPT_KEYS = {"tg": "trunk_graphs", "sg": "sampler_graphs", "eg": "encoder_graphs", "ec": "esmc_cache", "fc": "feature_cache", "pb": "pair_bias_cache_blocks", "msa": "msa_fused_trimul_blocks"}
@@ -314,7 +329,7 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
                 return m
 
             def configure(model, mode, builder=None, off=(), knobs=None):
-                """Records a complete application of MODES[mode] minus `off` (the records esmfold2_opt.stack.classify reads), minus UNAPPLIED."""
+                """Record the optimizations of `mode` as applied, except those in `off` and UNAPPLIED."""
                 assert mode in MODES, mode
                 base, opt, w4 = MODES[mode][0], MODES[mode][1], MODES[mode][2]
                 extra = MODES[mode][3] if len(MODES[mode]) > 3 else ""
@@ -336,19 +351,19 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
                     _record("ef2_pair_v2", levers_on=(lambda w=want: {k: (k in w and k not in UNAPPLIED and (k != "t15msa" or has_msa)) for k in ("t15", "t15msa", "t6s", "t6i")}),
                             _STATE={"t6s_selfcheck": ({"identical": True, "word": "identical", "rows": 4096} if "t6s" in want else None), "row": ({"t15_row": "sm90", "arch": "tested:9.0"} if "t15" in want else None)},
                             STATS={}, stats=(lambda: {}))
-                if "t16" in groups.get("pair", []) and "t16" not in off:      # the CuTe transition's record module (levers_on / kernel_evidence) as ef2_transition_cute leaves it
+                if "t16" in groups.get("pair", []) and "t16" not in off:
                     KEV = {"cubin": "0123456789ab", "cubin_source": "prebuilt", "regs": 168, "spill_bytes": 0, "smem": 230512, "arch": "sm_90a", "serves": "transition+pair_transition"}
-                    _record("ef2_transition_cute", levers_on=(lambda: {"t16": "t16" not in UNAPPLIED}), kernel_evidence=(lambda: dict(KEV)),   # an engaged run: the kernel's call
-                            STATS=({} if "t16" in UNAPPLIED else {"transition_calls": 96, "pair_transition_calls": (16 if has_msa else 0)}), stats=(lambda: {}))   # counters are the evidence (stack.guards_after_run)
+                    _record("ef2_transition_cute", levers_on=(lambda: {"t16": "t16" not in UNAPPLIED}), kernel_evidence=(lambda: dict(KEV)),
+                            STATS=({} if "t16" in UNAPPLIED else {"transition_calls": 96, "pair_transition_calls": (16 if has_msa else 0)}), stats=(lambda: {}))
                 if [f for f in groups.get("hoist", []) if f not in off]:
                     want = [f for f in groups.get("hoist", []) if f not in off]
                     _record("ef2_hoist", stats=(lambda w=want: {"levers": {k: (k not in UNAPPLIED and (k == "disto" or has_msa)) for k in w}}), STATS={}, sigmoid_check_word=(lambda: "ok:65280"))
-                if [f for f in groups.get("ln", []) if f not in off]:          # ef2_xln's record: levers_on / refusal / evidence / stats as the module leaves them after install
+                if [f for f in groups.get("ln", []) if f not in off]:
                     want = [f for f in groups.get("ln", []) if f not in off]
                     _record("ef2_xln", levers_on=(lambda w=want: {"xln": ("xln" in w and "xln" not in UNAPPLIED)}), refusal=(lambda: (REASON.replace(" ", "_") if "xln" in UNAPPLIED else None)),
                             evidence=(lambda: {"sites": 57, "floor_rows": 4096, "core": "0.5.32.0", "kernels": 6, "cc": "9.0", "provider": "opt_core.kernels.ln.exactln"}),
                             STATS={}, stats=(lambda: {}))
-                if "xte" in groups.get("pair", []) and "xte" not in off:     # ef2_xte's record: levers_on / refusal / evidence / stats as the module leaves them after install
+                if "xte" in groups.get("pair", []) and "xte" not in off:
                     _record("ef2_xte", levers_on=(lambda: {"xte": "xte" not in UNAPPLIED}), refusal=(lambda: (REASON.replace(" ", "_") if "xte" in UNAPPLIED else None)),
                             evidence=(lambda: {"word": "esm_fused_exact", "row": "esm_fused_exact", "core": "0.5.62.0", "cc": "9.0", "modules": 22, "bitwise_check": "identical", "check_rows": 300,
                                                "window": "1-3240000", "inplace": "t6i", "launch": "sm90_bm128_bh32_w8_s3", "provider": "opt_core.kernels.transition"}),
@@ -379,7 +394,7 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
                     sys.modules["ef2_w4"] = m
                     if fl4:
                         desc.append("ef2_w4.enable(%s) -> %s" % (sorted(fl4), m.describe()))
-                    if "tx" in tflags:                                        # ef2_w4's tx record (describe()['tx'] + tx_state), as enable_tx(word) leaves it when a provider kernel row serves the canary
+                    if "tx" in tflags:
                         word = "big" if os.environ.get("ESMFOLD2_OPT", "") == "big" else {"opt7x": "exact"}.get(mode, "fast")
                         txs = {"on": ("tx" not in UNAPPLIED), "bound": True, "installed": True, "word": word, "why": (None if "tx" not in UNAPPLIED else REASON), "abi": "torch2.13.0+cu130-cpython-312-x86_64-linux-gnu-sm90",
                                "stack": "H100:2.13.0+cu130/3.7.1/nocueq", "cc": "9.0", "row": "native", "cell": "9.0|H100:stub|bf16|C256H256|N<=128|in.fwd", "selection": None, "rows": {}, "classes": [],
@@ -393,15 +408,27 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
                 if off:
                     desc.append("off=" + ",".join(sorted(off)))
                 return "; ".join(desc)
-        '''))
-        fh.write("\n\n" + "\n".join(real_consts[k] for k in ("NPZ_SUFFIX", "ROW_RESULT_FIELDS", "NPZ_RESULT_FIELDS")) + "\n\n\n" + real_fns["utc"] + "\n\n\n"
-                 + real_fns["result_array"] + "\n\n\n" + real_fns["write_outputs"] + "\n")
+        ''')
+        )
+        fh.write(
+            "\n\n"
+            + "\n".join(real_consts[k] for k in ("NPZ_SUFFIX", "ROW_RESULT_FIELDS", "NPZ_RESULT_FIELDS"))
+            + "\n\n\n"
+            + real_fns["utc"]
+            + "\n\n\n"
+            + real_fns["result_array"]
+            + "\n\n\n"
+            + real_fns["write_outputs"]
+            + "\n"
+        )
     from esmfold2_opt import big as _big
-    xl_dir = os.path.join(root, _big.XL_RELPATH)                             # the XL add-on beside the kit (big.xl_home): a recording apply() whose stats() report every memory
-    os.makedirs(xl_dir, exist_ok=True)                                        # lever of the line engaged once per fold (the counters esmfold2_opt.big.xl_gate reads), x4 off by size
+
+    xl_dir = os.path.join(root, _big.XL_RELPATH)
+    os.makedirs(xl_dir, exist_ok=True)
     with open(os.path.join(xl_dir, "ef2_xl.py"), "w", encoding="utf-8") as fh:
-        fh.write(textwrap.dedent('''
-            """Stub XL add-on: apply() records its knobs and counts the builder's folds; stats() reports one engagement of every lever per fold."""
+        fh.write(
+            textwrap.dedent('''
+            """Stub of the XL optimizations that records its settings and counts folds."""
             __version__ = "stub"
             STATE = {"applied": 0, "knobs": {}, "folds": 0}
             def apply(model, **knobs):
@@ -423,10 +450,12 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
                            "free_events": (3 * n if k.get("free") else 0), "cond_calls": n, "cond_xl_calls": n, "s2p_calls": n, "s2p_xl_calls": n,
                            "relpos_calls": n, "relpos_xl_calls": n, "esmc_offload_events": 0})
                 return st
-        '''))
+        ''')
+        )
     import shutil
+
     shutil.copy(os.path.join(real_kit, modes.DRIVER_RELPATH), os.path.join(drv, "run_ef2_om.py"))
-    for rel in ("tests/w4_public_slice.json", "README.md"):
+    for rel in ("tests/example_inputs.json", "README.md"):
         src = os.path.join(real_kit, rel)
         if os.path.isfile(src):
             os.makedirs(os.path.dirname(os.path.join(kit, rel)), exist_ok=True)
@@ -435,58 +464,64 @@ def write_stub_kit(root: str, real_kit: str, unapplied: tuple = ()) -> str:
 
 
 def write_stub_tree(root: str, pins: dict) -> str:
-    """esmfold2/ with stock/PINS.json (the given pins) and the tree's own stock/check_pins.py (copied: the one place the commit-level pin
-    check lives) — MODEL_OPT for the package."""
+    """Write a stub esmfold2/ directory with the given pins."""
     import shutil
     from esmfold2_opt import stack
+
     tree = os.path.join(root, "esmfold2")
     os.makedirs(os.path.join(tree, "stock"), exist_ok=True)
     with open(os.path.join(tree, "stock", "PINS.json"), "w", encoding="utf-8") as fh:
         json.dump(pins, fh, indent=1)
-    shutil.copy(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "..", stack.CHECK_PINS_RELPATH),
-                os.path.join(tree, "stock", "check_pins.py"))
+    shutil.copy(
+        os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "..", stack.CHECK_PINS_RELPATH
+        ),
+        os.path.join(tree, "stock", "check_pins.py"),
+    )
     write_fake_weights_root(os.path.join(root, "hf"), pins)
     return tree
 
 
 def write_fake_weights_root(hf: str, pins: dict) -> str:
-    """A weights root (HF_HOME) in the HuggingFace cache layout holding every pinned file of stock/PINS.json ``weights`` as a ONE-BYTE file
-    (present, so the data-path gate does not refuse; an UNKNOWN checkpoint by its sha256, so the gate WARNS by name and proceeds — the stubs
-    never read the weights, and the gate digests these bytes in milliseconds)."""
+    """Write a one-byte file for each pinned weight file."""
     from esmfold2_opt import stack
+
     for _repo, rel, _size in stack.pinned_weight_files(pins, None):
-        p = os.path.join(hf, rel); os.makedirs(os.path.dirname(p), exist_ok=True)
+        p = os.path.join(hf, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as fh:
             fh.write(b"\0")
     return hf
 
 
 def env_for_stub(site: str, kit: str, tree: str, **extra) -> dict:
-    """A subprocess environment that sees the stub upstream, the stub kit and the stub tree (no kit switches); HF_HOME = the stub tree's
-    fake weights root (write_stub_tree) unless the caller names one."""
+    """Return a subprocess environment that uses the stubs."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("EF2_", "ESMFOLD2_"))}
     env["PYTHONPATH"] = site + os.pathsep + env.get("PYTHONPATH", "")
     env["ESMFOLD2_OPT_KIT"] = kit
     env["MODEL_OPT"] = tree
     env["HF_HOME"] = os.path.join(os.path.dirname(tree), "hf")
-    env["ESMFOLD2_OPT_FORCE"] = "1"                                   # no GPU on the test box
+    env["ESMFOLD2_OPT_FORCE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.update(extra)
     return env
 
 
 def _is_upstream_module(name: str) -> bool:
-    """The upstream names exactly (`esm`, never this package, esmfold2_opt…): torch, esm, transformers, the kit server and its runner."""
-    return name in ("torch", "esm", "transformers") or name.startswith(("torch.", "esm.", "transformers.", "ef2_server", "run_ef2_om"))
+    return name in ("torch", "esm", "transformers") or name.startswith(
+        ("torch.", "esm.", "transformers.", "ef2_server", "run_ef2_om")
+    )
 
 
-_REAL_UPSTREAM: dict = {}                                                     # real upstream modules set aside by install_stub_modules, put back by forget_stub_modules
+_REAL_UPSTREAM: dict = {}
 
 
 def install_stub_modules(site: str) -> None:
-    """Put the stub site on sys.path (front) and forget any upstream modules loaded so far. A REAL upstream module (one not loaded from the
-    stub site) is set aside, not dropped: forget_stub_modules() puts the same module objects back, because a real torch initialises its
-    C extension once per interpreter — re-importing it after a `del sys.modules["torch"]` raises (or, on newer torch, kills the process)."""
+    """Put the stub site first on sys.path and unload upstream modules.
+
+    Real upstream modules are kept for forget_stub_modules(), because re-importing torch in the same
+    process fails.
+    """
     if site not in sys.path:
         sys.path.insert(0, site)
     for m in list(sys.modules):
@@ -498,8 +533,7 @@ def install_stub_modules(site: str) -> None:
 
 
 def forget_stub_modules(site: str) -> None:
-    """End an in-process stub session: the stub site leaves sys.path, the stub upstream modules leave sys.modules, and every real upstream
-    module set aside at install time returns as the same object (a later `import torch` finds it; nothing re-initialises)."""
+    """Remove the stub site and modules, and restore the real upstream modules."""
     while site in sys.path:
         sys.path.remove(site)
     for m in list(sys.modules):
@@ -509,8 +543,9 @@ def forget_stub_modules(site: str) -> None:
 
 
 def read_stub_record(path: str) -> list:
-    """The STUB_RECORD lines (what reached the stub upstream: fold kwargs + the det state at the call, from_pretrained repo + config)."""
+    """Return the records that the stub upstream packages wrote to STUB_RECORD."""
     import json as _json
+
     if not os.path.isfile(path):
         return []
     with open(path, encoding="utf-8") as fh:

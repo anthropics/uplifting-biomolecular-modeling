@@ -1,3 +1,5 @@
+# From modeling_esmfold2_common.py in Biohub's fork of transformers.
+# Modified by Anthropic PBC (first published 2026-09-17): copies the sampler's schedule to the host only once.
 diff --git a/src/transformers/models/esmfold2/modeling_esmfold2_common.py b/src/transformers/models/esmfold2/modeling_esmfold2_common.py
 index 4c27da182..36aba8490 100644
 --- a/src/transformers/models/esmfold2/modeling_esmfold2_common.py

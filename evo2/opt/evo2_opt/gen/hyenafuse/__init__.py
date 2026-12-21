@@ -1,49 +1,32 @@
-"""hyenafuse — the fused per-token Hyena state update for Evo 2 cached generation (vtx 1.1.0 decode path); armed in modes exact and fast.
+# Restates code from vortex's model.py and engine.py.
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): sequential_forward calls this kit's
+# fused kernel.
+"""Fused Triton kernel for the per-token Hyena state update in Evo 2 cached generation.
 
-    from evo2_opt.gen.hyenafuse import arm
-    model = Evo2("evo2_7b", local_path=...)          # a constructed stock instance (the kit arms this member itself on every one)
-    handle = arm(model)                                # prints '[evo2-gen hyenafuse] ARMED: ...'; raises HyenaFuseRefused ('REFUSED: <reason>')
-    model.generate(...)                                # first fused decode step prints '[evo2-gen hyenafuse] INSTALLED: ...'
-    handle.status                                      # the live census dict (also model._hyenafuse_status)
-    handle.uninstall()                                 # the stock step again (same process); == disarm(model)
-
-The handle: .name, .status, .describe(), .uninstall(), .generate = None (the public `Evo2.generate` loop is used unchanged).
-
-What it replaces: on every cached-generation decode step each hyena block (`ParallelGatedConvBlock.filter`, a `HyenaCascade`) runs
-`sequential_forward`: `engine.step_fir` on the 3H projection rows, `interleave` + split, then `engine.step_fir` again (hcs/hcm) or
-`engine.step_iir` (hcl), with the gating products — a few dozen small eager kernels per block per token, re-materialising fp32 copies of
-the weights, `h.repeat_interleave`, `h.flip` and `exp(log_poles)` every step. The arm swaps that method, per block instance, for ONE Triton
-launch (`kernel._hyena_decode_step`) that reads the projection output and the three states, writes the block's filter output and
-writes the next states (fp32 ping-pong buffers that the inference-params dicts then hold). Prefill (`parallel_forward`), attention blocks,
-norms, projections and the MLP are untouched; no stock source is edited (instance attributes on the live model only).
-
-Numerics: the kernel spells out the stock's arithmetic (fp32 FIR/IIR math with separately rounded products and sums, bf16 gate products,
-ATen's reduction order for `torch.sum` over the taps; kernel.py docstring), so the block output and the next states are bit-identical to
-the stock step's by construction: the same ops in the same order. Constants are prepared once at arm time from the live parameters with
-vortex's own functions (`vortex.model.utils.interleave` / `column_split` on an index vector give the projection-row map;
-`torch.exp(log_poles)` gives the poles), so they carry the stock's bits. `arm()` can also compare the kernel with the unpatched
-`HyenaCascade.sequential_forward` on random states at this model's shapes before arming (a keyword; the kit arms without it) and then
-refuses on any difference.
-
-Fail-loud: unsupported settings are REFUSED by name at arm time (HyenaFuseRefused raised, nothing patched; `_refusals`). One runtime
-deviation is a NAMED event, never silent: when a prompt is shorter than a block's FIR length, the stock GROWS that block's state with
-`torch.cat` under a per-step tap alignment; those (block, step) pairs are delegated to the stock step and counted (`status["fallback_steps"]`,
-one printed FALLBACK line); `arm(model, strict=True)` raises there instead. `handle.status` (also `model._hyenafuse_status`) is the census:
-blocks armed per kind, fused steps, fallback steps.
+Replaces each hyena block's `sequential_forward` with one kernel launch per decode step. To match
+upstream bit for bit, the kernel spells out upstream's arithmetic (fp32 FIR/IIR math with separately
+rounded products and sums, bf16 gate products, ATen's reduction order for `torch.sum` over the
+taps; kernel.py docstring).
 """
+
 import time
 
 import torch
 
+from evo2_opt import is_verbose
+
 TAG = "[evo2-gen hyenafuse]"
 LEVER = "hyenafuse"
-NUMERICS_CLASS = "exact"            # bit-identical to the stock step by construction: the same ops in the same rounding order (kernel.py)
+NUMERICS_CLASS = "exact"
 
-__all__ = ["arm", "install", "disarm", "uninstall", "selftest_against_stock", "Handle", "HyenaFuseRefused", "TAG", "LEVER", "NUMERICS_CLASS"]
+__all__ = [
+    "arm", "install", "disarm", "uninstall", "selftest_against_stock", "Handle", "HyenaFuseRefused", "TAG",
+    "LEVER", "NUMERICS_CLASS",
+]
 
 
 class HyenaFuseRefused(RuntimeError):
-    """The model or the environment is outside what the fused step supports; nothing was patched."""
+    """Raised when the fused decode step can't be used for a model or input."""
 
 
 def _lanes(n):
@@ -53,23 +36,25 @@ def _lanes(n):
     return min(p, 32)
 
 
-def _say(msg):
-    print(f"{TAG} {msg}", flush=True)
+def _say(msg, always=False):
+    if always or is_verbose():
+        print(f"{TAG} {msg}", flush=True)
 
 
 def _core(model):
-    """The StripedHyena module of an `Evo2` wrapper (or the module itself)."""
+    """Return the StripedHyena module of an `Evo2` wrapper, or the module itself."""
     m = getattr(model, "model", model)
     if not hasattr(m, "blocks"):
-        raise HyenaFuseRefused(f"no .blocks on {type(m).__name__}: expected an Evo2 or vortex StripedHyena instance")
+        raise HyenaFuseRefused(f"expected an Evo2 or vortex StripedHyena instance, got {type(m).__name__}")
     return m
 
 
 class _BlockCtx:
-    """Per-block constants (prepared once from the live parameters) + the adopted state buffers of the current generation."""
+    """Per-block constants and state buffers for the fused step."""
 
     def __init__(self, filt, kind, block_c, num_warps):
         from vortex.model.utils import column_split, interleave
+
         self.filt = filt
         self.kind = kind
         self.layer_idx = filt.layer_idx
@@ -79,7 +64,7 @@ class _BlockCtx:
         self.H = H
         dev = filt.short_filter_weight.device
         self.device = dev
-        # projection-row map: run stock's own interleave / split on an index vector shaped like z_pre [B=1, 3H]
+        # Find the x2, x1 and v channels by applying upstream's interleave and split to indices.
         idx = torch.arange(3 * H, device=dev, dtype=torch.int64)[None]
         if filt.config.interleave:
             idx = interleave(idx)
@@ -90,18 +75,20 @@ class _BlockCtx:
         if filt.hyena_flip_x1x2:
             x1, x2 = x2, x1
         self.map = torch.stack([x2[0], x1[0], v[0]]).to(torch.int32).contiguous()
-        assert sorted(self.map.flatten().tolist()) == list(range(3 * H)), "projection-row map is not a permutation"
-        # outer short FIR taps, fp32 exactly as step_fir casts them: weight.squeeze()[..., :3] -> [3H, 3]
+        assert sorted(self.map.flatten().tolist()) == list(range(3 * H)), (
+            "The map of projection rows is not a permutation"
+        )
+        # Outer short FIR taps in fp32, shape [3H, 3].
         self.ws = filt.short_filter_weight.detach().squeeze().to(torch.float32).contiguous()
         assert self.ws.shape == (3 * H, 3)
         if kind in ("hcs", "hcm"):
             self.mode = 0
             n_filter = filt.fir_inner_filter_length
             self.ni = n_filter - 1
-            h = filt.h.detach()[:, 0, :].to(torch.float32)                     # [G, N]
-            flip = n_filter >= 128                                             # sequential_forward: flip_filter = gated_bias = (len >= 128)
+            h = filt.h.detach()[:, 0, :].to(torch.float32)  # [G, N]
+            flip = n_filter >= 128  # Upstream flips the filter and gates the bias for lengths >= 128.
             self.gated_bias = bool(flip)
-            self.wi = (h.flip(-1) if flip else h).contiguous()                 # tap k multiplies state[k]; index N-1 (= ni) is h0
+            self.wi = (h.flip(-1) if flip else h).contiguous()
             self.G = self.wi.shape[0]
             self.cpg = H // self.G
             self.bi = filt.D.detach().to(torch.float32).contiguous() if self.gated_bias else self.ws
@@ -111,7 +98,8 @@ class _BlockCtx:
             self.mode = 1
             self.ni = filt.state_size
             self.gated_bias = False
-            self.po = torch.exp(filt.log_poles.detach())[..., 0].contiguous()  # stock: poles = torch.exp(poles)[..., 0]
+            # Same as upstream: poles = exp(log_poles)[..., 0].
+            self.po = torch.exp(filt.log_poles.detach())[..., 0].contiguous()
             self.re = filt.residues.detach().contiguous()
             assert self.po.dtype == torch.float32 and self.re.dtype == torch.float32
             assert self.po.shape == (H, self.ni) and self.re.shape == (H, self.ni)
@@ -119,16 +107,17 @@ class _BlockCtx:
             self.wi = self.bi = self.ws
             self.G, self.cpg = 1, H
         self.L = _lanes(self.ni)
-        assert self.ni <= 4 * self.L, f"inner state {self.ni} needs the multi-element accumulator path (unsupported)"
-        # state buffers of the current generation: `ss`/`si` hold the current states (the very objects in the inference_params dicts,
-        # tracked by object), `ss_alt`/`si_alt` receive the next step's states; the pairs swap after every launch (ping-pong)
+        assert self.ni <= 4 * self.L, f"Inner state size {self.ni} is too large"
+        # Current and next state buffers, swapped after each step.
         self.ss = self.si = self.ss_alt = self.si_alt = None
 
-    # -- launch -------------------------------------------------------------------------------------------------
     def launch(self, u2, ss, ss_out, inner, inner_out, y):
-        """One fused step: reads u2 [B,3H] bf16 + states (ss, inner), writes y [B,H] bf16 + new states (ss_out, inner_out).
-        In/out state buffers must not alias and must share strides."""
+        """Run one fused decode step.
+
+        Shapes: u2 [B, 3H], y [B, H]. In and out state buffers must not alias and must share strides.
+        """
         from .kernel import _hyena_decode_step
+
         B = u2.shape[0]
         grid = (triton_cdiv(self.H, self.block_c), B)
         assert ss.stride() == ss_out.stride() and inner.stride() == inner_out.stride()
@@ -148,8 +137,13 @@ class _BlockCtx:
                 sr, sro, *(st3 if self.mode == 1 else (0, 0, 0)),
                 y, y.stride(0), y.stride(1),
                 self.H, self.cpg,
-                MODE=self.mode, NI=self.ni, L=self.L, GATED_BIAS=self.gated_bias, BLOCK_C=self.block_c,
-                num_warps=self.num_warps, enable_fp_fusion=False,
+                MODE=self.mode,
+                NI=self.ni,
+                L=self.L,
+                GATED_BIAS=self.gated_bias,
+                BLOCK_C=self.block_c,
+                num_warps=self.num_warps,
+                enable_fp_fusion=False,
             )
 
 
@@ -169,71 +163,95 @@ def _kind_of(core, block_idx):
 
 
 def _refusals(core):
-    """Every setting the fused step does not cover, by name (empty list = supported)."""
+    """Return why the fused step is unsupported, or an empty list."""
     from vortex.model.model import HyenaCascade, ParallelGatedConvBlock
+
     cfg = core.config
     bad = []
     if not torch.cuda.is_available():
         bad.append("no CUDA device")
     if cfg.get("print_activations", False):
-        bad.append("print_activations=True (activation logging inside the step is not reproduced)")
+        bad.append("print_activations=True is not supported")
     if cfg.get("short_filter_bias", False):
-        bad.append("short_filter_bias=True (outer FIR bias not wired)")
+        bad.append("short_filter_bias=True is not supported")
     if cfg.short_filter_length != 3:
-        bad.append(f"short_filter_length={cfg.short_filter_length} (outer FIR fused for length 3 only)")
+        bad.append(f"short_filter_length={cfg.short_filter_length} (expected 3)")
     n_hyena = 0
     for i, blk in enumerate(core.blocks):
         kind = _kind_of(core, i)
         if kind is None:
             continue
         if not isinstance(blk, ParallelGatedConvBlock) or not isinstance(blk.filter, HyenaCascade):
-            bad.append(f"block {i}: {type(blk).__name__}/{type(getattr(blk, 'filter', None)).__name__} is not the stock hyena block")
+            bad.append(
+                f"block {i}: {type(blk).__name__}/{type(getattr(blk, 'filter', None)).__name__} is not "
+                "the original Hyena block"
+            )
             continue
         f = blk.filter
         n_hyena += 1
-        if f.short_filter_weight.dtype != torch.bfloat16 or tuple(f.short_filter_weight.shape) != (3 * f.hidden_size, 1, 3):
-            bad.append(f"block {i}: short_filter_weight {f.short_filter_weight.dtype} {tuple(f.short_filter_weight.shape)} (expected bf16 [3H,1,3])")
+        if f.short_filter_weight.dtype != torch.bfloat16 or tuple(f.short_filter_weight.shape) != (
+            3 * f.hidden_size,
+            1,
+            3,
+        ):
+            bad.append(
+                f"block {i}: short_filter_weight {f.short_filter_weight.dtype} {tuple(f.short_filter_weight.shape)} "
+                "(expected bf16 [3H,1,3])"
+            )
         if f.short_filter_bias is not None:
-            bad.append(f"block {i}: short_filter_bias present")
+            bad.append(f"block {i}: short_filter_bias is not supported")
         if kind in ("hcs", "hcm"):
             n = f.fir_inner_filter_length
             if n is None or n < 2 or n - 1 > 128:
-                bad.append(f"block {i}: inner FIR length {n} (supported 2..129)")
+                bad.append(f"block {i}: inner filter length {n} (expected 2 to 129)")
             elif f.h is None or f.h.dtype != torch.bfloat16 or f.h.dim() != 3 or f.h.shape[1:] != (1, n):
-                bad.append(f"block {i}: inner filter h {None if f.h is None else (f.h.dtype, tuple(f.h.shape))} (expected bf16 [G,1,{n}])")
+                bad.append(
+                    f"block {i}: inner filter h {None if f.h is None else (f.h.dtype, tuple(f.h.shape))} "
+                    f"(expected bf16 [G,1,{n}])"
+                )
             elif f.hidden_size % f.h.shape[0]:
-                bad.append(f"block {i}: hidden {f.hidden_size} not a multiple of filter groups {f.h.shape[0]}")
-            if n is not None and n >= 128 and (f.D is None or f.D.dtype != torch.bfloat16 or tuple(f.D.shape) != (f.hidden_size,)):
-                bad.append(f"block {i}: gated bias D {None if f.D is None else (f.D.dtype, tuple(f.D.shape))} (expected bf16 [H])")
+                bad.append(
+                    f"block {i}: hidden size {f.hidden_size} is not a multiple of the {f.h.shape[0]} filter groups"
+                )
+            if (
+                n is not None
+                and n >= 128
+                and (f.D is None or f.D.dtype != torch.bfloat16 or tuple(f.D.shape) != (f.hidden_size,))
+            ):
+                bad.append(
+                    f"block {i}: gated bias D "
+                    f"{None if f.D is None else (f.D.dtype, tuple(f.D.shape))} (expected bf16 [H])"
+                )
             if n is not None and n < 128 and f.D is not None:
-                bad.append(f"block {i}: inner FIR of {n} taps carries a bias D (stock adds it un-gated; not wired in the fused step)")
+                bad.append(f"block {i}: a bias D is not supported with an inner filter of length {n}")
         else:
             if f.fir_inner_filter_length is not None:
-                bad.append(f"block {i}: hcl block with an inner FIR length")
+                bad.append(f"block {i}: an HCL block must not set fir_inner_filter_length")
             s = f.state_size
             if s < 1 or s > 32 or (s & (s - 1)):
-                bad.append(f"block {i}: state_size {s} (supported: power of two <= 32)")
+                bad.append(f"block {i}: state_size {s} (expected a power of two up to 32)")
             if f.log_poles.dtype != torch.float32 or tuple(f.log_poles.shape) != (f.hidden_size, s, 1):
-                bad.append(f"block {i}: log_poles {f.log_poles.dtype} {tuple(f.log_poles.shape)} (expected fp32 [H,{s},1])")
+                bad.append(
+                    f"block {i}: log_poles {f.log_poles.dtype} {tuple(f.log_poles.shape)} (expected fp32 [H,{s},1])"
+                )
             if f.residues.dtype != torch.float32 or tuple(f.residues.shape) != (f.hidden_size, s):
                 bad.append(f"block {i}: residues {f.residues.dtype} {tuple(f.residues.shape)} (expected fp32 [H,{s}])")
             if f.D is None or f.D.dtype != torch.bfloat16 or tuple(f.D.shape) != (f.hidden_size,):
                 bad.append(f"block {i}: D {None if f.D is None else (f.D.dtype, tuple(f.D.shape))} (expected bf16 [H])")
     if n_hyena == 0:
-        bad.append("no hyena blocks found")
+        bad.append("no Hyena blocks found")
     return bad
 
 
-# -- optional arm-time comparison with the unpatched stock step functions ------------------------------------
 def selftest_against_stock(ctxs, trials=24, batch=1, seed=0, denormal_trials=4):
-    """Run the fused kernel and the stock `HyenaCascade.sequential_forward` (unpatched class method) on identical random
-    projections/states for every distinct (kind, shape, device) among `ctxs`; return {"ok": bool, "cases": [...]} with, per case,
-    the number of trials and of bitwise mismatches in the output and in each state. Random states include exact zeros and
-    negative zeros. Inputs are shaped like a real decode step (u [B,1,3H] bf16; outer state [B,3H,2]; inner [B,H,N] / [B,H,S]).
-    `denormal_trials` extra trials draw every input at fp32-subnormal scale (1e-39): they are REPORTED separately (`denormal_*` keys) and
-    do not gate `ok` — they probe flush-to-zero behaviour, a regime real activations do not visit; the gating trials use scales 1e-3..30."""
+    """Compare the fused kernel bitwise with upstream's step on random inputs.
+
+    Returns {"ok": bool, "cases": [...]}. Inputs at subnormal scale are counted separately and do
+    not affect `ok`.
+    """
     from vortex.model.cache import HyenaCascadeFIRInferenceParams, HyenaCascadeIIRInferenceParams
     from vortex.model.model import HyenaCascade
+
     seen, cases = set(), []
     g = torch.Generator(device="cpu").manual_seed(seed)
     for ctx in ctxs:
@@ -253,14 +271,14 @@ def selftest_against_stock(ctxs, trials=24, batch=1, seed=0, denormal_trials=4):
                 in0 = (torch.randn(batch, H, ctx.ni, generator=g) * scale).to(torch.bfloat16)
             else:
                 in0 = (torch.randn(batch, H, ctx.ni, generator=g) * scale).to(torch.float32)
-            if t % 4 == 1:                                  # sprinkle exact zeros / negative zeros
+            if t % 4 == 1:
                 ss0[..., 0] = 0.0
                 in0[:, ::3] = -0.0
                 u[..., ::5] = -0.0
-            # decode step 1 sees the prefill's bf16 states (dense view for the outer state); later steps see fp32 contiguous
-            as_prefill = (t % 2 == 0)
+            # FIR states are bf16 at the first decode step and fp32 afterward.
+            as_prefill = t % 2 == 0
             if as_prefill:
-                ss_stock = ss0.to(dev).transpose(1, 2).contiguous().transpose(1, 2)      # [B,3H,2] with time-major strides
+                ss_stock = ss0.to(dev).transpose(1, 2).contiguous().transpose(1, 2)  # [B,3H,2] with time-major strides
                 in_stock = in0.to(dev) if ctx.mode == 0 else in0.to(dev)
             else:
                 ss_stock = ss0.to(dev, torch.float32).contiguous()
@@ -275,11 +293,11 @@ def selftest_against_stock(ctxs, trials=24, batch=1, seed=0, denormal_trials=4):
                 ip.state_dict[f.layer_idx] = in_stock.clone()
             saved_dtype = f.data_dtype
             with torch.inference_mode():
-                y_ref, _ = HyenaCascade.sequential_forward(f, u.clone(), ip)          # the stock step (class method, never patched)
+                # Upstream's class method, which is never patched.
+                y_ref, _ = HyenaCascade.sequential_forward(f, u.clone(), ip)
             f.data_dtype = saved_dtype
             ss_ref = ip.fir_state_dict[f.layer_idx]
             in_ref = ip.fir_inner_state_dict[f.layer_idx] if ctx.mode == 0 else ip.state_dict[f.layer_idx]
-            # fused
             ss_f = ss_stock.to(torch.float32).contiguous().clone()
             in_f = in_stock.to(torch.float32).contiguous().clone()
             ss_o, in_o = torch.empty_like(ss_f), torch.empty_like(in_f)
@@ -291,14 +309,34 @@ def selftest_against_stock(ctxs, trials=24, batch=1, seed=0, denormal_trials=4):
             m_ss = int(not _bit_equal(ss_ref.to(torch.float32), ss_o))
             m_in = int(not _bit_equal(in_ref.to(torch.float32), in_o))
             if denormal:
-                d_out += m_out; d_ss += m_ss; d_in += m_in
+                d_out += m_out
+                d_ss += m_ss
+                d_in += m_in
             else:
-                n_out += m_out; n_ss += m_ss; n_in += m_in
-        cases.append({"kind": ctx.kind, "H": H, "inner": ctx.ni, "groups": ctx.G, "device": str(dev), "trials": trials, "batch": batch,
-                      "mismatch_out": n_out, "mismatch_outer_state": n_ss, "mismatch_inner_state": n_in,
-                      "denormal_trials": denormal_trials, "denormal_mismatch_out": d_out, "denormal_mismatch_outer_state": d_ss,
-                      "denormal_mismatch_inner_state": d_in})
-    ok = all(c["mismatch_out"] == 0 and c["mismatch_outer_state"] == 0 and c["mismatch_inner_state"] == 0 for c in cases)
+                n_out += m_out
+                n_ss += m_ss
+                n_in += m_in
+        cases.append(
+            {
+                "kind": ctx.kind,
+                "H": H,
+                "inner": ctx.ni,
+                "groups": ctx.G,
+                "device": str(dev),
+                "trials": trials,
+                "batch": batch,
+                "mismatch_out": n_out,
+                "mismatch_outer_state": n_ss,
+                "mismatch_inner_state": n_in,
+                "denormal_trials": denormal_trials,
+                "denormal_mismatch_out": d_out,
+                "denormal_mismatch_outer_state": d_ss,
+                "denormal_mismatch_inner_state": d_in,
+            }
+        )
+    ok = all(
+        c["mismatch_out"] == 0 and c["mismatch_outer_state"] == 0 and c["mismatch_inner_state"] == 0 for c in cases
+    )
     return {"ok": ok, "cases": cases}
 
 
@@ -312,27 +350,43 @@ def _bit_equal(a, b):
     return torch.equal(a, b)
 
 
-# -- arm / disarm ------------------------------------------------------------------------------------------------------
 def arm(model, *, strict=False, selftest=True, selftest_trials=24, block_c=32, num_warps=4, warm=True):
-    """Install the fused decode step on every hyena block of a constructed stock model; returns a Handle. REFUSED =
-    HyenaFuseRefused raised with the reasons by name (nothing patched) when a setting is unsupported or the arm-time comparison with
-    the stock step (a keyword; skipped when off) finds a difference. `strict=True` additionally turns the short-prompt FALLBACK event
-    into a raise; `warm` compiles each kernel variant once at arm time when the comparison is off."""
+    """Install the fused decode step on every hyena block and return a Handle.
+
+    Raises HyenaFuseRefused, patching nothing, on unsupported settings or a failed self-test.
+    """
     t0 = time.time()
     core = _core(model)
-    status = {"lever": LEVER, "class": NUMERICS_CLASS, "armed": False, "installed": False, "refused": None, "strict": bool(strict),
-              "blocks": {}, "fused_steps": 0, "fallback_steps": 0, "fallback_layers": [], "selftest": None, "knobs":
-              {"block_c": block_c, "num_warps": num_warps, "selftest": selftest, "selftest_trials": selftest_trials, "warm": warm}}
+    status = {
+        "lever": LEVER,
+        "class": NUMERICS_CLASS,
+        "armed": False,
+        "installed": False,
+        "refused": None,
+        "strict": bool(strict),
+        "blocks": {},
+        "fused_steps": 0,
+        "fallback_steps": 0,
+        "fallback_layers": [],
+        "selftest": None,
+        "knobs": {
+            "block_c": block_c,
+            "num_warps": num_warps,
+            "selftest": selftest,
+            "selftest_trials": selftest_trials,
+            "warm": warm,
+        },
+    }
     if getattr(core, "_hyenafuse_ctx", None):
-        _say("ARMED: already armed on this model (idempotent)")
+        _say("ARMED: already enabled on this model")
         return Handle(model, core._hyenafuse_status)
     reasons = _refusals(core)
     if not reasons:
         try:
             import triton  # noqa: F401
             from .kernel import _hyena_decode_step  # noqa: F401
-        except Exception as e:                    # pragma: no cover - environment
-            reasons.append(f"triton kernel unavailable: {type(e).__name__}: {e}")
+        except Exception as e:  # pragma: no cover
+            reasons.append(f"could not load the Triton kernel: {type(e).__name__}: {e}")
     ctxs = {}
     if not reasons:
         for i, blk in enumerate(core.blocks):
@@ -344,14 +398,20 @@ def arm(model, *, strict=False, selftest=True, selftest_trials=24, block_c=32, n
             rec = selftest_against_stock(list(ctxs.values()), trials=selftest_trials)
             status["selftest"] = rec
             if not rec["ok"]:
-                reasons.append("on-box bitwise self-test against the stock step FAILED: "
-                               + "; ".join(f"{c['kind']}@{c['device']} out {c['mismatch_out']}/{c['trials']} outer {c['mismatch_outer_state']} inner {c['mismatch_inner_state']}"
-                                           for c in rec["cases"] if c["mismatch_out"] or c["mismatch_outer_state"] or c["mismatch_inner_state"]))
+                reasons.append(
+                    "the fused decode step did not match the original in a self-test: "
+                    + "; ".join(
+                        f"{c['kind']}@{c['device']} out {c['mismatch_out']}/{c['trials']} outer "
+                        f"{c['mismatch_outer_state']} inner {c['mismatch_inner_state']}"
+                        for c in rec["cases"]
+                        if c["mismatch_out"] or c["mismatch_outer_state"] or c["mismatch_inner_state"]
+                    )
+                )
         elif warm:
             _warm(ctxs)
     if reasons:
         status["refused"] = "; ".join(reasons)
-        _say(f"REFUSED: {status['refused']}")
+        _say(f"ERROR: Cannot use the fused decode step: {status['refused']}", always=True)
         try:
             model._hyenafuse_status = status
         except Exception:
@@ -359,6 +419,10 @@ def arm(model, *, strict=False, selftest=True, selftest_trials=24, block_c=32, n
         raise HyenaFuseRefused(status["refused"])
     for i, ctx in ctxs.items():
         _patch(core, ctx, status)
+        # Rebuild the context when new weights are loaded, since it holds copies.
+        ctx.filt.register_load_state_dict_post_hook(
+            lambda *_, c=ctx: c.__init__(c.filt, c.kind, c.block_c, c.num_warps)
+        )
         status["blocks"][i] = ctx.kind
     core._hyenafuse_ctx = ctxs
     core._hyenafuse_status = status
@@ -367,9 +431,19 @@ def arm(model, *, strict=False, selftest=True, selftest_trials=24, block_c=32, n
     status["armed"] = True
     kinds = {k: sum(1 for v in status["blocks"].values() if v == k) for k in ("hcs", "hcm", "hcl")}
     ver = status["selftest"]
-    vtxt = ("self-test bitwise vs the stock step on-box (" + ", ".join(f"{c['kind']} {c['trials']} trials" for c in ver["cases"]) + ")") if ver else "self-test SKIPPED (selftest=False)"
-    _say(f"ARMED: fused decode step on {len(ctxs)} hyena blocks (hcs {kinds['hcs']}, hcm {kinds['hcm']}, hcl {kinds['hcl']}); "
-         f"class={NUMERICS_CLASS}; {vtxt}; strict={bool(strict)}; {time.time() - t0:.1f}s")
+    vtxt = (
+        (
+            "self-test matched the original ("
+            + ", ".join(f"{c['kind']} {c['trials']} trials" for c in ver["cases"])
+            + ")"
+        )
+        if ver
+        else "self-test skipped"
+    )
+    _say(
+        f"ARMED: fused decode step on {len(ctxs)} Hyena blocks (hcs {kinds['hcs']}, hcm {kinds['hcm']}, hcl "
+        f"{kinds['hcl']}); class={NUMERICS_CLASS}; {vtxt}; strict={bool(strict)}; {time.time() - t0:.1f}s"
+    )
     return Handle(model, status)
 
 
@@ -377,7 +451,8 @@ install = arm
 
 
 class Handle:
-    """Generation-arm handle: .name, .describe(), .uninstall(), .generate (None: the public Evo2.generate is used)."""
+    """Handle for a patched model. Generation uses the unchanged `Evo2.generate`."""
+
     name = LEVER
     generate = None
 
@@ -388,19 +463,24 @@ class Handle:
     def describe(self):
         st = self.status
         kinds = {k: sum(1 for v in st["blocks"].values() if v == k) for k in ("hcs", "hcm", "hcl")}
-        return {"name": LEVER, "knobs": dict(st["knobs"], strict=st["strict"]), "numerics_class": NUMERICS_CLASS,
-                "what": (f"one Triton launch per hyena block per decode step (outer FIR + inner FIR/IIR + gating + state update) "
-                         f"replacing vtx HyenaCascade.sequential_forward on {len(st['blocks'])} blocks (hcs {kinds['hcs']}, hcm {kinds['hcm']}, "
-                         f"hcl {kinds['hcl']}); prefill, attention, norms, projections, MLP untouched"),
-                "selftested_on_box": bool(st["selftest"] and st["selftest"]["ok"]),
-                "census": {k: st[k] for k in ("armed", "installed", "fused_steps", "fallback_steps", "fallback_layers")}}
+        return {
+            "name": LEVER,
+            "knobs": dict(st["knobs"], strict=st["strict"]),
+            "numerics_class": NUMERICS_CLASS,
+            "what": (
+                "Runs each Hyena block's decode step as one Triton kernel, replacing HyenaCascade.sequential_forward "
+                f"on {len(st['blocks'])} blocks (hcs {kinds['hcs']}, hcm {kinds['hcm']}, hcl {kinds['hcl']})."
+            ),
+            "selftested_on_box": bool(st["selftest"] and st["selftest"]["ok"]),
+            "census": {k: st[k] for k in ("armed", "installed", "fused_steps", "fallback_steps", "fallback_layers")},
+        }
 
     def uninstall(self):
         disarm(self.model)
 
 
 def _warm(ctxs):
-    """Compile every kernel variant once on dummy tensors (keeps the JIT out of the first generation's timing)."""
+    """Compile each kernel variant once on dummy tensors."""
     seen = set()
     for ctx in ctxs.values():
         key = (ctx.mode, ctx.ni, ctx.L, ctx.gated_bias, str(ctx.device))
@@ -418,11 +498,15 @@ def _warm(ctxs):
 
 def _patch(core, ctx, status):
     from vortex.model.model import HyenaCascade
+    from evo2_opt.kit.guard import in_checked_call
+
     f = ctx.filt
     li = f.layer_idx
     stock_step = HyenaCascade.sequential_forward
 
     def fused_sequential_forward(u, inference_params, _f=f, _ctx=ctx, _st=status):
+        if not in_checked_call(core):  # Callers may keep or share the state tensors, which the fused step overwrites.
+            return type(_f).sequential_forward(_f, u, inference_params)
         if _f.data_dtype is None:
             _f.data_dtype = u.dtype
         u2 = u[:, -1] if len(u.shape) > 2 else u
@@ -430,40 +514,47 @@ def _patch(core, ctx, status):
         inner_dict = inference_params.fir_inner_state_dict if _ctx.mode == 0 else inference_params.state_dict
         inner = inner_dict[_f.layer_idx]
         if ss is not _ctx.ss or inner is not _ctx.si:
-            # a new generation (prefill replaced the entries) or a stock-grown state: adopt when full-length
+            # After a short prompt, fall back to upstream's step until the states reach full length.
             if ss.shape[-1] != 2 or inner.shape[-1] != _ctx.ni:
                 if _st["strict"]:
-                    raise HyenaFuseRefused(f"block {_f.layer_idx}: state shorter than the filter (prompt shorter than "
-                                           f"{_ctx.ni + 1} tokens): outer {tuple(ss.shape)} inner {tuple(inner.shape)}")
+                    raise HyenaFuseRefused(
+                        f"block {_f.layer_idx}: the state is shorter than the filter (the prompt has fewer than "
+                        f"{_ctx.ni + 1} tokens): outer {tuple(ss.shape)} inner {tuple(inner.shape)}"
+                    )
                 if _f.layer_idx not in _st["fallback_layers"]:
                     _st["fallback_layers"].append(_f.layer_idx)
-                    _say(f"FALLBACK: block {_f.layer_idx} state shorter than its filter (outer {tuple(ss.shape)}, inner "
-                         f"{tuple(inner.shape)}; prompt shorter than {_ctx.ni + 1} tokens) -> stock step until the state is full (counted)")
+                    _say(
+                        f"FALLBACK: block {_f.layer_idx} uses the original decode step for the first tokens, "
+                        f"because the prompt has fewer than {_ctx.ni + 1} tokens.",
+                        always=True,
+                    )
                 _st["fallback_steps"] += 1
                 return stock_step(_f, u, inference_params)
-            _ctx.ss = ss.to(torch.float32).contiguous()             # bf16 prefill states -> fp32 copies (exact); fp32 ones adopted as-is
+            _ctx.ss = ss.to(torch.float32).contiguous()  # Copy bf16 prefill states to fp32, which is exact.
             _ctx.si = inner.to(torch.float32).contiguous()
             _ctx.ss_alt, _ctx.si_alt = torch.empty_like(_ctx.ss), torch.empty_like(_ctx.si)
             if not _st["installed"]:
                 _st["installed"] = True
-                _say(f"INSTALLED: first fused decode step (block {_f.layer_idx}, batch {u2.shape[0]}, device {u2.device}); "
-                     f"states adopted as fp32 ping-pong buffers")
+                _say(
+                    f"INSTALLED: first fused decode step (block {_f.layer_idx}, batch "
+                    f"{u2.shape[0]}, device {u2.device})"
+                )
         y = torch.empty(u2.shape[0], _ctx.H, dtype=torch.bfloat16, device=u2.device)
         _ctx.launch(u2, _ctx.ss, _ctx.ss_alt, _ctx.si, _ctx.si_alt, y)
         _ctx.ss, _ctx.ss_alt = _ctx.ss_alt, _ctx.ss
         _ctx.si, _ctx.si_alt = _ctx.si_alt, _ctx.si
-        inference_params.fir_state_dict[_f.layer_idx] = _ctx.ss             # the dicts always hold the current (just written) states
+        inference_params.fir_state_dict[_f.layer_idx] = _ctx.ss
         inner_dict[_f.layer_idx] = _ctx.si
         _st["fused_steps"] += 1
         y = y.to(dtype=_f.data_dtype)
         return y[:, None], inference_params
 
-    f.sequential_forward = fused_sequential_forward          # instance attribute shadows the class method; class untouched
+    f.sequential_forward = fused_sequential_forward  # The instance attribute shadows the class method.
     status["blocks"][li] = ctx.kind
 
 
 def disarm(model):
-    """Remove the fused step from every block (the class method shows through again); returns the final status census."""
+    """Restore upstream's step on every block and return the final status."""
     core = _core(model)
     ctxs = getattr(core, "_hyenafuse_ctx", None) or {}
     for ctx in ctxs.values():
@@ -472,8 +563,10 @@ def disarm(model):
     status = getattr(core, "_hyenafuse_status", {"armed": False})
     core._hyenafuse_ctx = None
     status["armed"] = False
-    _say(f"DISARMED: stock decode step restored on {len(ctxs)} blocks; fused_steps={status.get('fused_steps')} "
-         f"fallback_steps={status.get('fallback_steps')}")
+    _say(
+        f"DISARMED: restored the original decode step on {len(ctxs)} blocks; fused_steps={status.get('fused_steps')} "
+        f"fallback_steps={status.get('fallback_steps')}"
+    )
     return status
 
 

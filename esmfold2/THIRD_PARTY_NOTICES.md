@@ -1,10 +1,12 @@
 # Third-party notices — `esmfold2/`
 
-This kit adapts, restates or wraps code of the third-party components below; the files concerned are listed per component.
+This kit adapts, restates or wraps code of the third-party components below.
 The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file concerns the third-party portions only.
 Licence texts that must travel with the adaptations are reproduced verbatim under `third_party_licenses/`; the vendored upstream sources under
 `stock/` are unmodified and keep their own licence files. Per-directory notices with further detail stay beside the code:
-`opt/forward/fast_inference/NOTICE`, `opt/forward/EF2_XL_ADDON_v1/NOTICE`, `opt/forward/fast_inference/tests/SOURCES.md`.
+`opt/forward/fast_inference/NOTICE`, `opt/forward/large_inputs/NOTICE`, `opt/forward/fast_inference/tests/SOURCES.md`.
+
+`opt/esmfold2_opt/rowchunk/` began as a contribution from Kilian Fatras of Biohub.
 
 ## `transformers`, Biohub fork (the ESMFold2 modeling code and its Triton kernels)
 
@@ -23,20 +25,22 @@ Licence texts that must travel with the adaptations are reproduced verbatim unde
 - Copyright line, exactly as printed in the upstream `LICENSE`: `Copyright 2018- The Hugging Face team. All rights reserved.`. The fork's ESMFold2
   and ESMC source files that carry a header print `Copyright 2026 Biohub. All rights reserved.` / `Licensed under the Apache License, Version 2.0`;
   `models/esmfold2/modeling_esmfold2.py` and the seven kernel modules under `models/esmfold2/kernels/` (all but `kernels/__init__.py`) print no
-  copyright line of their own. The eight files under `models/esmfold2/distributed/` carry `SPDX-License-Identifier: MIT` with
-  `SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.` and the MIT permission notice in full;
-  the kit does not adapt them. The other model directories of the snapshot keep their own authors' Apache-2.0 (in a few files BSD- or
+  copyright line of their own. The ten files under `models/esmfold2/distributed/` carry `SPDX-License-Identifier: MIT` with
+  `SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.`, and eight have the MIT permission notice in full.
+  The other model directories of the snapshot keep their own authors' Apache-2.0 (in a few files BSD- or
   MIT-style) headers, unchanged.
 - Licence text in this tree: `third_party_licenses/transformers_fork.Apache-2.0.txt`, a byte-identical copy of the upstream `LICENSE` at that
   commit (the same text is `stock/src/transformers/LICENSE`).
 
 | Kit file | Relation to the upstream code |
 |---|---|
-| `opt/forward/fast_inference/driver/ef2_w4.py` | modified copies of the Triton kernels of `src/transformers/models/esmfold2/kernels/` `fused_lnlin_swiglu.py`, `fused_dual_gemm.py`, `fused_ln_residual.py`, `trimul_with_residual.py` (inference-only variants, padded-layout addressing, row-block restructuring, tile tables; the modifications are marked in the file) |
-| `opt/forward/fast_inference/driver/` `ef2_opt.py`, `ef2_pair_v2.py`, `ef2_transition_cute.py`, `ef2_xte.py`, `ef2_hoist.py`, `ef2_atom.py`, `ef2_dit.py`, `ef2_mk_sampler.py`, `ef2_msa.py`, `ef2_msa_v2.py`, `ef2_conf.py` | re-issue functions of `src/transformers/models/esmfold2/modeling_esmfold2.py` and `modeling_esmfold2_common.py` statement by statement with a kernel call, a cache or a hoisted constant substituted (the recycle loop, the MSA-encoder block, the pair transition, the triangle-multiplication block, the atom encoder / decoder, the diffusion sampler and transformer, the confidence head); the function list is `LEVER_SOURCES` in `opt/forward/fast_inference/driver/ef2_srcguard.py`, which refuses these modules by name when the installed upstream source differs from the pin |
-| `opt/esmfold2_opt/` `rowpair.py`, `rowpair_heads.py`, `rowpair_msa.py`, `atom_swa.py`, `rowchunk/confrows.py`, `rowchunk/zbf16rows.py` | re-issue the same modeling code per row block of the pair representation for the multi-GPU route (`--n_gpu`); the copied statement ranges are cited in each module's docstrings |
-| `opt/forward/EF2_XL_ADDON_v1/ef2_xl.py` | re-issues statement sequences of the model's forward for run-time memory patching; no upstream file is redistributed or modified on disk (see the `NOTICE` beside it) |
-| `opt/forward/fast_inference/upstream/U1…U6_*.diff` | proposed patches against the fork at that commit; not applied by the kit |
+| `opt/forward/fast_inference/driver/ef2_w4.py` | modified copies of some of the Triton kernels of `src/transformers/models/esmfold2/kernels/` `fused_lnlin_swiglu.py`, `fused_dual_gemm.py`, `fused_ln_residual.py`, `trimul_with_residual.py` (inference-only variants, row-block restructuring, tile tables; the modifications are marked in the file) |
+| `opt/forward/fast_inference/driver/` `ef2_opt.py`, `ef2_pair_v2.py`, `ef2_transition_cute.py`, `ef2_xte.py`, `ef2_hoist.py`, `ef2_atom.py`, `ef2_dit.py`, `ef2_mk_sampler.py`, `ef2_msa.py`, `ef2_msa_v2.py`, `ef2_conf.py` | re-issue functions of `src/transformers/models/esmfold2/modeling_esmfold2.py` and `modeling_esmfold2_common.py` statement by statement with a kernel call, a cache or a hoisted constant substituted (the recycle loop, the MSA-encoder block, the pair transition, the triangle-multiplication block, the atom encoder / decoder, the diffusion sampler and transformer, the confidence head); `LEVER_SOURCES` in `opt/forward/fast_inference/driver/ef2_srcguard.py` lists most of the functions and refuses their levers by name when the installed upstream source differs from the pin |
+| `opt/esmfold2_opt/` `rowpair.py`, `rowpair_heads.py`, `rowpair_msa.py`, `atom_swa.py`, `rowchunk/confrows.py`, `rowchunk/zbf16rows.py` | re-issue the same modeling code per row block of the pair representation for the multi-GPU route (`--n_gpu`); the modules' comments cite upstream lines |
+| `opt/esmfold2_opt/tests/` `test_atom_swa.py`, `test_rowpair_heads.py` | the first copies the dense attention statements of `modeling_esmfold2_common.py` as its reference, and the second quotes two lines of the modeling code |
+| `opt/esmfold2_opt/modified_residues.py` | wraps `maybe_apply_msa_column_masking` (`modeling_esmfold2.py`) at run time |
+| `opt/forward/large_inputs/ef2_xl.py` | re-issues statement sequences of the model's forward for run-time memory patching; no upstream file is modified on disk (see the `NOTICE` beside it) |
+| `opt/forward/fast_inference/upstream/U1…U5_*.diff` | proposed patches against the fork at that commit; not applied by the kit |
 
 ## `esm` 3.3.0 (Biohub; model classes, input preparation)
 
@@ -47,7 +51,7 @@ Licence texts that must travel with the adaptations are reproduced verbatim unde
   "EvolutionaryScale Team"), the code base the Biohub repository continues.
 - Licence: MIT License (the licence file inside the archive is `esm-26b0bc2b/LICENSE.md`)
 - Copyright line, exactly as printed in the upstream `LICENSE.md`: `Copyright 2026 Chan Zuckerberg Biohub, Inc.`. The package's source files print
-  no per-file copyright line except two, which carry Apache-2.0 headers of other holders and are not adapted by the kit:
+  no per-file copyright line except two, which carry Apache-2.0 headers of other holders:
   `esm/layers/rotary.py` (`Copyright 2022 EleutherAI and the HuggingFace Inc. team. All rights reserved.`) and `esm/utils/residue_constants.py`
   (`Copyright 2025 EvolutionaryScale` / `Copyright 2021 AlQuraishi Laboratory` / `Copyright 2021 DeepMind Technologies Limited`). Upstream's
   `THIRD_PARTY_NOTICE.md` lists the libraries the package depends on with their licences; the data files the archive carries are listed under
@@ -58,6 +62,9 @@ Licence texts that must travel with the adaptations are reproduced verbatim unde
 | Kit file | Relation to the upstream code |
 |---|---|
 | `opt/forward/fast_inference/driver/ef2_feats.py` | vectorised re-implementation of `esm/models/esmfold2/paired_msa.py` `msa_to_res_type_and_deletions` and `construct_paired_msa` (byte-identical outputs), guarded by `ef2_srcguard.py` like the modules above |
+| `opt/forward/fast_inference/upstream/U6_msa_features_vectorised.diff` | a proposed patch against `esm/models/esmfold2/paired_msa.py`; not applied by the kit |
+| `opt/esmfold2_opt/nan_atom.py` | wraps `_get_ccd_mol_with_significant_h` (`esm/models/esmfold2/conformers.py`) at run time |
+| `opt/esmfold2_opt/stray_hydrogens.py` | wraps `build_chains_from_input` (`esm/models/esmfold2/prepare_input.py`) at run time |
 
 ## PyTorch 2.13.0 (one initialiser routine)
 
@@ -71,7 +78,7 @@ Licence texts that must travel with the adaptations are reproduced verbatim unde
 | Kit file | Relation to the upstream code |
 |---|---|
 | `opt/esmfold2_opt/rowchunk/tn_shim.py` | `_no_grad_trunc_normal_` restates, modified, the rejection-sampling branch (acceptance mass above 0.3) of `torch/nn/init.py` `_no_grad_trunc_normal_`: the same signature, `norm_cdf` helper, bound casts and resampling loop, with the resample written in place; the low-acceptance branch and the range warning are omitted (the function raises instead). It is installed over `torch.nn.init._no_grad_trunc_normal_` only on a torch whose own routine is the inverse-CDF form |
-| `opt/forward/EF2_XL_ADDON_v1/ef2_xl.py` | `_trunc_normal_lean_` (lever x8) restates the same branch with the out-of-range test and the `torch.where` selection issued per column block; the RNG calls are the upstream ones, at full size |
+| `opt/forward/large_inputs/ef2_xl.py` | `_trunc_normal_lean_` (lever x8) restates the same branch with the out-of-range test and the `torch.where` selection issued per column block; the RNG calls are the upstream ones, at full size |
 
 ## Protenix (through the shared core)
 
@@ -79,13 +86,13 @@ Licence texts that must travel with the adaptations are reproduced verbatim unde
   `Copyright 2024 ByteDance and/or its affiliates.` (the shared core's kernel notices print it as `Copyright 2024 ByteDance and/or its affiliates`)
 - The kit drives the shared core's `fpf_trimul_v4`, `fpf_transition` and `fpf_glue_v2` Triton kernels (`../common/opt_core/opt_core/kernels/`),
   portions of which restate the arithmetic of Protenix's pair-stack modules; `opt/forward/fast_inference/driver/ef2_w4.py`
-  `_transition_fused_kernel` adapts the structure of the latter two. No Protenix source file is included in this directory. Notices and licence
+  `_transition_fused_kernel` adapts the structure of the latter two. Notices and licence
   text: `../common/opt_core/opt_core/kernels/fpf_trimul_v4/NOTICE`, `fpf_transition/NOTICE`, `fpf_glue_v2/NOTICE`,
   `../common/opt_core/opt_core/kernels/fpf_flashpairformer.PROTENIX_LICENSE`.
 
 ## Data and binaries
 
-- `opt/forward/fast_inference/tests/w4_public_slice.json`: three prediction inputs made of the amino-acid sequences of the two protein chains of
+- `inputs/barnase_barstar.json` and `opt/forward/fast_inference/tests/example_inputs.json`: prediction inputs made of the amino-acid sequences of the two protein chains of
   PDB entry 1BRS (barnase / barstar) from the RCSB PDB — the 89-residue barstar chain and the 110-residue barnase chain as 1:1, 3:4 and 4:4
   copies; sequences only, no coordinates and no MSA (every `msa` field is `null`). PDB archive data are available under CC0 1.0 (wwPDB).
   Entry-level detail: `opt/forward/fast_inference/tests/SOURCES.md`.

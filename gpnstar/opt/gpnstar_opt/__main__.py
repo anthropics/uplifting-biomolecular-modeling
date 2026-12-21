@@ -1,6 +1,9 @@
-"""python -m gpnstar_opt check — the dry run: resolve the kit on this machine (CUDA device, the gpn pin, transformers' pin, the primary
-checkpoint's digests when it is staged), print the one line (``[gpnstar-opt] DRY-RUN ... would_refuse=none`` and exit 0, or
-``... would_refuse=<reason>`` and exit 3), apply nothing. Console script ``gpnstar-opt``."""
+"""Check whether the kit can be enabled on this machine, without applying it.
+
+Usage:
+    python -m gpnstar_opt check
+"""
+
 from __future__ import annotations
 
 import sys
@@ -19,11 +22,13 @@ def main(argv=None) -> int:
         print(f"[{TAG}] unknown arguments {argv!r}\n{USAGE}", file=sys.stderr)
         return EXIT_USAGE
     from . import ActivationError, check
+
     try:
         rep = check()
     except ActivationError:
         return EXIT_NOT_ACTIVE
-    return EXIT_OK if rep.get("would_refuse") is None else EXIT_NOT_ACTIVE     # a dry run that would refuse exits 3, as the activation it stands for would
+    # Exit nonzero if enabling the kit would fail.
+    return EXIT_OK if rep.get("would_refuse") is None else EXIT_NOT_ACTIVE
 
 
 if __name__ == "__main__":

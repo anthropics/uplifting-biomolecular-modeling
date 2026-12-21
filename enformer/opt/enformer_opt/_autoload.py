@@ -1,12 +1,11 @@
-"""The environment route: ``ENFORMER_OPT=exact`` in front of any program. The package's .pth (site-packages, written by ``pip install -e``)
-imports this module at interpreter start; with the switch set to ``exact`` a meta-path finder waits for the first import of ``enformer_pytorch``
-and enables the kit right after that import completes — so the user's own script, unchanged, gets the levers. ``off`` / unset: nothing is
-installed. Any other value is refused at start (``[enformer-opt] NOT ACTIVE ... reason=unknown ENFORMER_OPT value``, exit 3): a set switch
-never runs stock silently. When the kit cannot engage (``enable()`` refuses by name) the process exits 3 after the NOT ACTIVE line."""
+"""With ENFORMER_OPT=exact, enable the kit at the first eval-mode forward on a GPU."""
+
 from __future__ import annotations
 
 import os
 import sys
+
+from . import _runtime
 
 ENV = "ENFORMER_OPT"
 TRIGGER = "enformer_pytorch"
@@ -19,12 +18,23 @@ def _exit3():
             stream.flush()
         except Exception:
             pass
-    os._exit(3)                        # not SystemExit: inside a .pth / an import hook at interpreter start a SystemExit is fatal with rc 1
+    os._exit(3)  # An uncaught SystemExit at interpreter startup would exit with code 1.
+
+
+def _activate():
+    try:
+        _runtime.enable(strict=True, trigger="ENFORMER_OPT")
+    except _runtime.ActivationError:
+        if _runtime.carry_on():
+            return
+        import multiprocessing
+
+        if multiprocessing.parent_process():
+            raise  # Raise instead of exiting, since a pool hangs when a worker exits.
+        _exit3()
 
 
 class Finder:
-    """Duck-typed meta-path finder: lets the real finder load ``enformer_pytorch``, then enables the kit once."""
-
     def __init__(self):
         self.armed = True
 
@@ -32,7 +42,7 @@ class Finder:
         if not self.armed or fullname != TRIGGER:
             return None
         rt = sys.modules.get("enformer_opt._runtime")
-        if rt is not None and getattr(rt, "_ENABLING", False):        # an explicit enable() is importing the trigger itself: it is the one activation
+        if rt is not None and getattr(rt, "_ENABLING", False):  # An explicit enable() is already activating the kit.
             disarm()
             return None
         spec = None
@@ -47,17 +57,15 @@ class Finder:
                 break
         if spec is None or spec.loader is None:
             return None
-        self.armed = False
+        # Keep the hook installed until the module executes, since a caller may only be checking
+        # that the package exists.
         orig = spec.loader.exec_module
 
         def exec_module(module, _orig=orig):
-            _orig(module)                                          # upstream's own body first, then the kit
+            _orig(module)
             disarm()
-            import enformer_opt
-            try:
-                enformer_opt.enable(strict=True, trigger="ENFORMER_OPT")
-            except enformer_opt.ActivationError:
-                _exit3()                                           # the NOT ACTIVE line has been printed; stock never runs under a set switch
+            _runtime.defer(_activate)
+
         spec.loader.exec_module = exec_module
         return spec
 
@@ -70,13 +78,15 @@ def disarm():
 
 
 def install(environ=None):
-    """Arm the finder for ENFORMER_OPT=exact (idempotent); None when the switch is unset or off."""
     environ = os.environ if environ is None else environ
     value = (environ.get(ENV) or "").strip().lower()
     if not value or value == "off":
         return None
     if value not in VALUES:
-        sys.stderr.write(f"[enformer-opt] NOT ACTIVE mode={value} reason=unknown {ENV} value {value!r} (expected exact, or off / unset)\n")
+        sys.stderr.write(
+            f"[enformer-opt] NOT ACTIVE mode={value} reason=unknown {ENV} value {value!r} (use exact or "
+            "off, or leave it unset)\n"
+        )
         _exit3()
     for f in sys.meta_path:
         if isinstance(f, Finder):

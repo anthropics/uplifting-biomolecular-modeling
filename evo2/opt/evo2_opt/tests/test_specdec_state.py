@@ -1,5 +1,5 @@
-"""gen/specdec/core.py StateStack on a fake two-device-free recurrent model: snapshot / per-layer record / commit restore the slots' values in
-place (the tensors stay the same objects), flattened or not; the multi-token hook steps a fake cascade once per position."""
+"""Test that the speculative decoding StateStack restores recurrent state in place."""
+
 import unittest
 
 try:
@@ -32,7 +32,6 @@ class _Block:
 
 
 class _SH:
-    """blocks 0 (hcs: fir + inner fir), 1 (mha), 2 (hcl: fir + iir state)."""
     def __init__(self):
         self.blocks = [_Block(0, 7), _Block(1, None), _Block(2, None)]
 
@@ -42,15 +41,22 @@ class _SH:
 
 def _ipd():
     ipd = {"hcs": _Params(True), "hcm": _Params(True), "hcl": _Params(False), "mha": _Params(False)}
-    ipd["hcs"].fir_state_dict[0] = torch.zeros(1, 6, 2); ipd["hcs"].fir_inner_state_dict[0] = torch.zeros(1, 2, 6)
-    ipd["hcl"].fir_state_dict[2] = torch.zeros(1, 6, 2); ipd["hcl"].state_dict[2] = torch.zeros(1, 2, 4)
+    ipd["hcs"].fir_state_dict[0] = torch.zeros(1, 6, 2)
+    ipd["hcs"].fir_inner_state_dict[0] = torch.zeros(1, 2, 6)
+    ipd["hcl"].fir_state_dict[2] = torch.zeros(1, 6, 2)
+    ipd["hcl"].state_dict[2] = torch.zeros(1, 2, 4)
     return ipd
 
 
 @unittest.skipIf(torch is None, "torch is not installed in this interpreter")
 class TestStateStack(unittest.TestCase):
     def _slots(self, ipd):
-        return [ipd["hcs"].fir_state_dict[0], ipd["hcs"].fir_inner_state_dict[0], ipd["hcl"].fir_state_dict[2], ipd["hcl"].state_dict[2]]
+        return [
+            ipd["hcs"].fir_state_dict[0],
+            ipd["hcs"].fir_inner_state_dict[0],
+            ipd["hcl"].fir_state_dict[2],
+            ipd["hcl"].state_dict[2],
+        ]
 
     def _run(self, flatten):
         sh, ipd = _SH(), _ipd()
@@ -60,12 +66,13 @@ class TestStateStack(unittest.TestCase):
             st.flatten()
             self.assertEqual(st.events["flatten"], 1)
         live = self._slots(ipd)
-        st.snapshot(0)                                        # entry 0 = all zeros
+        st.snapshot(0)
         with st.record():
-            for e in (1, 2, 3):                               # position e-1 consumed: layer slots hold the value e
+            for e in (1, 2, 3):
                 for t in live:
                     t.fill_(float(e))
-                st.record_layer(0, e); st.record_layer(2, e)
+                st.record_layer(0, e)
+                st.record_layer(2, e)
         ids = [id(t) for t in self._slots(ipd)]
         st.commit(2)
         self.assertTrue(all(bool((t == 2.0).all()) for t in self._slots(ipd)))
@@ -73,7 +80,8 @@ class TestStateStack(unittest.TestCase):
         self.assertTrue(all(bool((t == 0.0).all()) for t in self._slots(ipd)))
         st.commit(3)
         self.assertTrue(all(bool((t == 3.0).all()) for t in self._slots(ipd)))
-        self.assertEqual(ids, [id(t) for t in self._slots(ipd)])            # copied INTO the live tensors, never rebound
+        # Commit restores state in place, without replacing tensors.
+        self.assertEqual(ids, [id(t) for t in self._slots(ipd)])
         self.assertEqual(st.events["rebind_restore"], 0)
         self.assertGreater(st.nbytes(), 0)
 
@@ -94,13 +102,16 @@ class TestStateStack(unittest.TestCase):
         seen = []
 
         def stock_forward(u, inference_params=None, padding_mask=None):
-            seen.append(u.shape[1]); return u * 2, inference_params
+            seen.append(u.shape[1])
+            return u * 2, inference_params
+
         fwd = C._make_filter_forward(stock_forward, filt, sh)
         u = torch.arange(2 * 5 * 3, dtype=torch.float32).view(2, 5, 3)
-        y, _ = fwd(u, ipd["hcs"], None)                      # cached (layer 0 has a fir state) and 5 positions: five single-position stock calls
+        y, _ = fwd(u, ipd["hcs"], None)
         self.assertEqual(seen, [1, 1, 1, 1, 1])
         self.assertTrue(torch.equal(y, u * 2))
-        seen.clear(); fwd(u, None, None)                      # no inference params: the stock call as is
+        seen.clear()
+        fwd(u, None, None)
         self.assertEqual(seen, [5])
 
 

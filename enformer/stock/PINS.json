@@ -49,25 +49,24 @@
     "pyyaml": "",
     "torchmetrics": ""
    },
-   "note": "no tag at this commit (upstream's last tag is 0.8.11); the commit is the pin: the repository at it holds the sdist's 11 source files byte for byte (PKG-INFO is the build's), and the wheel's package files equal the sdist's, so any of PyPI (wheel), stock/<wheel> or stock/<sdist> installs the same bytes; check_pins.py checks the installed files against `files`. pyproject.toml:34 pins transformers[torch]==4.56.2 (Enformer subclasses transformers.PreTrainedModel)."
+   "note": "the commit is the pin: the repository at it holds the sdist's 11 source files byte for byte (PKG-INFO is the build's), and the wheel's package files equal the sdist's"
   }
  },
  "python": "3.11.12",
  "pinned_stack": {
   "id": "kit",
-  "tested_on": "the stock stack (debian_slim, python 3.11.12, enformer-pytorch 0.8.12, torch 2.13.0+cu130, CUDA 13.0, cuDNN 92000: stacks.stock) plus nvidia-cudnn-frontend 1.27.0 (stacks.kit), on H100 SXM — documentation only: nothing compares this line; the gates read this block's version keys and stacks.<id>.packages",
+  "tested_on": "H100 SXM",
   "python": "3.11.12",
   "torch": "2.13.0+cu130",
   "triton": "3.7.1",
   "cuda": "13.0",
   "cudnn": 92000,
-  "freeze": "stacks.kit.packages (this file; check_pins.py --freeze kit prints it as requirement lines)",
-  "note": "the stock image plus one package, nvidia-cudnn-frontend==1.27.0 (the kit's conv-tower route imports it); the stock's declared stack is stacks.stock. The runtime key the kit pins: torch 2.13.0+cu130 / cuda 13.0 / cudnn 92000."
+  "freeze": "stacks.kit.packages (this file; check_pins.py --freeze kit prints it as requirement lines)"
  },
  "stacks": {
   "stock": {
    "id": "stock",
-   "label": "the stock image: debian_slim py3.11 + enformer-pytorch==0.8.12 (torch 2.13.0+cu130 and its runtime wheels by dependency)",
+   "label": "the stock image: Debian 12 py3.11 + enformer-pytorch==0.8.12 (torch 2.13.0+cu130 and its runtime wheels by dependency)",
    "python": "3.11.12",
    "torch": "2.13.0+cu130",
    "torch_dist": "2.13.0",
@@ -82,7 +81,7 @@
    "nvcc": null,
    "packages": {
     "accelerate": "1.14.0",
-    "certifi": "2026.7.22",
+    "certifi": "2026.10.18",
     "charset-normalizer": "3.5.1",
     "cuda-bindings": "13.3.1",
     "cuda-pathfinder": "1.7.0",
@@ -103,7 +102,7 @@
     "mpmath": "1.3.0",
     "networkx": "3.6.1",
     "numpy": "2.4.6",
-    "nvidia-cublas": "13.1.1.3",
+    "nvidia-cublas": "13.1.2.11",
     "nvidia-cuda-cupti": "13.0.85",
     "nvidia-cuda-nvrtc": "13.0.88",
     "nvidia-cuda-runtime": "13.0.96",
@@ -120,8 +119,8 @@
     "nvidia-nvtx": "13.0.85",
     "packaging": "26.2",
     "pandas": "3.0.5",
-    "polars": "1.44.0",
-    "polars-runtime-32": "1.44.0",
+    "polars": "1.44.2",
+    "polars-runtime-32": "1.44.2",
     "psutil": "7.2.2",
     "pyarrow": "25.0.1",
     "pyfaidx": "0.9.0.4",
@@ -145,8 +144,7 @@
     "vector-quantize-pytorch": "1.31.1",
     "zstandard": "0.25.0"
    },
-   "pinned": false,
-   "role": "the stock's declared stack"
+   "pinned": false
   },
   "kit": {
    "id": "kit",
@@ -165,7 +163,7 @@
    "nvcc": null,
    "packages": {
     "accelerate": "1.14.0",
-    "certifi": "2026.7.22",
+    "certifi": "2026.10.18",
     "charset-normalizer": "3.5.1",
     "cuda-bindings": "13.3.1",
     "cuda-pathfinder": "1.7.0",
@@ -186,7 +184,7 @@
     "mpmath": "1.3.0",
     "networkx": "3.6.1",
     "numpy": "2.4.6",
-    "nvidia-cublas": "13.1.1.3",
+    "nvidia-cublas": "13.1.2.11",
     "nvidia-cuda-cupti": "13.0.85",
     "nvidia-cuda-nvrtc": "13.0.88",
     "nvidia-cuda-runtime": "13.0.96",
@@ -204,8 +202,8 @@
     "nvidia-nvtx": "13.0.85",
     "packaging": "26.2",
     "pandas": "3.0.5",
-    "polars": "1.44.0",
-    "polars-runtime-32": "1.44.0",
+    "polars": "1.44.2",
+    "polars-runtime-32": "1.44.2",
     "psutil": "7.2.2",
     "pyarrow": "25.0.1",
     "pyfaidx": "0.9.0.4",
@@ -230,33 +228,14 @@
     "zstandard": "0.25.0"
    },
    "pinned": true,
-   "role": "the pinned stack (the kit's)",
    "added_over_stock": {
     "nvidia-cudnn-frontend": {
      "version": "1.27.0",
      "wheel": "nvidia_cudnn_frontend-1.27.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
-     "sha256": "5cf124a0fbce9c49417122ba6de903858c766e3d8690d8809372d40a0a6c9256",
-     "source": "the PyPI wheel of that name and sha256: environment/requirements.lock names its PyPI URL with the digest, so pip checks the bytes (pip freeze shows the URL reference)"
+     "sha256": "5cf124a0fbce9c49417122ba6de903858c766e3d8690d8809372d40a0a6c9256"
     }
    }
-  },
-  "diff": {
-   "stock_to_kit": {
-    "added": {
-     "nvidia-cudnn-frontend": "1.27.0"
-    },
-    "removed": {},
-    "changed": {}
-   },
-   "identical": [
-    "python",
-    "torch (version, cuda, cudnn, git_version)",
-    "every other distribution and version of the freeze",
-    "os_release"
-   ],
-   "note": "package by package: the same pip freeze on both images but for the one addition"
-  },
-  "key_rule": "<cc>|<triton major.minor>, e.g. 9.0|3.7 on H100/H200 and 10.0|3.7 on B200"
+  }
  },
  "pins": {
   "torch": "2.13.0",
@@ -268,14 +247,14 @@
   "safetensors": "0.8.0",
   "tokenizers": "0.22.2",
   "accelerate": "1.14.0",
-  "polars": "1.44.0",
+  "polars": "1.44.2",
   "pyfaidx": "0.9.0.4",
   "torchmetrics": "1.9.0",
   "discrete-key-value-bottleneck-pytorch": "0.1.1",
   "PyYAML": "6.0.3",
   "pandas": "3.0.5",
   "nvidia-cudnn-cu13": "9.20.0.48",
-  "nvidia-cublas": "13.1.1.3",
+  "nvidia-cublas": "13.1.2.11",
   "nvidia-nccl-cu13": "2.29.7",
   "cuda-toolkit": "13.0.3.0"
  },
@@ -295,17 +274,10 @@
    "wheel": "transformers-4.56.2-py3-none-any.whl",
    "wheel_sha256": "79c03d0e85b26cb573c109ff9eafa96f3c8d4febfd8a0774e8bba32702dd6dde",
    "wheel_size_bytes": 11608055,
-   "carried": false,
-   "traces": {
-    "from_pretrained": "transformers/modeling_utils.py:4503",
-    "revision_kwarg": "transformers/modeling_utils.py:4513 (revision: str = 'main')",
-    "model.eval()": "transformers/modeling_utils.py:5200",
-    "dtype_default": "transformers/modeling_utils.py:1397-1402 (no dtype passed -> torch.get_default_dtype(), float32)"
-   }
+   "carried": false
   },
   "nvidia-cudnn-frontend": {
-   "version": "1.27.0",
-   "role": "kit stack only (stacks.kit.added_over_stock); not imported by the stock forward"
+   "version": "1.27.0"
   }
  },
  "weights": {
@@ -358,7 +330,7 @@
    },
    "use_tf_gamma": {
     "value": true,
-    "set_by": "stock/src/enformer_pytorch/modeling_enformer.py:494-499 — the name-literal branch of from_pretrained; not a config.json key (class default False, stock/src/enformer_pytorch/config_enformer.py:21): a load by directory path leaves it False unless use_tf_gamma=True is passed"
+    "set_by": "from_pretrained, only when given the repository's name. For a folder, use Enformer.from_pretrained(folder, use_tf_gamma=True)."
    },
    "checkpoint": {
     "format": "torch pickle (pytorch_model.bin), loaded with weights_only=True",
@@ -377,8 +349,5 @@
     }
    }
   }
- },
- "library_defaults": {
-  "note": "the stock call the kit reproduces: enformer_pytorch.from_pretrained(<id>) -> .cuda().eval() -> model(x) under torch.no_grad(), x = str_to_one_hot(window) ((196608, 4) float32; a list of windows -> (B, 196608, 4)); torch's default numerics, none set by the kit (matmul TF32 off, cuDNN TF32 on, cudnn.benchmark off, float32_matmul_precision highest)"
  }
 }

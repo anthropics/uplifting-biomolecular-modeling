@@ -1,23 +1,15 @@
-"""Per-item phase timing — one line per prediction on every ``pred`` route (stock ``off`` and the kit modes, rank processes included):
+"""Per-item phase timing for OpenDDE predictions.
+
+With MODEL_OPT_VERBOSE=1, prints one PHASE line per item:
 
     PHASE item=<sample_name> lm_s=- trunk_s=<f> sampler_s=<f> conf_s=<f> total_s=<f>
 
-Timing only: no argument, return value or tensor is touched. The boundaries are upstream's own stage callables on ``opendde.model.opendde.OpenDDE``
-(``PHASES``): trunk = ``get_pairformer_output`` (input embedder, MSA module, pairformer x N_cycle recycles) + ``expand_to_structural_tokens`` (the
-structural-token refiner that finalises s/z; absent from the sum when the model does not call it); sampler = ``prepare_diffusion_cache_for_sampling``
-(the per-item diffusion conditioning) + ``sample_diffusion`` (all N_sample x N_step denoiser calls); conf = ``run_confidence_head``; lm = ``-``
-(OpenDDE has no protein language model). total = ``runner.inference.InferenceRunner.predict`` (feature transfer + the model forward over every model
-seed) — the runner's own ``Model forward time`` line for the same item additionally holds batch preparation and result dumping, so total_s <= it.
-Each phase is bracketed by ``torch.cuda.synchronize()`` and ``time.perf_counter()``.
-
-The kit modes are timed at the same class attributes: where a kit lever rebinds one (pair_offload: ``get_pairformer_output`` /
-``run_confidence_head``; the row-sharded pair track: ``get_pairformer_output``), the wrap times the lever's replacement at the same boundary — the attributes are (re)wrapped at every ``predict`` call, after
-every lever has installed, and a wrap never hides the callable it times (``functools.wraps`` carries its attributes). A phase attribute missing from the
-class prints ``NA`` and one ``PHASE-NOTE`` line. Nothing of upstream is imported here: ``install()`` arms a meta-path entry that wraps
-``InferenceRunner.predict`` once upstream itself imports ``runner.inference``; this module imports the standard library only.
+Methods are rewrapped at each `predict` call so that optimizations installed later are also timed.
 """
+
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
@@ -27,23 +19,22 @@ import time
 RUNNER_MODULE = "runner.inference"
 RUNNER_ATTR = ("InferenceRunner", "predict")
 MODEL_MODULE = "opendde.model.opendde"
-PHASES = {                                                              # field -> the OpenDDE methods whose outermost calls accrue to it
+PHASES = {  # OpenDDE methods whose outermost calls are timed, by phase.
     "trunk": ("get_pairformer_output", "expand_to_structural_tokens"),
     "sampler": ("prepare_diffusion_cache_for_sampling", "sample_diffusion"),
     "conf": ("run_confidence_head",),
 }
-REQUIRED = {"trunk": "get_pairformer_output", "sampler": "sample_diffusion", "conf": "run_confidence_head"}   # the method a field cannot be reported without
+REQUIRED = {"trunk": "get_pairformer_output", "sampler": "sample_diffusion", "conf": "run_confidence_head"}
 FIELDS = ("lm", "trunk", "sampler", "conf")
 MARK = "_opendde_opt_phase"
 
-CURRENT = {"item": None}                                                    # the item `InferenceRunner.predict` is serving now (read by per-item census lines of house levers); None between items
+CURRENT = {"item": None, "tokens": 0}  # Item that `InferenceRunner.predict` is running, or None between items.
 _ACC = {k: 0.0 for k in PHASES}
 _DEPTH = {k: 0 for k in PHASES}
-_NA = set()                                                             # fields whose required method is absent on the model class (upstream changed shape)
+_NA = set()  # Phases whose required method is missing from the model class.
 _NOTED = set()
-_STATE = {"installed": False, "predict_wrapped": False}
-_SUBSCRIBERS: list = []                                                # callables handed the imported `runner.inference` module (lncensus: the resolved-kernel read);
-                                                                        # this module's ONE meta-path hook serves them with the timing wrap
+_STATE = {"installed": False, "predict_wrapped": False, "predicted": False}
+_SUBSCRIBERS: list = []
 
 
 def _sync():
@@ -56,29 +47,30 @@ def _sync():
 
 
 def _emit(line: str):
-    if os.environ.get("RANK", "0") in ("0", ""):                       # one line per item: rank 0 speaks for a multi-GPU launch
+    if os.environ.get("RANK", "0") in ("0", ""):  # Under torchrun, only rank 0 prints.
         print(line, flush=True)
 
 
-# ---- the per-item allocator PEAK line (every route, every rank; the driver reader's fixed grammar — NO other token on the line):
-#      `[opendde-opt] PEAK item=<id> alloc_gib=<max_memory_allocated/2**30:.2f> reserved_gib=<max_memory_reserved/2**30:.2f>`
-PEAK_PROCESS = {"alloc_gib": 0.0, "reserved_gib": 0.0}                 # the process high-water folded across the per-item resets (report.cuda_peak reads it)
+PEAK_PROCESS = {"alloc_gib": 0.0, "reserved_gib": 0.0}  # Process-wide peaks, kept across the per-item resets.
 PEAK_RE = re.compile(r"PEAK item=(\S+) alloc_gib=([0-9.]+) reserved_gib=([0-9.]+)$", re.M)
 
 
 def _peak_start() -> bool:
-    """Item start: fold the allocator's maxima so far into PEAK_PROCESS, then reset them (the core's allocator helpers). False without CUDA."""
+    """Record the allocator peaks so far, then reset them. Return False without CUDA."""
     from opt_core.mem import allocator as _al
+
     c = _al.counters()
     if c.get("max_allocated_gib") is not None:
-        PEAK_PROCESS["alloc_gib"] = max(PEAK_PROCESS["alloc_gib"], c["max_allocated_gib"]); PEAK_PROCESS["reserved_gib"] = max(PEAK_PROCESS["reserved_gib"], c["max_reserved_gib"])
+        PEAK_PROCESS["alloc_gib"] = max(PEAK_PROCESS["alloc_gib"], c["max_allocated_gib"])
+        PEAK_PROCESS["reserved_gib"] = max(PEAK_PROCESS["reserved_gib"], c["max_reserved_gib"])
     return _al.reset_peak()
 
 
 def peak_line(item: str) -> str | None:
-    """The item's PEAK line from the allocator's maxima since _peak_start (None without CUDA). A rank prints the same line (the reader takes the max)."""
+    """Return the item's PEAK line, or None without CUDA."""
     from opt_core.mem import allocator as _al
     from .report import PREFIX
+
     c = _al.counters()
     if c.get("max_allocated_gib") is None:
         return None
@@ -86,10 +78,9 @@ def peak_line(item: str) -> str | None:
 
 
 def peak_summary(transcripts: dict) -> list:
-    """The multi-GPU parent's reduce of the ranks' PEAK lines, `transcripts` = {rank (int) | None (a merged stream): text}: one
-    `PEAK-RANKS item=<id> lines=<n> rank_max_alloc_gib=… rank_max_reserved_gib=… rank0_alloc_gib=… rank0_reserved_gib=…` line per item
-    (rank 0's values `-` when only a merged stream is known)."""
+    """Reduce the ranks' PEAK lines to one PEAK-RANKS line per item."""
     from .report import PREFIX
+
     items = {}
     for rank, text in transcripts.items():
         for m in PEAK_RE.finditer(text or ""):
@@ -97,8 +88,12 @@ def peak_summary(transcripts: dict) -> list:
     out = []
     for item, rows in items.items():
         r0 = [x for x in rows if x[0] == 0]
-        out.append(f"{PREFIX} PEAK-RANKS item={item} lines={len(rows)} rank_max_alloc_gib={max(x[1] for x in rows):.2f} rank_max_reserved_gib={max(x[2] for x in rows):.2f} "
-                   f"rank0_alloc_gib={(f'{r0[0][1]:.2f}' if r0 else '-')} rank0_reserved_gib={(f'{r0[0][2]:.2f}' if r0 else '-')}")
+        out.append(
+            f"{PREFIX} PEAK-RANKS item={item} lines={len(rows)} rank_max_alloc_gib={max(x[1] for x in rows):.2f} "
+            f"rank_max_reserved_gib={max(x[2] for x in rows):.2f} "
+            f"rank0_alloc_gib={(f'{r0[0][1]:.2f}' if r0 else '-')} "
+            f"rank0_reserved_gib={(f'{r0[0][2]:.2f}' if r0 else '-')}"
+        )
     return out
 
 
@@ -117,18 +112,19 @@ def _timed(fn, phase: str):
             if outer:
                 _sync()
                 _ACC[phase] += time.perf_counter() - t0
+
     setattr(wrapper, MARK, phase)
     return wrapper
 
 
 def wrap_model_class(cls) -> dict:
-    """(Re)wrap the phase methods on ``cls`` that are not wrapped yet (a lever may have rebound one since the last call). Returns
-    {method: 'wrapped'|'kept'|'absent'}."""
+    """Wrap the phase methods on `cls` that are not wrapped yet."""
     out = {}
     for phase, names in PHASES.items():
         for name in names:
             cur = cls.__dict__.get(name) if name in cls.__dict__ else getattr(cls, name, None)
-            if isinstance(cur, (staticmethod, classmethod)):                # never re-shaped into a plain function: left as bound, reported NA
+            # A plain-function wrapper would change how static and class methods bind, so treat them as absent.
+            if isinstance(cur, (staticmethod, classmethod)):
                 cur = None
             if cur is None:
                 out[name] = "absent"
@@ -136,7 +132,10 @@ def wrap_model_class(cls) -> dict:
                     _NA.add(phase)
                     if phase not in _NOTED:
                         _NOTED.add(phase)
-                        _emit(f"PHASE-NOTE {phase} not separable: {cls.__module__}.{cls.__qualname__}.{name} not found on the pinned upstream")
+                        _emit(
+                            f"PHASE-NOTE {phase} cannot be timed separately: "
+                            f"{cls.__module__}.{cls.__qualname__}.{name} not found in the installed OpenDDE"
+                        )
                 continue
             if getattr(cur, MARK, None) == phase:
                 out[name] = "kept"
@@ -158,7 +157,14 @@ def phase_line(item: str, total_s: float, acc: dict | None = None) -> str:
     return "PHASE item={} {} total_s={}".format(item, " ".join(f"{k}_s={_fmt(vals[k])}" for k in FIELDS), _fmt(total_s))
 
 
+def attempts(runner, data):
+    """Return a context for each attempt at a prediction. `retry` replaces this function."""
+    return [contextlib.nullcontext()]
+
+
 def _wrap_predict(predict):
+    from opt_core import lost  # Import late, since mode `off` first checks that this isn't loaded.
+
     @functools.wraps(predict)
     def wrapper(self, data, *args, **kwargs):
         model = getattr(self, "model", None)
@@ -170,15 +176,18 @@ def _wrap_predict(predict):
         item = "unknown"
         try:
             item = str(data.get("sample_name", "unknown"))
+            CURRENT["tokens"] = int(data.get("N_token", 0))
         except Exception:  # noqa: BLE001
             pass
         CURRENT["item"] = item
         _sync()
-        have_peak = _peak_start()                                        # the allocator's maxima reset at item START (the PEAK line below reads this item's own peak)
+        have_peak = _peak_start()
         t0 = time.perf_counter()
         ok = False
         try:
-            out = predict(self, data, *args, **kwargs)
+            for attempt in attempts(self, data):
+                with attempt:
+                    out = lost.interruptible(predict)(self, data, *args, **kwargs)
             ok = True
             return out
         finally:
@@ -186,10 +195,14 @@ def _wrap_predict(predict):
             _sync()
             total = time.perf_counter() - t0
             if ok:
-                _emit(phase_line(item, total))
+                _STATE["predicted"] = True
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    _emit(phase_line(item, total))
                 pk = peak_line(item) if have_peak else None
-                if pk:
-                    print(pk, flush=True)                                # every rank prints its own PEAK line; the multi-GPU parent reduces them (peak_summary)
+                if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                    if pk:
+                        print(pk, flush=True)  # Every rank prints its own PEAK line.
+
     setattr(wrapper, MARK, "total")
     return wrapper
 
@@ -198,13 +211,15 @@ def _serve_subscribers(module) -> None:
     for cb in list(_SUBSCRIBERS):
         try:
             cb(module)
-        except Exception as e:  # noqa: BLE001 — a subscriber's own failure is named, never fatal to the import it rides
-            _emit(f"PHASE-NOTE runner-module subscriber {getattr(cb, '__module__', '?')}.{getattr(cb, '__name__', '?')} failed: {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001
+            _emit(
+                f"PHASE-NOTE runner.inference hook {getattr(cb, '__module__', '?')}.{getattr(cb, '__name__', '?')} "
+                f"failed: {type(e).__name__}: {e}"
+            )
 
 
 def on_runner_module(callback) -> str:
-    """Hand ``callback`` the ``runner.inference`` module: now when it is already imported, else at its import through this module's one hook
-    (armed here if it is not yet). Idempotent per callback; returns 'called' | 'armed'."""
+    """Call `callback` with `runner.inference`, now or when it is imported."""
     if callback not in _SUBSCRIBERS:
         _SUBSCRIBERS.append(callback)
     m = sys.modules.get(RUNNER_MODULE)
@@ -216,13 +231,14 @@ def on_runner_module(callback) -> str:
 
 
 def wrap_runner_module(module) -> bool:
-    """Wrap ``InferenceRunner.predict`` on an imported ``runner.inference`` (idempotent) and serve the subscribers. False when the class or
-    method is absent."""
     _serve_subscribers(module)
     cls = getattr(module, RUNNER_ATTR[0], None)
     fn = getattr(cls, RUNNER_ATTR[1], None) if cls is not None else None
     if fn is None:
-        _emit(f"PHASE-NOTE total not separable: {RUNNER_MODULE}.{'.'.join(RUNNER_ATTR)} not found on the pinned upstream; no PHASE lines")
+        _emit(
+            f"PHASE-NOTE total cannot be timed: {RUNNER_MODULE}.{'.'.join(RUNNER_ATTR)} not found in the installed "
+            "OpenDDE, so no PHASE lines will be printed"
+        )
         return False
     if getattr(fn, MARK, None) != "total":
         setattr(cls, RUNNER_ATTR[1], _wrap_predict(fn))
@@ -231,8 +247,6 @@ def wrap_runner_module(module) -> bool:
 
 
 class _Loader:
-    """Runs the module body with upstream's own loader, then wraps."""
-
     def __init__(self, loader, hook):
         self._loader, self._hook = loader, hook
 
@@ -250,9 +264,10 @@ class _Loader:
 
 
 class _Hook:
-    """Meta-path entry: serves nothing itself — asks the finders behind it (a kit lever's own import hook on ``runner.inference`` included,
-    so that hook still serves the import and fires its patches) for the spec and wraps that spec's loader in :class:`_Loader`. Re-entrant
-    calls (another hook resolving the real spec through the meta path) get None, so the module body runs exactly once."""
+    """Meta-path finder that wraps the loader for `runner.inference`.
+
+    Returns None for re-entrant lookups to prevent recursion between finders.
+    """
 
     armed = True
 
@@ -290,7 +305,7 @@ class _Hook:
 
 
 def install() -> str:
-    """Arm the timing: wrap now when ``runner.inference`` is already imported, else at its import. Idempotent; returns 'wrapped'|'armed'."""
+    """Wrap `InferenceRunner.predict` now, or install an import hook to wrap it later."""
     if _STATE["installed"]:
         return "wrapped" if _STATE["predict_wrapped"] else "armed"
     _STATE["installed"] = True

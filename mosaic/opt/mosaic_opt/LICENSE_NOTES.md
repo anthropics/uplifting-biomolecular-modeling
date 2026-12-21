@@ -19,6 +19,6 @@
 - **PyTorch 2.7.1 (CPU)**: BSD-3-Clause. **equinox**: Apache-2.0. **optax / dm-haiku / ml-collections**: Apache-2.0. **jaxtyping**: MIT. **esm2quinox**: Apache-2.0
   (its PyPI metadata and the header of mosaic's `losses/esm.py`). **gemmi**: MPL-2.0 (installed from PyPI, not carried here).
 - **NVIDIA cu12 runtime wheels**: NVIDIA proprietary licence permitting redistribution of the runtime; installed from PyPI by the user, not vendored here.
-- **PDB 1BRS**: wwPDB entries are CC0; only an 89-residue sequence string derived from it is inlined.
+- **PDB 1BRS**: wwPDB entries are CC0; only an 89-residue sequence string derived from it is inlined, along with one of 110 residues.
 Commercial use: every component above permits it (MIT / BSD / Apache-2.0 / MPL-2.0 / CC BY 4.0 with attribution; NVIDIA runtime EULA). This note is a factual reading of the published
 licence files, not legal advice.

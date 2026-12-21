@@ -1,6 +1,6 @@
-"""ATen's reduce geometry for the bf16 row norm the kit's RMSNorm kernel reproduces (no torch): the number of partial sums T per row."""
+"""Match ATen's reduce geometry for per-row partial sums in the bf16 RMSNorm kernel."""
 
-CHUNK = 4096           # the tail's chunk (elements); served widths are multiples of it
+CHUNK = 4096  # Handled row widths are multiples of this many elements.
 
 
 def _last_pow2(n: int) -> int:
@@ -8,8 +8,11 @@ def _last_pow2(n: int) -> int:
 
 
 def aten_partials(rows: int, H: int):
-    """T = the number of partial sums torch's CUDA norm of a contiguous (rows, H) bf16 tensor over H forms per row (Reduce.cuh setReduceConfig,
-    MAX_NUM_THREADS 512, warp 32, input_vec_size 4), or None when the scheme is not the one reproduced here."""
+    """Return ATen's per-row partial sum count, or None for cases not modeled here.
+
+    Follows Reduce.cuh setReduceConfig (MAX_NUM_THREADS 512, warp 32, input_vec_size 4) for a
+    contiguous bf16 input of shape (rows, H).
+    """
     if H % 4 != 0 or H // 4 <= 128:
         return None
     dim0 = H // 4
@@ -19,9 +22,10 @@ def aten_partials(rows: int, H: int):
     bh = min(d1, 512 // bw)
     bw = min(d0, 512 // bh)
     T = bw
-    if -(-H // bw) >= min(16 * bh, 256):                                  # the row is split across the block's bh warps as well
+    if -(-H // bw) >= min(16 * bh, 256):
         T = bw * bh
-        if -(-H // T) >= 256:                                            # ATen may add CTAs per row (grid-dependent): not reproduced
+        # ATen may split a row across several CTAs here, which the Triton kernel does not reproduce.
+        if -(-H // T) >= 256:
             return None
     if T < 32 or T > 512 or H % (4 * T) != 0:
         return None
@@ -29,7 +33,6 @@ def aten_partials(rows: int, H: int):
 
 
 def row_rule(rows: int, H: int):
-    """T when a contiguous (rows, H) bf16 input is served by the fused kernel (width a multiple of CHUNK, T reproducible), else None."""
     if rows < 1 or H % CHUNK != 0:
         return None
     return aten_partials(rows, H)

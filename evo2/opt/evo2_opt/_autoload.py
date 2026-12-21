@@ -1,20 +1,15 @@
-"""Run at interpreter start by ``evo2_opt_autoload.pth`` (installed with the package): when ``EVO2_OPT=exact`` (or ``fast``) is in the environment,
-a meta-path finder waits for the ``evo2`` package's import and engages the kit then (``activation.enable(mode)``) — so ``export EVO2_OPT=exact``
-makes any unmodified script that constructs ``evo2.Evo2`` run the kit. ``EVO2_OPT`` unset or ``off``: nothing is installed, nothing of the
-kit is imported (the stock). Any other value: one ``[evo2-opt] NOT ACTIVE`` line and exit 2 at the ``evo2`` import (a usage error must not
-run silently as the stock)."""
+"""Enable the kit when the `evo2` package is imported, if EVO2_OPT is `exact` or `fast`."""
+
 import os
 import sys
 
 ENV = "EVO2_OPT"
 MODES = ("exact", "fast", "off")
 TRIGGER = "evo2"
-FINDER = None   # the installed finder while EVO2_OPT=<mode> waits for the evo2 import; None = nothing armed in this interpreter
+FINDER = None
 
 
 class _Finder:
-    """Fires once, on the first import of the ``evo2`` package (or a submodule), removes itself, then engages the kit."""
-
     def __init__(self, mode):
         self.mode = mode
         self.fired = False
@@ -28,13 +23,17 @@ class _Finder:
         except ValueError:
             pass
         if self.mode not in MODES:
-            sys.stderr.write(f"[evo2-opt] NOT ACTIVE: {ENV}={self.mode!r} is not a mode ({' | '.join(MODES)}); exit 2\n"); sys.stderr.flush()
+            sys.stderr.write(
+                f"[evo2-opt] NOT ACTIVE: Invalid mode {ENV}={self.mode!r}. Should be one of: {', '.join(MODES)}.\n"
+            )
+            sys.stderr.flush()
             raise SystemExit(2)
         from evo2_opt import activation
+
         try:
-            activation.enable(self.mode, trigger=f"{ENV}={self.mode} at the import of {fullname}")
+            activation.enable(self.mode, trigger=f"enabled by {ENV}={self.mode} when {fullname} was imported")
         except activation.Evo2OptRefused:
-            raise SystemExit(3)                               # the NOT ACTIVE line is printed by enable(); a refused mode never runs as the stock under its name
+            raise SystemExit(3)  # The requested mode conflicts with one already set.
         return None
 
 

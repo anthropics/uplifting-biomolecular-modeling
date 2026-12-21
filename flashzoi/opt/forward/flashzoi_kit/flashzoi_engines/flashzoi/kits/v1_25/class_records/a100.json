@@ -1,0 +1,13 @@
+{
+ "class": "a100",
+ "sm": [
+  8,
+  0
+ ],
+ "memory_mib": 81920,
+ "device_names": [
+  "NVIDIA A100-SXM4-80GB",
+  "NVIDIA A100 80GB PCIe",
+  "NVIDIA A100-SXM4-40GB"
+ ]
+}

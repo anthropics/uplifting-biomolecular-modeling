@@ -1,47 +1,40 @@
-"""``--upstream-fix <ID>[,<ID>…]``: confirmed upstream issues, fixed on request only (README 'Known upstream issues').
+"""Opt-in fixes for confirmed upstream issues, enabled with `--upstream-fix <ID>[,<ID>...]`.
 
-Each switchable issue is one file ``<tree>/upstream_issues/<ID>_<slug>.py`` beside opt/ — the fix as a runtime rebinding plus its docstring
-(what upstream does · evidence · what the fix changes · expected effect on outputs). The directory is never on ``sys.path`` and nothing
-imports a file from it unless a run names its ID: ``design`` resolves the flag before anything launches (an unknown ID is refused by name,
-a usage error), hands the resolved files to the process that runs the model — the proven stock child under ``off`` (after its proof), the
-kit child under ``fast`` — which loads each by path, calls its ``apply()`` and prints ``[esm_if1-opt] UPSTREAM-FIX <ID> applied (<words>)``;
-opt_manifest.json records the IDs under ``kit.upstream_fix``. With the flag absent no mode differs in any way and no module from
-upstream_issues/ is loaded: every mode runs upstream's behaviour exactly as shipped. This engine has no stock exception.
-
-Child hand-off grammar (both children): the leading tokens ``--upstream-fix <path>[,<path>…]`` of the child's argument list (``split_argv``).
-This module imports nothing beyond the standard library.
+Each fix file is loaded by path, only when its ID is requested.
 """
+
 from __future__ import annotations
 
 import glob
 import importlib.util
 import os
+import re
 import sys
 from typing import Dict, List, Optional, Tuple
 
 PREFIX = "[esm_if1-opt]"
-DIR = "upstream_issues"                              # <tree>/upstream_issues/<ID>_<slug>.py
+DIR = "upstream_issues"
 FLAG = "--upstream-fix"
-MODULE_PREFIX = "esm_if1_opt_upstream_issues"        # sys.modules name of a loaded fix: f"{MODULE_PREFIX}.{ID}" (loaded by path; the IDs are not importable names)
+MODULE_PREFIX = "esm_if1_opt_upstream_issues"
 
 
 class UnknownUpstreamFix(ValueError):
-    """``--upstream-fix`` names an ID with no file under upstream_issues/ (refused by name before anything launches)."""
+    """Raised when `--upstream-fix` names an unknown ID."""
 
 
 def available(home: str) -> Dict[str, str]:
-    """{ID: path} of the switchable issue files in the tree: ``<home>/upstream_issues/<ID>_<slug>.py`` (the ID is the file name up to its first ``_``)."""
     out: Dict[str, str] = {}
-    for path in sorted(glob.glob(os.path.join(home, DIR, "*_*.py"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(home), DIR, "*_*.py"))):
         fid = os.path.basename(path).split("_", 1)[0]
         if fid in out:
-            raise ValueError(f"two upstream issue files carry the ID {fid!r}: {out[fid]} and {path}")
+            raise ValueError(
+                f"two fixes have the same ID {fid!r}: {out[fid]} and {path}. Rename or remove one of them."
+            )
         out[fid] = path
     return out
 
 
 def parse(value: Optional[str]) -> List[str]:
-    """The flag's value → the IDs in order, duplicates dropped: ``None``/empty → ``[]``; ``"ESMIF1-001"``; ``"A,B"`` (spaces around items allowed)."""
     ids: List[str] = []
     for item in (value or "").split(","):
         item = item.strip()
@@ -51,32 +44,33 @@ def parse(value: Optional[str]) -> List[str]:
 
 
 def resolve(ids: List[str], home: str) -> List[Tuple[str, str]]:
-    """[(ID, path)] for the requested IDs; :class:`UnknownUpstreamFix` naming the first unknown one and the known set. Nothing is loaded."""
     if not ids:
         return []
     avail = available(home)
     for fid in ids:
         if fid not in avail:
-            raise UnknownUpstreamFix(f"unknown upstream fix {fid!r} ({FLAG}); known: {', '.join(sorted(avail)) or 'none'} — one file per issue under {DIR}/ "
-                                     f"(README 'Known upstream issues')")
+            raise UnknownUpstreamFix(
+                f"unknown {FLAG} ID {fid!r}. Available fixes: {', '.join(sorted(avail)) or 'none'} "
+                f"(see the {DIR} directory)."
+            )
     return [(fid, avail[fid]) for fid in ids]
 
 
 def child_tokens(resolved: List[Tuple[str, str]]) -> List[str]:
-    """The leading tokens a child receives: ``[--upstream-fix, "<path>,<path>"]`` or ``[]``."""
     return [FLAG, ",".join(p for _, p in resolved)] if resolved else []
 
 
 def split_argv(argv: List[str]) -> Tuple[List[str], List[str]]:
-    """``(fix file paths, the rest)`` of a child's argument list: a leading ``--upstream-fix <paths>`` pair is the hand-off, anything else is the payload."""
+    """Split a child's argv into fix file paths and the remaining arguments."""
     argv = list(argv)
     if len(argv) >= 2 and argv[0] == FLAG:
-        return [p for p in argv[1].split(",") if p], argv[2:]
+        # Split only after `.py`, since folder names may contain commas.
+        return [p for p in re.split(r"(?<=\.py),", argv[1]) if p], argv[2:]
     return [], argv
 
 
 def load(path: str):
-    """Import one issue file by path (never through sys.path); cached in ``sys.modules`` under ``MODULE_PREFIX.<ID>``."""
+    """Import one fix file by path, caching it in `sys.modules`."""
     fid = os.path.basename(path).split("_", 1)[0]
     name = f"{MODULE_PREFIX}.{fid}"
     if name in sys.modules:
@@ -89,13 +83,18 @@ def load(path: str):
 
 
 def apply_files(paths: List[str]) -> List[dict]:
-    """In the process that runs the model: load each file, call its ``apply()``, print ``UPSTREAM-FIX <ID> applied (<words>)``; returns the records."""
+    """Load and apply each fix file.
+
+    Call this in the process that runs the model.
+    """
     records = []
     for path in paths:
         mod = load(path)
         rec = dict(mod.apply())
         rec["path"] = path
         records.append(rec)
-        sys.stderr.write(f"{PREFIX} UPSTREAM-FIX {mod.ID} applied ({getattr(mod, 'WORDS', 'see ' + os.path.basename(path))})\n")
+        sys.stderr.write(
+            f"{PREFIX} UPSTREAM-FIX {mod.ID} applied ({getattr(mod, 'WORDS', 'see ' + os.path.basename(path))})\n"
+        )
         sys.stderr.flush()
     return records

@@ -1,27 +1,10 @@
-"""``opt_manifest.json`` beside the outputs: what ran, on what, with which levers, and what came out — the activation report and
-the run record in one file (schema ``genie3_opt.manifest/1``).
+"""Write `opt_manifest.json` with the run's mode, environment, weights and results."""
 
-Fields: ``core`` (the shared core the activation was gated against: at minimum its version — opt_core.manifest.core_block, whose full
-shape is the core's own to define), ``activation`` (the report `enable()` returned: mode, tier, attach, levers_planned, gpu, stack, the pins
-report's summary, tools, opt_core), ``line`` (the kit line as run), ``precision`` (fp32 | tf32) and ``trimul`` (the line's TriangleMultiplication
-provider: fpf = lever L7 | stock), ``request`` (the input file's path and the package's composed keys: problems, n_sample, seed, batch_size), ``shard`` (``K/M`` under upstream's --num-shards M --shard-id K: the pass wrote the shard's share of every problem's designs; else null),
-``stock_flags`` (upstream's generate flags passed to the stock child), ``recipe`` (det.describe), ``weights`` (directory or the
-request's own files, the checkpoint and the model config with their sha256 — memoised, digest_memo — each ``pinned`` or not; ``weights_record``,
-the one census every route reads), ``driver_pass`` (command, rc, wall, log, timings JSON and its figures, the evidence found / missing /
-forbidden, ``ready_s`` and ``first_design``) or ``stock`` (command, rc, the proof, the KERNELS census, ``ready_s``), ``env_dropped``, ``outputs``
-(per problem: the design files this pass wrote, by name), ``status`` (ok | incomplete — the PDB count differs from the request, exit 1 | failed —
-the driver / stock process failed, a forbidden driver-log line, a numerics readback off the line, a broken lever; exit 1 | refused — by name, exit 3:
-before anything ran (a deployment fact, a batch the memory model refuses) or after the pass when a planned lever could not run, ``refused`` says
-which), ``levers_missing`` (planned levers that left no evidence: they could not run here, and a mode is all of its levers — the mode refused),
-``levers_broken`` (planned levers that ran and whose own record contradicts their contract, a `judged` predicate: the pass is failed),
-``forbidden_lines`` (the count),
-``levers_declined`` (planned levers that declined THIS request by name — the pass is ok, their calls took the module's own forward; reasons under
-``driver_pass.evidence.declined``), ``incomplete`` (``<found>/<expected>``), timestamps.
-"""
 from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 
 from . import __version__, _core, det, digest_memo
@@ -37,42 +20,79 @@ def _utc() -> str:
 
 
 def memo_dir() -> str:
-    """The weights-digest memo's directory: ``$XDG_CACHE_HOME/genie3_opt`` (else ``~/.cache/genie3_opt``; digest_memo.MEMO_NAME inside). An unwritable
-    location is not an error: the digest is computed afresh and nothing is stored (weights_record)."""
+    """Return the cache directory for weight checksums."""
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.join(base, "genie3_opt")
 
 
 def _digest(path: str, refresh: bool):
-    """(sha256, cached_utc | None) through the memo; a memo that cannot be read or written falls back to hashing afresh."""
+    """Return (sha256, cached_utc or None), hashing directly if the cache is unusable."""
     try:
-        return digest_memo.digest(path, memo_dir(), refresh=refresh)
+        # Use /proc/self/fd so the cache key and hash refer to the same file.
+        with open(path, "rb") as file:
+            return digest_memo.digest(f"/proc/self/fd/{file.fileno()}", memo_dir(), refresh=refresh)
     except OSError:
-        return digest_memo.sha256_file(os.path.realpath(path)), None
+        return digest_memo.sha256_file(path), None
 
 
-NOT_PINNED_NOTE = "NOT PINNED — not the digest pinned in stock/PINS.json weights; the pass runs on these files, labelled"
+def _may_lead_elsewhere(path: str) -> bool:
+    """Return True if symlink resolution fails or reaches /proc."""
+    here, ahead = os.sep if os.path.isabs(path) else os.getcwd(), path.split(os.sep)
+    try:
+        while ahead and here != "/proc":
+            # normpath handles '..' correctly because `here` contains no symlinks.
+            step = os.path.normpath(os.path.join(here, ahead.pop(0)))
+            if stat.S_ISLNK(os.lstat(step).st_mode):
+                ahead[:0] = (target := os.readlink(step)).split(os.sep)
+                step = os.sep if os.path.isabs(target) else here
+            here = step
+    except OSError:
+        return True
+    return here == "/proc"
+
+
+ELSEWHERE_NOTE = (
+    "NOT PINNED: its path goes through /proc or can't be resolved, so a different file may be loaded. Use a direct path"
+)
+NOT_PINNED_NOTE = "NOT PINNED: differs from the Genie 3 v1 file, which is expected only if you chose other weights"
 
 
 def weights_record(weights_dir: str | None, paths=None, refresh: bool = False) -> dict:
-    """The weights census — the ONE reader of the weight files every route uses (the activation gate on the kit and the stock route,
-    the run record): the two files the pass reads — ``paths`` (checkpoint, config) when the request names its own, else the two under
-    ``weights_dir`` in the stock layout, else upstream's default under the checkout when neither is set (stock/PINS.json weights, keyed by file
-    name) — with size and sha256 when present (digest_memo: memoised on disk by the file's stat key, ``refresh`` hashes afresh — `check`), each
-    compared with the pin — ``pinned`` (the pinned digest) or not (any other digest: the pass RUNS, labelled by ``lines``); ``missing`` names the
-    absent files (the gate refuses those by name); ``pinned`` (top level) = every file present and at the pinned digest."""
+    """Hash the weight files and compare them with the pinned checksums."""
     W = pins().get("weights") or {}
-    out = {"dir": weights_dir, "paths": list(paths) if paths else None, "files": {}, "missing": [], "pinned": True, "lines": [], "memo": os.path.join(memo_dir(), digest_memo.MEMO_NAME)}
+    out = {
+        "dir": weights_dir,
+        "paths": list(paths) if paths else None,
+        "files": {},
+        "missing": [],
+        "pinned": True,
+        "lines": [],
+        "memo": os.path.join(memo_dir(), digest_memo.MEMO_NAME),
+    }
     for i, rel in enumerate(WEIGHT_FILES):
-        p = paths[i] if paths else os.path.join(weights_dir or "", *rel.split("/"))
+        p = paths[i] if paths else weights_dir and os.path.join(weights_dir, *rel.split("/"))
         name = os.path.basename(rel)
         want = (W.get(name) or {}).get("sha256")
         if p and os.path.isfile(p):
             got, cached = _digest(p, refresh)
-            ok = bool(want) and got == want
-            out["files"][rel] = {"path": os.path.abspath(p), "size_bytes": os.path.getsize(p), "sha256": got, "pin_sha256": want, "pinned": ok, "cached_utc": cached}
-            out["lines"].append(f"weights={name} sha256={got[:12]} " + digest_memo.word("(pinned)" if ok else NOT_PINNED_NOTE, cached))
+            doubt = NOT_PINNED_NOTE if got != want else _may_lead_elsewhere(p) and ELSEWHERE_NOTE
+            ok = not doubt
+            out["files"][rel] = {
+                "path": p,
+                "size_bytes": os.path.getsize(p),
+                "sha256": got,
+                "pin_sha256": want,
+                "pinned": ok,
+                "cached_utc": cached,
+            }
+            out["lines"].append(f"weights={name} sha256={got[:12]} " + digest_memo.word(doubt or "(pinned)", cached))
             out["pinned"] = out["pinned"] and ok
+        elif paths and p is None:
+            out["files"][rel], out["pinned"] = {"sha256": None, "pinned": False}, False
+            out["lines"].append(
+                f"weights: the {('checkpoint', 'config')[i]} was not verified, because your edited "
+                "config/loader.py chooses it"
+            )
         else:
             out["files"][rel] = {"missing": True, "path": p}
             out["missing"].append(p or rel)
@@ -81,28 +101,56 @@ def weights_record(weights_dir: str | None, paths=None, refresh: bool = False) -
 
 
 def core_block() -> dict:
-    """The imported shared core's version block (opt_core.manifest.core_block) — the core every activation was gated against (every entry's
-    statement one: _core.core_gate). Passed through verbatim: at least ``{"version"}``; the exact shape is opt_core's own to define."""
+    """Return version information for the imported opt_core."""
     _core.ensure_importable()
     from opt_core.manifest import core_block as _cb
+
     return _cb()
 
 
 def pins_summary(activation: dict) -> dict:
-    """The pins REPORT as the run record carries it (reported, never gated): the differences named, the checkout's root / HEAD / counts, the stack verdict."""
+    """Summarize the checkout and stack pin checks for the manifest."""
     pd = activation.get("pins", {}) or {}
     co = (pd.get("detail") or {}).get("checkout") or {}
-    return {"bad": pd.get("bad"), "checkout": {k: co.get(k) for k in ("root", "pinned", "files_checked", "git_head") if k in co} | {"modified": len(co.get("git_modified") or []), "differing": len(co.get("differing") or co.get("files_differing") or [])},
-            "stack": (pd.get("detail") or {}).get("stack")}
+    return {
+        "bad": pd.get("bad"),
+        "checkout": {k: co.get(k) for k in ("root", "pinned", "files_checked", "git_head") if k in co}
+        | {"modified": len(co.get("git_modified") or []), "differing": len(co.get("files_differ") or [])},
+        "stack": (pd.get("detail") or {}).get("stack"),
+    }
 
 
-def start(activation: dict, res: Resolution, request: dict, out_dir: str, tag: str, *, seed, det_level: int = det.DEFAULT_LEVEL) -> dict:
+def start(
+    activation: dict,
+    res: Resolution,
+    request: dict,
+    out_dir: str,
+    tag: str,
+    *,
+    seed,
+    det_level: int = det.DEFAULT_LEVEL,
+) -> dict:
     act = {k: v for k, v in activation.items() if k not in ("pins", "weights_files", "weights_lines")}
     act["pins"] = pins_summary(activation)
-    return {"schema": SCHEMA, "package_version": __version__, "core": core_block(), "started_utc": _utc(), "out_dir": out_dir, "tag": tag,
-            "mode": res.mode, "tier": res.tier, "attach": res.attach, "line": res.line, "levers_planned": list(res.levers), "flags": list(res.flags),
-            "activation": act, "request": request, "recipe": det.describe(seed, det_level),
-            "weights": weights_record(activation.get("weights"), paths=activation.get("weights_paths")), "status": "running"}
+    return {
+        "schema": SCHEMA,
+        "package_version": __version__,
+        "core": core_block(),
+        "started_utc": _utc(),
+        "out_dir": out_dir,
+        "tag": tag,
+        "mode": res.mode,
+        "tier": res.tier,
+        "attach": res.attach,
+        "line": res.line,
+        "levers_planned": list(res.levers),
+        "flags": list(res.flags),
+        "activation": act,
+        "request": request,
+        "recipe": det.describe(seed, det_level),
+        "weights": weights_record(activation.get("weights"), paths=activation.get("weights_paths")),
+        "status": "running",
+    }
 
 
 def finish(man: dict, out_dir: str) -> str:

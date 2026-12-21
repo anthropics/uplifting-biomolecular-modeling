@@ -1,20 +1,27 @@
-// kit v3_sdkfused_r1 — ports of v2_fusedln_r3's residual / residual+LN fusions to the ESMC SDK route (bf16 activations,
-// packed [tokens, hidden] layout, TE LayerNormLinear's LN = transformer_engine ln_fwd_general_kernel).
-//   residual_bf16 : r = bf16_rn(float(x) + float(bf16_rn(float(y) * inv_b)))  — the SDK stock's aten::div(scalar) + aten::add pair
-//   residual_ln_te: the residual above (written to R) then TE's ln_fwd_general_kernel numerics on r, mirrored for cols <= 8192
-//                   (the registration general<8192, WARPS_M 1, WARPS_N 4, BYTES_PER_LDG 16> that lower_bound(cols) selects for
-//                   cols in (2048, 8192]; ctas_per_row 1): 128 threads per row, thread gidn = warp*32 + lane reads 8 elements at
-//                   col = gidn*8 + it*1024 while col < N; mean = (sequential per-thread sum -> shfl_down 16..1 -> lane0 smem[warp]
-//                   -> 0 + s0 + s1 + s2 + s3) * (1.f/N); var likewise over diff*diff (fmaf: nvcc's default contraction of
-//                   `sqsigma += diff * diff`); rs = rsqrtf(var + eps); y = rs * (x - mu); z = fmaf(g, y, b); bf16 via __float2bfloat16_rn.
-//   mode 0: no contraction; mode 1: fmaf on diff*diff and g*y+b; mode 2: mode 1 + rsqrtf(fmaf(sum_sq, rn, eps)) — the contraction
-//                   set nvcc's default makes on TE's `sqsigma * rn + eps`; the test record names the bitwise mode (box 2: mode 1 differed on
-//                   ~5e-6 of the elements = the rs contraction; mode 0 far off).
-//   residual_ln_te_w1: the same numerics for 512 < cols <= 2048 — the registrations general<1024|2048, WARPS_M 4, WARPS_N 1, 16> that
-//                   lower_bound(cols) selects there (960 -> <1024,...>: 4 loads per thread; 1152 -> <2048,...>: 8): ONE warp per row, 4 rows
-//                   per CTA, thread lane reads 8 elements at col = lane*8 + it*256 while col < N; the row sums are Reducer<T,1,WARPS_M,1>::
-//                   allreduce_ = the butterfly `for (it = 1; it < 32; it *= 2) x += shfl_xor(x, it)` (no shared memory, no smem order);
-//                   everything after the reduction is the same source lines as above (same contraction set, MODE).
+// Fused residual add and residual add + LayerNorm kernels for ESMC, on bf16 activations in a packed
+// [tokens, hidden] layout.
+// The LayerNorm mirrors TE LayerNormLinear's LN = transformer_engine ln_fwd_general_kernel.
+// residual_bf16: r = bf16_rn(float(x) + float(bf16_rn(float(y) * inv_b))), matching upstream's
+// aten::div by a scalar followed by aten::add.
+// residual_ln_te: the residual above (written to R) then TE's ln_fwd_general_kernel numerics on r,
+// mirrored for cols <= 8192 (the registration general<8192, WARPS_M 1, WARPS_N 4, BYTES_PER_LDG 16>
+// that lower_bound(cols) selects for cols in (2048, 8192]; ctas_per_row 1): 128 threads per row,
+// thread gidn = warp*32 + lane reads 8 elements at col = gidn*8 + it*1024 while col < N; mean =
+// (sequential per-thread sum -> shfl_down 16..1 -> lane0 smem[warp] -> 0 + s0 + s1 + s2 + s3) *
+// (1.f/N); var likewise over diff*diff (fmaf: nvcc's default contraction of
+// `sqsigma += diff * diff`); rs = rsqrtf(var + eps); y = rs * (x - mu); z = fmaf(g, y, b); bf16 via
+// __float2bfloat16_rn.
+// mode 0: no contraction; mode 1: fmaf on diff*diff and g*y+b; mode 2: mode 1 + rsqrtf(fmaf(sum_sq,
+// rn, eps)) — the contraction set nvcc's default makes on TE's `sqsigma * rn + eps`; testing
+// identified the bitwise mode (mode 1 differed on ~5e-6 of the elements = the rs contraction; mode
+// 0 far off).
+// residual_ln_te_w1: the same numerics for 512 < cols <= 2048 — the registrations
+// general<1024|2048, WARPS_M 4, WARPS_N 1, 16> that lower_bound(cols) selects there (960 ->
+// <1024,...>: 4 loads per thread; 1152 -> <2048,...>: 8): ONE warp per row, 4 rows per CTA, thread
+// lane reads 8 elements at col = lane*8 + it*256 while col < N; the row sums are
+// Reducer<T,1,WARPS_M,1>:: allreduce_ = the butterfly `for (it = 1; it < 32; it *= 2) x +=
+// shfl_xor(x, it)` (no shared memory, no smem order); everything after the reduction is the same
+// source lines as above (same contraction set, MODE).
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
@@ -26,13 +33,14 @@ __device__ __forceinline__ __nv_bfloat16 f2bf(float v) { return __float2bfloat16
 
 struct __align__(16) bf16x8 { __nv_bfloat16 v[8]; };
 __global__ void residual_bf16_k(const bf16x8* __restrict__ x, const bf16x8* __restrict__ y, bf16x8* __restrict__ o, long long n8, float inv_b) {
-  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;      // one 16-byte vector (8 bf16) per thread, as ATen's vectorized_elementwise_kernel<8>
+  // One 16-byte vector of 8 bf16 per thread, as in ATen's vectorized_elementwise_kernel<8>.
+  long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n8) return;
   bf16x8 xv = x[i], yv = y[i], ov;
   #pragma unroll
   for (int j = 0; j < 8; j++) {
-    float t = bf2f(f2bf(__fmul_rn(bf2f(yv.v[j]), inv_b)));    // aten::div by the scalar: bf16_rn(float(y) * inv_b)
-    ov.v[j] = f2bf(__fadd_rn(bf2f(xv.v[j]), t));               // aten::add: bf16_rn(float(x) + float(t))
+    float t = bf2f(f2bf(__fmul_rn(bf2f(yv.v[j]), inv_b)));  // Match aten::div by a scalar, rounded to bf16.
+    ov.v[j] = f2bf(__fadd_rn(bf2f(xv.v[j]), t));  // Match aten::add, rounded to bf16.
   }
   o[i] = ov;
 }
@@ -49,8 +57,8 @@ __global__ void __launch_bounds__(128) residual_ln_te_k(const int N, const float
   const long long row = blockIdx.x;
   const float rn = 1.f / (float)N;
   float xr[MAX_LDGS][NUM_ELTS];
-  // residual (the v1_fused bits with the bf16 double rounding), one 16-byte vector (8 bf16 = TE's Ivec at BYTES_PER_LDG 16) per (it);
-  // held in registers in TE's (it, jt) order; R written once
+  // residual (with the bf16 double rounding), one 16-byte vector (8 bf16 = TE's Ivec at
+  // BYTES_PER_LDG 16) per (it); held in registers in TE's (it, jt) order; R written once
   #pragma unroll
   for (int it = 0; it < MAX_LDGS; it++) {
     const int col = gidn * NUM_ELTS + it * (THREADS_PER_ROW * NUM_ELTS);
@@ -75,15 +83,15 @@ __global__ void __launch_bounds__(128) residual_ln_te_k(const int N, const float
       for (int jt = 0; jt < NUM_ELTS; jt++) mu = __fadd_rn(mu, xr[it][jt]);
     }
   }
+  // Warp sum, reduced as in Base::reduce (lane 0 holds the warp's total).
   #pragma unroll
-  for (int off = 16; off > 0; off /= 2) mu = __fadd_rn(mu, __shfl_down_sync(0xffffffffu, mu, off));   // Base::reduce (lane 0 holds)
+  for (int off = 16; off > 0; off /= 2) mu = __fadd_rn(mu, __shfl_down_sync(0xffffffffu, mu, off));
   if (lane == 0) smem[warp_n] = mu;
   __syncthreads();
   { float out = 0.f;
     #pragma unroll
     for (int it = 0; it < 4; it++) out = __fadd_rn(out, smem[it]);
     mu = __fmul_rn(out, rn); }
-  // variance
   float sq = 0.f;
   #pragma unroll
   for (int it = 0; it < MAX_LDGS; it++) {
@@ -131,7 +139,9 @@ __global__ void __launch_bounds__(128) residual_ln_te_w1_k(const int N, const lo
   constexpr int NUM_ELTS = 8, THREADS_PER_ROW = 32, WARPS_M = 4;      // general<1024|2048, 4, 1, 16>: LDGS = HIDDEN / (32 * 8) = 4 | 8
   const int tidx = threadIdx.x, lane = tidx % 32, warp_m = tidx / 32;  // WARPS_N == 1: warp_n = 0, gidn = lane
   const long long row = (long long)blockIdx.x * WARPS_M + warp_m;      // ctas_per_col covers the rows once (no grid-stride revisit changes arithmetic)
-  if (row >= M) return;                                                // no barrier in this kernel: a whole warp exits together
+  // Early return is fine: this kernel has no barrier. Each row is one whole warp, so full-mask
+  // shuffles still see every lane.
+  if (row >= M) return;
   const float rn = 1.f / (float)N;
   float xr[MAX_LDGS][NUM_ELTS];
   #pragma unroll
@@ -161,7 +171,6 @@ __global__ void __launch_bounds__(128) residual_ln_te_w1_k(const int N, const lo
   #pragma unroll
   for (int off = 1; off < 32; off *= 2) mu = __fadd_rn(mu, __shfl_xor_sync(0xffffffffu, mu, off));
   mu = __fmul_rn(mu, rn);
-  // variance
   float sq = 0.f;
   #pragma unroll
   for (int it = 0; it < MAX_LDGS; it++) {
