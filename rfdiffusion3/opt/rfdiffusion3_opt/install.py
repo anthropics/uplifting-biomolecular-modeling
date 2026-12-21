@@ -1,16 +1,13 @@
-"""install — the kit's own installer, run in place: `bash opt/forward/xattempt_addon/install.sh <flag>` in a chosen interpreter.
+"""Apply, check or remove this kit's file overlay on rfd3 using install.sh.
 
-Every state change of the ten target files goes through the kit's `install.sh` (apply, --rebind, --uninstall); the package never copies a kit
-file. `install.sh` locates site-packages with the `python` on PATH (install.sh:16), so each call runs with the interpreter's bin
-directory first on PATH and with the package switch and every lever name stripped from the environment (the installer's own
-`import rfd3` must not trigger this package's autoload). Exit codes are the installer's: 0 ok, 2 no rfd3 (the command line names it in
-one line before the installer runs: `[rfdiffusion3-opt] install <action>: rfd3 is not importable in <python> …`), 3 sha mismatch after
-install, 4 refused (a file in an unknown state; the package never passes --force). `classify` prints the installer's one
-`OVERLAY_PRESTATE: pristine|current|previous:<id>|foreign:<files>` line; `rebind` is its start-up verb for a fresh environment (that line, then on pristine / previous
-the overlay of this tree installed and `OVERLAY_APPLIED: 10 files id=<version>/<overlay id>`; foreign: exit 4, nothing touched).
+install.sh runs without this package's environment variables, so that its own rfd3 import does not
+trigger autoload. install.sh finds site-packages through `python` on PATH, so the chosen
+interpreter's bin directory is put first.
 
+Usage:
     python -m rfdiffusion3_opt.install status|classify|rebind|apply|check-only|uninstall [--python <interpreter>]
 """
+
 from __future__ import annotations
 
 import os
@@ -20,17 +17,28 @@ from typing import Dict, List, Optional
 
 from . import registry
 
-FLAGS = {"status": "--status", "classify": "--classify", "rebind": "--rebind", "apply": "apply", "check-only": "--check-only", "uninstall": "--uninstall"}
-EXIT_NO_RFD3 = 2                                                          # the installer's own code for an interpreter without rfd3
+FLAGS = {
+    "status": "--status",
+    "classify": "--classify",
+    "rebind": "--rebind",
+    "apply": "apply",
+    "check-only": "--check-only",
+    "uninstall": "--uninstall",
+}
+EXIT_NO_RFD3 = 2
 EXIT_REFUSED = 4
 
 
 class InstallRefused(RuntimeError):
-    """install.sh exit 4: a target file is in a state the kit does not know (never overridden with --force by the package)."""
+    """Raised when install.sh finds a target file in an unknown state.
+
+    This package never passes --force to override the error.
+    """
 
 
 def _env(python: str) -> Dict[str, str]:
     from . import stack
+
     env = {k: v for k, v in os.environ.items() if k not in stack.PACKAGE_ENV and k not in stack.lever_names()}
     env["PATH"] = os.path.dirname(os.path.abspath(python)) + os.pathsep + env.get("PATH", "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -50,7 +58,7 @@ def run(action: str, python: Optional[str] = None, kit: Optional[str] = None) ->
 
 
 def parse_status(text: str) -> Dict[str, str]:
-    """`--status` output (`site-packages: <dir>` then `  <state>  <file>` lines) -> {file: state} (+ "site-packages")."""
+    """Parse `--status` output into {file: state}, plus a "site-packages" entry."""
     out = {}
     for line in text.splitlines():
         if line.startswith("site-packages: "):
@@ -73,20 +81,42 @@ def apply(python: Optional[str] = None, kit: Optional[str] = None) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     from ._autoload import core_gate
-    core_gate()                                              # the core pin gate (every action reads stack, which imports the core): NOT ACTIVE + exit 3 by name
+
+    core_gate()  # Check the opt_core version pin first, since `_env` imports `stack`, which imports opt_core.
     import argparse
-    ap = argparse.ArgumentParser(prog="python -m rfdiffusion3_opt.install", description=__doc__.splitlines()[0])
-    ap.add_argument("action", choices=sorted(FLAGS))
-    ap.add_argument("--python", default=None, help="the interpreter whose rfd3 tree is meant (default: this one)")
+
+    ap = argparse.ArgumentParser(
+        prog="python -m rfdiffusion3_opt.install",
+        description="Apply, check or remove the kit's patches to the installed rfd3 package.",
+    )
+    ap.add_argument(
+        "action",
+        choices=sorted(FLAGS),
+        help=(
+            "apply installs the patches, rebind also updates a previous install, uninstall removes them, "
+            "check-only tests whether they are installed, status shows the state of each file, and "
+            "classify shows the overall state"
+        ),
+    )
+    ap.add_argument(
+        "--python",
+        default=None,
+        help="the Python executable of the environment to patch or check (default: the current one)",
+    )
     a = ap.parse_args(argv)
     python = a.python or sys.executable
-    probe = subprocess.run([python, "-c", "import rfd3"], env=_env(python), capture_output=True, text=True)   # the installer's own first step (install.sh:16), named here instead of its traceback
+    # Check that rfd3 is importable first, to give a clear error instead of a traceback.
+    probe = subprocess.run([python, "-c", "import rfd3"], env=_env(python), capture_output=True, text=True)
     if probe.returncode != 0:
         from ._autoload import TAG
+
         cause = ([ln for ln in probe.stderr.splitlines() if ln.strip()] or ["exit %d" % probe.returncode])[-1]
         from ._emit import emit
-        emit(f"[{TAG}] install {a.action}: rfd3 is not importable in {python} ({cause}): the kit installs over the pinned upstream package "
-             f"(stock/PINS.json), which this interpreter does not have; exit {EXIT_NO_RFD3}")
+
+        emit(
+            f"[{TAG}] install {a.action}: can't import rfd3 with {python} ({cause}). Install RFdiffusion3 "
+            "there first (see STOCK.md)."
+        )
         return EXIT_NO_RFD3
     r = run(a.action, python)
     sys.stdout.write(r.stdout)

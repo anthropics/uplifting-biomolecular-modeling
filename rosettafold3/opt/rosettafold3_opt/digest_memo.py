@@ -1,16 +1,13 @@
-"""On-disk memo of weights sha256 digests.
+"""On-disk cache of weight-file sha256 digests, keyed by path and stat fields.
 
-The digest alone decides whether a file is the pinned one. The memo maps a file's
-(realpath, st_size, st_mtime_ns, st_ino) to the sha256 computed from the
-file's full contents; those stat fields select a memo entry, they never
-decide the answer. An entry is written only after a full sha256 completes,
-atomically (temporary file + os.replace). `check` passes refresh=True: the
-file is hashed afresh and its entry rewritten. Multi-GPU: the launching
-process (or rank 0) computes; rank processes read the entry it wrote.
+The cache file is replaced atomically.
 """
+
+import functools
 import hashlib
 import json
 import os
+import sys
 import time
 
 MEMO_NAME = "weights_digests.json"
@@ -25,10 +22,17 @@ def sha256_file(path, chunk=CHUNK):
     return h.hexdigest()
 
 
+def real_path(path):
+    from opt_core import weights_folder  # Deferred so opt_core's version can be checked first.
+
+    return weights_folder.real(path)
+
+
 def stat_key(path):
-    real = os.path.realpath(path)
+    real = real_path(path)
     st = os.stat(real)
-    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino])
+    # Inode and ctime detect a replaced file.
+    return json.dumps([real, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns])
 
 
 def _load(memo_path):
@@ -48,18 +52,38 @@ def _store(memo_path, table):
     os.replace(tmp, memo_path)
 
 
-def digest(path, memo_dir, refresh=False, hasher=sha256_file):
-    """Return (sha256_hex, cached_utc).
+@functools.cache
+def _note_earlier(memo_dir):
+    print(
+        f"NOTE: using weight checksums that an earlier release cached in {memo_dir}, which can miss a replaced file. "
+        "To renew them, run the same command once while that directory is writable",
+        file=sys.stderr,
+    )
 
-    cached_utc is None when the digest was computed by this call (refresh=True,
-    or no entry for the file's stat key); otherwise the UTC time at which the
-    memoised digest was computed. A hasher exception propagates and nothing
-    is written.
-    """
+
+def _cached(key, memo_dir):
+    """Return the cached entry if cached after the file last changed."""
+    table = _load(os.path.join(memo_dir, MEMO_NAME))
+    *fields, ctime_ns = json.loads(key)
+    earlier = json.dumps(fields)
+    # Ignore the older entry without ctime if the cache is writable or has a newer entry.
+    if os.access(memo_dir, os.W_OK) or any(k.startswith(earlier[:-1] + ",") for k in table):
+        return table.get(key)
+    entry = table.get(earlier)
+    if isinstance(entry, dict) and time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ctime_ns // 10**9)) < str(
+        entry.get("utc") or ""
+    ):
+        _note_earlier(memo_dir)
+        return entry
+    return None
+
+
+def digest(path, memo_dir, refresh=False, hasher=sha256_file):
+    """Return (hexdigest, cached_utc), where cached_utc is None if this call hashed the file."""
     key = stat_key(path)
     memo_path = os.path.join(memo_dir, MEMO_NAME)
     if not refresh:
-        entry = _load(memo_path).get(key)
+        entry = _cached(key, memo_dir)
         if isinstance(entry, dict) and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64:
             return entry["sha256"], entry.get("utc") or "unknown-time"
     hexdigest = hasher(os.path.realpath(path))
@@ -73,14 +97,14 @@ def digest(path, memo_dir, refresh=False, hasher=sha256_file):
 
 
 def rank_digest(path, memo_dir):
-    """Rank processes other than the launcher/rank 0: read the entry the
-    launcher wrote; a miss is an error named here, never a silent re-hash."""
-    entry = _load(os.path.join(memo_dir, MEMO_NAME)).get(stat_key(path))
+    entry = _cached(stat_key(path), memo_dir)
     if not (isinstance(entry, dict) and isinstance(entry.get("sha256"), str)):
-        raise RuntimeError("weights digest memo miss in a rank process: the launching process digests before ranks start (%s)" % path)
+        raise RuntimeError(
+            "cached checksum not found for weights file %s. The launching process must compute "
+            "it before the ranks start" % path
+        )
     return entry["sha256"], entry.get("utc") or "unknown-time"
 
 
 def word(status, cached_utc):
-    """status ('pinned' | 'unknown' | the kit's own word) + ' (cached digest <utc>)' when served from the memo."""
-    return status if cached_utc is None else "%s (cached digest %s)" % (status, cached_utc)
+    return status if cached_utc is None else "%s (checksum cached at %s)" % (status, cached_utc)

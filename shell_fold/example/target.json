@@ -1,0 +1,15 @@
+{
+  "group": "I",
+  "entities": [
+    {
+      "sequence": "GIALGMIETRGLVPAIEAADAMTKAAEVRLVGRQFVGGGYVTVLVRGETGAVNAAVRAGADACERVGDGLVAAHIIARVHSEVENILPKAPQ",
+      "copies": 2,
+      "msa": "CsoS1A.a3m"
+    },
+    {
+      "sequence": "MKIMQVEKTLVSTNRIADMGHKPLLVVWEKPGAPRQVAVDAIGCIPGDWVLCVGSSAAREAAGSKSYPSDLTIIGIIDQWN",
+      "copies": 1,
+      "msa": "CsoS4A.a3m"
+    }
+  ]
+}

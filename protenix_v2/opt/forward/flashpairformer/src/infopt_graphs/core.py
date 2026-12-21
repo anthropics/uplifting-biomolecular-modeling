@@ -1,29 +1,13 @@
-"""infopt_graphs.core — engine-agnostic CUDA-graph capture with static buffers and exact-shape caching.
+"""CUDA-graph capture with static input buffers, cached per exact input signature.
 
-Design (see README.md):
-  * GraphedFunction(fn, family=..., warmup=1, pool="shared"|"private", clone_outputs=True)
-        A callable cache: on each call the input pytree (dicts / lists / tuples / tensors / python scalars) is reduced
-        to a static SIGNATURE (per tensor: shape, dtype, device, strides; non-tensor leaves: their value).  The first call
-        for a signature WARMS UP fn on a side stream, CAPTURES it into a torch.cuda.CUDAGraph with static input buffers
-        (allocated with the same shape/dtype/STRIDES as the example so kernel selection matches eager), and replays it.
-        Later calls with the same signature copy the new leaves into the static buffers (a D2D copy, no sync) and replay.
-        Tensor leaves registered as `constant` (identity-tracked) are not copied when the same object is passed again.
-  * Fallback: if capture fails (an op that synchronizes / allocates outside the caching allocator / uses the host), the
-        signature is marked `unsupported`, the error (with the Python site from the sync census) is logged, and the call
-        runs eagerly — the integration never changes results silently.
-  * RNG: the captured region must not consume random numbers (audit.RNGGuard is applied during warm-up); random tensors
-        are inputs, drawn OUTSIDE in the engine's stock order.
-  * Memory: graphs of one `family` may share one memory pool (torch.cuda.graph_pool_handle()).  Rule that makes sharing
-        safe: the outputs of a replay are consumed (cloned, default) before any other graph of the family is replayed, and
-        graphs are never replayed concurrently.  `graph_memory()` reports the reserved bytes per entry (measured at capture
-        as the private-pool growth).
-  * Eviction: LRU by `max_entries`; entries release their graph and static buffers.
-
-Functional helpers: `signature_of(tree)`, `static_like(tree)`, `copy_into(static_tree, tree)`.
+Calls whose signature cannot be captured run eagerly. Captured code must not draw random numbers.
+With a shared pool, consume replay outputs before replaying another graph in that pool, and never
+replay concurrently.
 """
+
 from __future__ import annotations
 
-from opt_core.oom import is_oom   # a broad handler that reroutes around a lever re-raises device out-of-memory first (opt_core.oom.is_oom)
+from opt_core.oom import is_oom
 import collections
 import contextlib
 import logging
@@ -40,9 +24,6 @@ from opt_core.tools.graph_audit.audit import RNGGuard, SyncCensus
 log = logging.getLogger("infopt_graphs")
 
 
-# ----------------------------------------------------------------------------------------------------------------------
-# pytree <-> signature / static buffers
-# ----------------------------------------------------------------------------------------------------------------------
 def _leaf_sig(x: Any) -> Hashable:
     if isinstance(x, torch.Tensor):
         return ("T", tuple(x.shape), str(x.dtype), x.device.type, tuple(x.stride()), bool(x.requires_grad))
@@ -63,7 +44,6 @@ def signature_of(tree: Any) -> Tuple[Hashable, ...]:
 
 
 def _is_nod(t: torch.Tensor) -> bool:
-    # exact check: sort strides descending with sizes and check tiling
     sz, st = list(t.shape), list(t.stride())
     order = sorted(range(len(sz)), key=lambda i: (st[i], sz[i]))
     expect = 1
@@ -77,8 +57,11 @@ def _is_nod(t: torch.Tensor) -> bool:
 
 
 def static_like(tree: Any, constants: Optional[set] = None) -> Any:
-    """Allocate static buffers with the example's shape/dtype/device/strides for every tensor leaf (constants by id are
-    kept by reference).  Non-tensor leaves are kept as-is."""
+    """Allocate static buffers shaped like the tensor leaves of `tree`.
+
+    Leaves whose id is in `constants` are kept by reference. Dense strided leaves keep their strides
+    so kernel selection matches eager.
+    """
     leaves, spec = tree_flatten(tree)
     out = []
     for l in leaves:
@@ -95,7 +78,10 @@ def static_like(tree: Any, constants: Optional[set] = None) -> Any:
 
 
 def copy_into(static_tree: Any, tree: Any, skip_same_object: bool = True) -> int:
-    """Copy every tensor leaf of `tree` into the corresponding static leaf (D2D, no host sync). Returns #copies."""
+    """Copy tensor leaves of `tree` into `static_tree` without a host sync.
+
+    Returns the number of tensors copied.
+    """
     sl, _ = tree_flatten(static_tree)
     tl, _ = tree_flatten(tree)
     assert len(sl) == len(tl), "pytree mismatch"
@@ -109,9 +95,6 @@ def copy_into(static_tree: Any, tree: Any, skip_same_object: bool = True) -> int
     return n
 
 
-# ----------------------------------------------------------------------------------------------------------------------
-# captured entry
-# ----------------------------------------------------------------------------------------------------------------------
 @dataclass
 class GraphEntry:
     signature: Tuple
@@ -128,11 +111,11 @@ class GraphEntry:
 
 
 class PoolRegistry:
-    """Shared graph memory pools per family.  A torch.cuda.graph_pool_handle() may only be reused for a new capture while at
-    least one graph captured into it is still alive (CUDACachingAllocator::beginAllocateToPool asserts use_count > 0 for a
-    known mempool id; violating it leaves the CUDA RNG generator in 'capturing' state -> every later torch.randn on CUDA fails
-    with 'Offset increment outside graph capture').  acquire() returns the family handle (fresh if no graph is alive);
-    release() must be called when a graph of the family is dropped."""
+    """Track shared graph memory pools per family.
+
+    Call release() whenever a graph is dropped. Reusing a pool with no live graphs leaves PyTorch's
+    CUDA RNG stuck in capture mode.
+    """
 
     def __init__(self):
         self.handles: Dict[str, Any] = {}
@@ -159,9 +142,7 @@ POOLS = PoolRegistry()
 
 
 def _recover_generator_after_failed_capture():
-    """If capture_begin raised AFTER the default CUDA generator's capture_prologue (e.g. the allocator pool assert), the
-    generator stays flagged 'capturing' and all later RNG calls fail.  A successful trivial capture runs capture_epilogue
-    and clears the flag.  Numerics-free (the dummy graph is discarded; the generator offset is not advanced)."""
+    """Clear the CUDA generator's capturing flag after a failed capture."""
     try:
         g = torch.cuda.CUDAGraph()
         s = torch.cuda.Stream()
@@ -180,16 +161,32 @@ def _recover_generator_after_failed_capture():
         return False
 
 
-@contextlib.contextmanager
-def capture_context(graph: torch.cuda.CUDAGraph, pool=None, stream: Optional[torch.cuda.Stream] = None, gc_collect: Optional[bool] = None):
-    """Like torch.cuda.graph(g, pool, stream) but WITHOUT the gc.collect() + torch.cuda.empty_cache() that torch.cuda.graph
-    runs before every capture (on a large heap those two calls dominate the capture time).  Controlled by INFOPT_GRAPHS_GC (default 0 = skip; 1 = torch's default behaviour).  The capture itself is
-    identical: capture_begin/capture_end on a side stream that waits on the current stream."""
+def _end_failed_capture(graph):
+    with contextlib.suppress(RuntimeError):
+        if torch.cuda.is_current_stream_capturing():
+            graph.capture_end()
+            return
+    _recover_generator_after_failed_capture()
+
+
+def capture_call(
+    graph: torch.cuda.CUDAGraph,
+    fn: Callable[[], Any],
+    pool=None,
+    stream: Optional[torch.cuda.Stream] = None,
+    gc_collect: Optional[bool] = None,
+):
+    """Capture fn() like torch.cuda.graph(g, pool, stream), but skip gc.collect() and empty_cache().
+
+    Set INFOPT_GRAPHS_GC=1 to run them.
+    """
     if gc_collect is None:
         import os
+
         gc_collect = os.environ.get("INFOPT_GRAPHS_GC", "0") not in ("0", "false", "off")
     if gc_collect:
         import gc
+
         gc.collect()
         torch.cuda.empty_cache()
     s = stream or torch.cuda.Stream()
@@ -201,33 +198,24 @@ def capture_context(graph: torch.cuda.CUDAGraph, pool=None, stream: Optional[tor
                 graph.capture_begin()
             else:
                 graph.capture_begin(pool=pool)
-        except Exception:
-            _recover_generator_after_failed_capture()
+            out = fn()
+            graph.capture_end()
+        except BaseException:
+            _end_failed_capture(graph)
             raise
-        ok = False
-        try:
-            yield graph
-            ok = True
-        finally:
-            try:
-                graph.capture_end()
-            except Exception:
-                _recover_generator_after_failed_capture()
-                if ok:
-                    raise
     torch.cuda.current_stream().wait_stream(s)
+    return out
 
 
 def _autocast_nocache():
-    """Re-enter the caller's CUDA autocast state with the weight-cast cache DISABLED.
-    Rationale: autocast caches fp32->bf16 weight casts for the lifetime of the outermost autocast context.  A graph captured
-    while such a cache is populated would read cached casts that are freed when the context exits -> a later replay reads
-    freed memory.  With cache_enabled=False every cast is (re)captured as a kernel inside the graph (cheap, weights are
-    small) and the graph is self-contained."""
+    """Return a context that disables autocast's weight cache.
+
+    Otherwise graph replays would read cached weights after autocast has freed them.
+    """
     try:
         enabled = torch.is_autocast_enabled("cuda")
         dtype = torch.get_autocast_dtype("cuda")
-    except TypeError:  # older torch
+    except TypeError:  # Fallback for older torch versions without the device-type argument.
         enabled = torch.is_autocast_enabled()
         dtype = torch.get_autocast_gpu_dtype()
     if not enabled:
@@ -236,16 +224,27 @@ def _autocast_nocache():
 
 
 class GraphedFunction:
-    """Cache of captured CUDA graphs for `fn`, keyed by the static signature of the call arguments.
+    """Cache CUDA graphs of `fn`, keyed by the static signature of its arguments.
 
-    First call for a signature: warm-up run on a side stream (its OUTPUTS are returned to the caller — nothing is wasted),
-    then capture; later calls: copy inputs into the static buffers, replay, return (clones of) the static outputs."""
+    The first call for a signature returns the warm-up output. Later calls replay.
+    """
 
-
-    def __init__(self, fn: Callable, name: str = "fn", family: str = "default", warmup: int = 2, pool: str = "shared",
-                 clone_outputs: bool = True, max_entries: int = 16, constants: Optional[List[torch.Tensor]] = None,
-                 enabled: bool = True, rng_guard: bool = True, sync_audit: bool = True, on_capture: Optional[Callable] = None,
-                 accept: Optional[Callable[..., bool]] = None):
+    def __init__(
+        self,
+        fn: Callable,
+        name: str = "fn",
+        family: str = "default",
+        warmup: int = 2,
+        pool: str = "shared",
+        clone_outputs: bool = True,
+        max_entries: int = 16,
+        constants: Optional[List[torch.Tensor]] = None,
+        enabled: bool = True,
+        rng_guard: bool = True,
+        sync_audit: bool = True,
+        on_capture: Optional[Callable] = None,
+        accept: Optional[Callable[..., bool]] = None,
+    ):
         self.fn = fn
         self.name = name
         self.family = family
@@ -258,18 +257,16 @@ class GraphedFunction:
         self.rng_guard = rng_guard
         self.sync_audit = sync_audit
         self.on_capture = on_capture
-        self.accept = accept  # accept(*args, **kwargs) -> bool: False => run eagerly (e.g. training mode, unsupported flags)
+        self.accept = accept  # Calls for which `accept` returns False run eagerly.
         self.entries: "collections.OrderedDict[Tuple, GraphEntry]" = collections.OrderedDict()
         self.stats = collections.Counter()
         self.events: List[Dict[str, Any]] = []
 
-    # -- pools
     def _pool(self):
         if self.pool_mode == "private":
             return None
         return POOLS.acquire(self.family)
 
-    # -- public
     def __call__(self, *args, **kwargs):
         if not self.enabled or (self.accept is not None and not self.accept(*args, **kwargs)):
             self.stats["eager_disabled"] += 1
@@ -313,15 +310,13 @@ class GraphedFunction:
             del old
 
     def clear(self):
-        """Drop all graphs (and release their pool shares)."""
+        """Drop all cached graphs and release their references to shared pools."""
         self.max_entries, m = 0, self.max_entries
         self._evict()
         self.max_entries = m
 
-    # -- capture
     def _capture(self, sig, args, kwargs):
-        """Returns (entry, output_of_the_warmup_run).  The warm-up run IS the computation for this call (numerically the
-        plain eager call); the capture that follows records the same kernels for later replays."""
+        """Warm up and capture `fn`, returning (entry, warm-up output)."""
         t0 = time.time()
         static_args, static_kwargs = static_like((args, kwargs), self.constants)
         copy_into((static_args, static_kwargs), (args, kwargs))
@@ -335,7 +330,7 @@ class GraphedFunction:
             with torch.cuda.stream(s), _autocast_nocache():
                 for i in range(max(1, self.warmup)):
                     if i > 0:
-                        copy_into((static_args, static_kwargs), (args, kwargs))  # fn may mutate its inputs in place
+                        copy_into((static_args, static_kwargs), (args, kwargs))  # `fn` may mutate its inputs in place.
                     with RNGGuard(raise_on_use=False) as rg, SyncCensus(mode="warn") as sc:
                         first_out = self.fn(*static_args, **static_kwargs)
                     audit_rep[f"pass{i + 1}"] = {"syncs": sc.report(), "rng_consumed": rg.consumed}
@@ -344,15 +339,23 @@ class GraphedFunction:
             torch.cuda.current_stream().wait_stream(s)
             torch.cuda.synchronize()
         except Exception as ex:  # noqa
-            if is_oom(ex): raise
+            if is_oom(ex):
+                raise
             msg = f"{type(ex).__name__}: {str(ex)[:300]}"
-            self.events.append({"event": "warmup_failed", "name": self.name, "error": msg, "trace": traceback.format_exc()[-2000:]})
-            log.warning("[infopt_graphs] %s: warm-up/audit failed, eager fallback for this signature: %s", self.name, msg)
+            self.events.append(
+                {"event": "warmup_failed", "name": self.name, "error": msg, "trace": traceback.format_exc()[-2000:]}
+            )
+            log.warning(
+                "[infopt_graphs] %s: CUDA graph warm-up or check failed, falling back to eager execution for "
+                "this input signature: %s",
+                self.name,
+                msg,
+            )
             torch.cuda.synchronize()
             ent = GraphEntry(sig, None, None, None, None, 0.0, time.time() - t0, 0, unsupported=msg)
             self.entries[sig] = ent
             return ent, None
-        # the warm-up output may alias the static input buffers (in-place fns): detach it from them by cloning
+        # Clone the warm-up output, which may alias the static input buffers.
         leaves, spec = tree_flatten(first_out)
         first_out = tree_unflatten([l.clone() if isinstance(l, torch.Tensor) else l for l in leaves], spec)
         copy_into((static_args, static_kwargs), (args, kwargs))  # restore inputs mutated in place by the warm-up
@@ -361,15 +364,23 @@ class GraphedFunction:
         reserved0 = torch.cuda.memory_reserved()
         g = torch.cuda.CUDAGraph()
         try:
-            with _autocast_nocache(), capture_context(g, pool=pool, stream=s):
-                static_out = self.fn(*static_args, **static_kwargs)
+            with _autocast_nocache():
+                static_out = capture_call(g, lambda: self.fn(*static_args, **static_kwargs), pool=pool, stream=s)
         except Exception as ex:  # noqa
-            if is_oom(ex): raise
+            if is_oom(ex):
+                raise
             msg = f"{type(ex).__name__}: {str(ex)[:300]}"
-            self.events.append({"event": "capture_failed", "name": self.name, "error": msg, "trace": traceback.format_exc()[-2000:]})
+            self.events.append(
+                {"event": "capture_failed", "name": self.name, "error": msg, "trace": traceback.format_exc()[-2000:]}
+            )
             if pool is not None:
                 POOLS.release(self.family)
-            log.warning("[infopt_graphs] %s: capture failed, eager fallback for this signature: %s", self.name, msg)
+            log.warning(
+                "[infopt_graphs] %s: CUDA graph capture failed, falling back to eager execution for "
+                "this input signature: %s",
+                self.name,
+                msg,
+            )
             del g
             torch.cuda.synchronize()
             ent = GraphEntry(sig, None, None, None, None, time.time() - t1, warm_s, 0, unsupported=msg)
@@ -381,15 +392,23 @@ class GraphedFunction:
         e = GraphEntry(sig, g, static_args, static_kwargs, static_out, cap_s, warm_s, growth)
         self.entries[sig] = e
         self.stats["captures"] += 1
-        ev = {"event": "captured", "name": self.name, "family": self.family, "warmup_s": round(warm_s, 4), "capture_s": round(cap_s, 4),
-              "pool_growth_mb": round(growth / 1e6, 1), "n_entries": len(self.entries), "audit": audit_rep,
-              "sig_tensors": [l for l in sig[1:] if isinstance(l, tuple) and l and l[0] == "T"][:6]}
+        ev = {
+            "event": "captured",
+            "name": self.name,
+            "family": self.family,
+            "warmup_s": round(warm_s, 4),
+            "capture_s": round(cap_s, 4),
+            "pool_growth_mb": round(growth / 1e6, 1),
+            "n_entries": len(self.entries),
+            "audit": audit_rep,
+            "sig_tensors": [l for l in sig[1:] if isinstance(l, tuple) and l and l[0] == "T"][:6],
+        }
         self.events.append(ev)
         if self.on_capture:
             self.on_capture(ev)
         return e, first_out
 
-    # -- teacher-forced parity on identical inputs (eager twice = floor, replay once)
+    # Compare a replay against eager execution on identical inputs.
     def teacher_forced_check(self, *args, **kwargs) -> Dict[str, Any]:
         sig = signature_of((args, kwargs))
         e = self.entries.get(sig)
@@ -417,30 +436,43 @@ class GraphedFunction:
         self.events.append({"event": "teacher_forced", **rec})
         return rec
 
-    # -- introspection
     def graph_memory(self) -> Dict[str, Any]:
-        return {"entries": len(self.entries), "pool_growth_mb_per_entry": [round(e.pool_growth_bytes / 1e6, 1) for e in self.entries.values()],
-                "unsupported": sum(1 for e in self.entries.values() if e.unsupported)}
+        return {
+            "entries": len(self.entries),
+            "pool_growth_mb_per_entry": [round(e.pool_growth_bytes / 1e6, 1) for e in self.entries.values()],
+            "unsupported": sum(1 for e in self.entries.values() if e.unsupported),
+        }
 
     def summary(self) -> Dict[str, Any]:
-        return {"name": self.name, "family": self.family, "pool": self.pool_mode, "stats": dict(self.stats), "memory": self.graph_memory(),
-                "capture_times_s": [round(e.capture_s, 4) for e in self.entries.values()],
-                "warmup_times_s": [round(e.warmup_s, 4) for e in self.entries.values()],
-                "audits": [e.get("audit") for e in self.events if e["event"] == "captured"][:8],
-                "teacher_forced": [e for e in self.events if e["event"] == "teacher_forced"][-10:],
-                "events": [e for e in self.events if e["event"] not in ("captured", "teacher_forced")][:10]}
+        return {
+            "name": self.name,
+            "family": self.family,
+            "pool": self.pool_mode,
+            "stats": dict(self.stats),
+            "memory": self.graph_memory(),
+            "capture_times_s": [round(e.capture_s, 4) for e in self.entries.values()],
+            "warmup_times_s": [round(e.warmup_s, 4) for e in self.entries.values()],
+            "audits": [e.get("audit") for e in self.events if e["event"] == "captured"][:8],
+            "teacher_forced": [e for e in self.events if e["event"] == "teacher_forced"][-10:],
+            "events": [e for e in self.events if e["event"] not in ("captured", "teacher_forced")][:10],
+        }
 
 
-# ----------------------------------------------------------------------------------------------------------------------
-# explicit static-buffer graph (for loops where the graph updates its own state in place, e.g. a diffusion step)
-# ----------------------------------------------------------------------------------------------------------------------
 class StaticGraph:
-    """Lower-level API: you own the static buffers.  `capture(fn)` warms up and captures `fn()` (a closure over your static
-    buffers); `replay()` runs it.  `fn` may mutate its static inputs in place (e.g. x.copy_(x_new)) so that no output
-    copy is needed between steps."""
+    """Capture `fn()` over caller-owned static buffers and replay it.
 
-    def __init__(self, name: str = "graph", family: str = "default", pool: str = "shared", warmup: int = 1,
-                 rng_guard: bool = True, sync_audit: bool = True):
+    `fn` may update those buffers in place.
+    """
+
+    def __init__(
+        self,
+        name: str = "graph",
+        family: str = "default",
+        pool: str = "shared",
+        warmup: int = 1,
+        rng_guard: bool = True,
+        sync_audit: bool = True,
+    ):
         self.name, self.family, self.pool_mode, self.warmup = name, family, pool, warmup
         self.rng_guard, self.sync_audit = rng_guard, sync_audit
         self.graph: Optional[torch.cuda.CUDAGraph] = None
@@ -469,16 +501,20 @@ class StaticGraph:
         pool = None if self.pool_mode == "private" else POOLS.acquire(self.family)
         g = torch.cuda.CUDAGraph()
         try:
-            with _autocast_nocache(), capture_context(g, pool=pool, stream=s):
-                self.out = fn()
+            with _autocast_nocache():
+                self.out = capture_call(g, fn, pool=pool, stream=s)
         except Exception:
             if pool is not None:
                 POOLS.release(self.family)
             raise
         torch.cuda.synchronize()
         self.graph = g
-        self.info = {"warmup_s": round(warm_s, 4), "capture_s": round(time.time() - t1, 4),
-                     "pool_growth_mb": round((torch.cuda.memory_reserved() - reserved0) / 1e6, 1), "audit": audit_rep}
+        self.info = {
+            "warmup_s": round(warm_s, 4),
+            "capture_s": round(time.time() - t1, 4),
+            "pool_growth_mb": round((torch.cuda.memory_reserved() - reserved0) / 1e6, 1),
+            "audit": audit_rep,
+        }
         return self
 
     def replay(self):
@@ -488,4 +524,5 @@ class StaticGraph:
 
 def graphs_enabled() -> bool:
     import os
+
     return os.environ.get("INFOPT_GRAPHS", "1") not in ("0", "false", "False", "off")

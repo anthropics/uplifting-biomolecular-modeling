@@ -1,39 +1,35 @@
-"""``run.sh install --weights DIR [--variant V]``: upstream's own files fetched into DIR the way upstream distributes them, then digest-checked
-against stock/PINS.json (the digesting is stock/check_pins.py's ``check_weights``). A file already in DIR is kept and only checked; nothing is
-deleted or fetched twice.
+"""Clone ProteinMPNN at the pinned commit and verify its weight checksums.
 
-Variants soluble | vanilla (``--variant`` absent or either name — one checkout serves both): DIR becomes the stock ProteinMPNN checkout. Code and
-repository weights are one git repository upstream, so the fetch is ``git clone <upstream.repo> DIR`` then ``git -C DIR checkout <upstream.commit>``
-(stock/PINS.json "upstream"; the clone keeps its .git: the .fa header names ``git rev-parse HEAD``). A DIR that already holds protein_mpnn_run.py is
-kept as it is (a HEAD other than the pinned commit is reported, as ``run.sh check`` reports it). Both repository weight sets (PINS.json "weights":
-soluble_model_weights/v_48_020.pt, vanilla_model_weights/v_48_020.pt) are then digested. DIR is your MPNN_DIR.
-Exit 0 with one ``WEIGHTS OK`` line naming the variable to export; exit 1 with a ``WEIGHTS FAILED`` line (the fetch could not run) or one
-``WEIGHTS REFUSED`` line per pinned file that is absent or whose sha256 is not stock/PINS.json's (the file is left in place).
+An existing checkout in DIR is kept and only checked. The clone keeps .git because ProteinMPNN
+records the commit in its .fa output headers.
 
     python -m proteinmpnn_opt.weights DIR [--variant soluble|vanilla]
 """
+
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import stack
+from . import stack, upstream
 from .modes import VARIANTS
 
-ENV_BASE = "MPNN_DIR"
+ENV_CLONE = "MPNN_DIR"
 
 
 class WeightsError(Exception):
-    """The fetch could not run (a tool absent, a directory that cannot take the clone, upstream's command failed)."""
+    """Raised when the ProteinMPNN checkout cannot be fetched."""
 
 
 def check_pins_module():
-    """stock/check_pins.py as a module: the tree's one digest checker (check_weights, git_head) — standard library only."""
     path = os.path.join(stack.stock_dir(), "check_pins.py")
     spec = importlib.util.spec_from_file_location("proteinmpnn_stock_check_pins", path)
     mod = importlib.util.module_from_spec(spec)
@@ -42,61 +38,90 @@ def check_pins_module():
 
 
 def _run(cmd: List[str], what: str) -> None:
-    """One upstream command; its output relayed on stderr, a non-zero exit a WeightsError naming the command and its last words."""
     r = subprocess.run(cmd, text=True, capture_output=True)
     words = ((r.stdout or "") + (r.stderr or "")).strip()
     if words:
         print(words, file=sys.stderr)
     if r.returncode != 0:
-        raise WeightsError(f"{what} failed (rc {r.returncode}): {' '.join(cmd)}" + (f" — {words[-600:]}" if words else ""))
+        raise WeightsError(
+            f"{what} failed with exit code {r.returncode}: {' '.join(cmd)}" + (f" ({words[-600:]})" if words else "")
+        )
 
 
-# ------------------------------------------------------------------------------------------------ base variants: the ProteinMPNN checkout
 def fetch_checkout(cp, pins: dict, dest: str) -> str:
-    """The stock checkout at ``dest``: kept when protein_mpnn_run.py is there, else cloned at the pinned commit. Returns the one line saying which."""
+    """Clone ProteinMPNN at the pinned commit unless `dest` has a checkout."""
     up = pins["upstream"]
     if os.path.isfile(os.path.join(dest, "protein_mpnn_run.py")):
         head = cp.git_head(dest)
-        at = f"HEAD {head[:8]}" if head else "not a git checkout: the .fa header will say git_hash=unknown"
-        pin = "" if head == up["commit"] else f"; the pinned commit is {up['commit'][:8]}"
-        return f"kept: {dest} already holds protein_mpnn_run.py ({at}{pin})"
+        at = f"commit {head[:8]}" if head else "git can't read its commit"
+        pin = "" if head == up["commit"] else f"; the tested commit is {up['commit'][:8]}"
+        return f"using the existing ProteinMPNN clone in {dest} ({at}{pin}). {upstream.UNCHECKED}"
     if os.path.isdir(dest) and os.listdir(dest):
-        raise WeightsError(f"{dest} is not empty and holds no protein_mpnn_run.py — nothing is cloned over it (name an absent or empty directory, or your ProteinMPNN clone)")
+        raise WeightsError(
+            f"{dest} is not empty and does not contain protein_mpnn_run.py. Use a new or empty folder, or your "
+            "existing ProteinMPNN clone"
+        )
     git = shutil.which("git")
     if not git:
-        raise WeightsError(f"git is not on PATH: upstream distributes ProteinMPNN, code and weights, as a git repository ({up['install']})")
-    _run([git, "clone", "--quiet", up["repo"], dest], "the clone")
-    _run([git, "-C", dest, "checkout", "--quiet", up["commit"]], "the checkout of the pinned commit")
+        raise WeightsError(
+            "git is not on PATH. Install git and try again, or copy a ProteinMPNN clone from another "
+            f"machine ({up['install']})"
+        )
+    # Pin the commit in a temporary clone, since git won't run in `dest` if another user owns it.
+    with tempfile.TemporaryDirectory(dir=stack.temp_root()) as copy:
+        _run([git, "clone", "--quiet", "--bare", up["repo"], copy], "cloning ProteinMPNN")
+        _run([git, "--git-dir", copy, "update-ref", "HEAD", up["commit"]], "finding the tested commit")
+        _run([git, "clone", "--quiet", "--origin", "origin", copy, dest], "checking out the tested commit")
+        # Pass --git-dir so this works even if the current directory is inside a broken repo.
+        _run(
+            [
+                git, "--git-dir", copy, "config", "--file", os.path.join(dest, ".git", "config"),
+                "remote.origin.url", up["repo"],
+            ],
+            "setting the clone's remote URL",
+        )
     return f"cloned {up['repo']} into {dest} at {up['commit'][:8]}"
 
 
 def check_checkout_weights(cp, pins: dict, dest: str) -> Tuple[List[str], List[str]]:
-    """(ok, refused): the repository weight sets of PINS.json "weights" under ``dest``, each digested by check_pins.check_weights."""
+    """Check the pinned weight files and return (ok, errors)."""
     ok, bad = [], []
-    for key, ent in pins["weights"].items():
+    for ent in pins["weights"].values():
         wbad, rec = cp.check_weights(pins, os.path.join(dest, ent["path"]))
         if wbad:
-            bad.append(f"{ent['path']}: absent under {dest}")
+            bad.append(
+                f"{ent['path']}: file not found in {dest}. Restore it, or use a new folder to "
+                "download ProteinMPNN again"
+            )
         elif rec["sha256"] != ent["sha256"]:
-            bad.append(f"{ent['path']}: sha256 {rec['sha256'][:12]} is not stock/PINS.json's {ent['sha256'][:12]} (weights.{key}) — left in place")
+            bad.append(
+                f"{ent['path']}: sha256 {rec['sha256'][:12]} does not match the expected {ent['sha256'][:12]}. "
+                "The file was left in place. Restore the original, or use a new folder to download ProteinMPNN again"
+            )
         else:
             ok.append(ent["path"])
     return ok, bad
 
 
-# ------------------------------------------------------------------------------------------------ entry
 def main(argv: Optional[List[str]] = None, pins: Optional[dict] = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m proteinmpnn_opt.weights", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("dir", help="the ProteinMPNN checkout to make or check (your MPNN_DIR; it serves both weight sets)")
-    p.add_argument("--variant", default=None, choices=list(VARIANTS), help="which upstream's files (default: the ProteinMPNN checkout, serving soluble and vanilla)")
+    p = argparse.ArgumentParser(
+        prog="python -m proteinmpnn_opt.weights",
+        description=(
+            "Clone ProteinMPNN (code and weights) into a folder if it isn't there yet, and verify the checksums of "
+            "the default vanilla and soluble weights. Existing files are never changed. Exits with code 1 if the "
+            "download or the check fails."
+        ),
+    )
+    p.add_argument("dir", help="a new or empty folder, or an existing ProteinMPNN clone. Set MPNN_DIR to it afterward")
+    p.add_argument("--variant", default=None, choices=list(VARIANTS), help="has no effect, since the clone includes both")
     a = p.parse_args(argv)
-    dest = os.path.abspath(a.dir)
+    dest = str(Path(a.dir).absolute())  # Don't collapse `..`, which may come after a symlink.
     pins = pins if pins is not None else stack.pins()
     cp = check_pins_module()
     try:
         how = fetch_checkout(cp, pins, dest)
         ok, bad = check_checkout_weights(cp, pins, dest)
-        tail = f" — export {ENV_BASE}={dest}"
+        tail = f". To use them, run: export {ENV_CLONE}={shlex.quote(dest)}"
     except WeightsError as e:
         print(f"WEIGHTS FAILED: {e}", file=sys.stderr)
         return 1
@@ -105,7 +130,7 @@ def main(argv: Optional[List[str]] = None, pins: Optional[dict] = None) -> int:
         for line in bad:
             print(f"WEIGHTS REFUSED: {line}", file=sys.stderr)
         return 1
-    print(f"WEIGHTS OK: {len(ok)}/{len(ok)} pinned files match stock/PINS.json under {dest}{tail}")
+    print(f"WEIGHTS OK: {len(ok)}/{len(ok)} files verified in {dest}{tail}")
     return 0
 
 

@@ -1,7 +1,6 @@
-# The offload add-on's import hook (the `big` mode's entry hook on one GPU; executed by openfold3_ob0_opt's activation or, on the
-# PYTHONPATH route, by the interpreter at start-up). After `openfold3.projects.of3_all_atom.model` executes -> of3_offload.apply_core();
-# after `...runner` -> apply_runner(). A failed hook raises (always strict). OF3O_KIT_LEVERS=<dir> names the fast_inference add-on's
-# of3_levers directory whose sitecustomize.py is executed next (the line's other levers: fast_init), exported by the package's resolver.
+# Run `of3_offload` hooks after OpenFold3's model and runner modules are imported.
+#
+# If OF3O_KIT_LEVERS is set, also run the sitecustomize.py in that directory.
 import importlib.abc
 import importlib.util
 import os
@@ -36,6 +35,7 @@ class _PostImportFinder(importlib.abc.MetaPathFinder):
             if _here not in sys.path:
                 sys.path.insert(0, _here)
             import of3_offload
+
             getattr(of3_offload, _HOOKS[_name])()
 
         spec.loader.exec_module = exec_module
@@ -48,7 +48,10 @@ _chain = os.environ.get("OF3O_KIT_LEVERS", "")
 if _chain:
     _hook = os.path.join(_chain, "sitecustomize.py")
     if not os.path.isfile(_hook):
-        raise RuntimeError(f"[of3o] OF3O_KIT_LEVERS={_chain!r}: no sitecustomize.py there")
+        raise RuntimeError(f"[of3o] OF3O_KIT_LEVERS={_chain!r}: sitecustomize.py not found in this directory")
     if _chain not in sys.path:
         sys.path.insert(1, _chain)
-    exec(compile(open(_hook).read(), _hook, "exec"), {"__name__": "openfold3_ob0_opt_hook_fast_inference", "__file__": _hook})
+    exec(
+        compile(open(_hook).read(), _hook, "exec"),
+        {"__name__": "openfold3_ob0_opt_hook_fast_inference", "__file__": _hook},
+    )

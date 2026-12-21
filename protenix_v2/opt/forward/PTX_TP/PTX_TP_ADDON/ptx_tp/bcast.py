@@ -1,13 +1,5 @@
-"""ptx_tp.bcast -- broadcast helpers (no protenix imports).
+"""Broadcast nested containers of tensors across ranks."""
 
-  broadcast_obj(obj, src=0)                      any picklable object (torch.distributed.broadcast_object_list)
-  broadcast_tensordict(d, src=0, device=None)    nested dict/list/tuple of tensors + plain metadata: structure and non-tensor leaves
-                                                 travel pickled; tensors travel by dist.broadcast on `device` (cuda for NCCL, cpu for
-                                                 gloo). On src the ORIGINAL object is returned untouched (so the sender keeps stock
-                                                 CPU tensors and its code path is unchanged); receivers get tensors on `device`
-                                                 (or moved back to the sender's original device type when keep_device=False).
-  tensordict_checksum(d) -> {path: (numel,sum,xor)}   bitwise fingerprints of every tensor leaf (debug equality asserts across ranks)
-Works without a process group (identity)."""
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
@@ -21,11 +13,16 @@ _TKEY = "__ptx_tp_tensor__"
 
 
 def _flatten(obj, tensors, path=""):
-    """Replace tensor leaves by placeholders {_TKEY: idx, shape, dtype, device_type}; collect tensors in order."""
     if isinstance(obj, torch.Tensor):
         idx = len(tensors)
         tensors.append(obj)
-        return {_TKEY: idx, "shape": tuple(obj.shape), "dtype": str(obj.dtype).replace("torch.", ""), "dev": obj.device.type, "path": path}
+        return {
+            _TKEY: idx,
+            "shape": tuple(obj.shape),
+            "dtype": str(obj.dtype).replace("torch.", ""),
+            "dev": obj.device.type,
+            "path": path,
+        }
     if isinstance(obj, dict):
         return {k: _flatten(v, tensors, f"{path}/{k}") for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -62,16 +59,23 @@ def _iter_placeholders(meta):
 
 
 def comm_device() -> torch.device:
-    """Device tensors must live on for the default group's collectives (cuda for nccl, cpu for gloo)."""
+    """Return the device that the default group's collectives need."""
     if is_dist() and dist.get_backend() == "nccl":
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")
 
 
-def broadcast_tensordict(d: Any = None, src: int = 0, device: Optional[torch.device] = None, keep_device: bool = True,
-                         coalesce_bytes: int = 64 << 20) -> Any:
-    """Broadcast a nested container of tensors from `src` to all ranks. Small tensors are coalesced into byte buffers of
-    <= coalesce_bytes to avoid thousands of tiny collectives; large tensors go one by one. Returns the object on every rank."""
+def broadcast_tensordict(
+    d: Any = None,
+    src: int = 0,
+    device: Optional[torch.device] = None,
+    keep_device: bool = True,
+    coalesce_bytes: int = 64 << 20,
+) -> Any:
+    """Broadcast a nested container of tensors from `src` and return it on every rank.
+
+    The `src` rank gets its original object back.
+    """
     if not is_dist():
         return d
     rank = dist.get_rank()
@@ -81,7 +85,6 @@ def broadcast_tensordict(d: Any = None, src: int = 0, device: Optional[torch.dev
     meta = broadcast_obj(meta, src=src)
     phs = sorted(_iter_placeholders(meta), key=lambda p: p[_TKEY])
     out_tensors: list = [None] * len(phs)
-    # partition: big tensors individually, small ones coalesced (as uint8 views) in order
     small, small_bytes = [], 0
 
     def flush_small():
@@ -89,8 +92,14 @@ def broadcast_tensordict(d: Any = None, src: int = 0, device: Optional[torch.dev
         if not small:
             return
         if rank == src:
-            buf = torch.cat([tensors[p[_TKEY]].detach().contiguous().reshape(-1).view(torch.uint8).to(device)
-                             if tensors[p[_TKEY]].numel() else torch.empty(0, dtype=torch.uint8, device=device) for p in small])
+            buf = torch.cat(
+                [
+                    tensors[p[_TKEY]].detach().contiguous().reshape(-1).view(torch.uint8).to(device)
+                    if tensors[p[_TKEY]].numel()
+                    else torch.empty(0, dtype=torch.uint8, device=device)
+                    for p in small
+                ]
+            )
         else:
             total = sum(_nbytes(p) for p in small)
             buf = torch.empty(total, dtype=torch.uint8, device=device)
@@ -102,7 +111,11 @@ def broadcast_tensordict(d: Any = None, src: int = 0, device: Optional[torch.dev
             if rank == src:
                 out_tensors[p[_TKEY]] = tensors[p[_TKEY]]
             else:
-                t = buf[off:off + nb].clone().view(_dtype(p["dtype"])).reshape(p["shape"]) if nb else torch.empty(p["shape"], dtype=_dtype(p["dtype"]), device=device)
+                t = (
+                    buf[off : off + nb].clone().view(_dtype(p["dtype"])).reshape(p["shape"])
+                    if nb
+                    else torch.empty(p["shape"], dtype=_dtype(p["dtype"]), device=device)
+                )
                 out_tensors[p[_TKEY]] = _place(t, p, device, keep_device)
             off += nb
         small, small_bytes = [], 0
@@ -152,7 +165,7 @@ def _place(t: torch.Tensor, p, device, keep_device: bool) -> torch.Tensor:
 
 
 def tensordict_checksum(d: Any, prefix: str = "") -> Dict[str, tuple]:
-    """{path: (numel, sum, xor)} for every tensor leaf -- compare across ranks with dist.all_gather_object for a bitwise assert."""
+    """Return {path: (numel, sum, xor)} for every tensor leaf."""
     out = {}
     if isinstance(d, torch.Tensor):
         out[prefix or "/"] = checksum(d)
@@ -166,7 +179,7 @@ def tensordict_checksum(d: Any, prefix: str = "") -> Dict[str, tuple]:
 
 
 def assert_replicated(d: Any, name: str = "tensordict") -> Dict[str, tuple]:
-    """All ranks compute leaf checksums; raise AssertionError listing the differing paths if any rank disagrees."""
+    """Raise AssertionError if any tensor's checksum differs across ranks."""
     cs = tensordict_checksum(d)
     if not is_dist():
         return cs
@@ -175,5 +188,8 @@ def assert_replicated(d: Any, name: str = "tensordict") -> Dict[str, tuple]:
     bad = sorted(k for k in cs if any(a.get(k) != cs[k] for a in allcs))
     missing = sorted(set().union(*[set(a) for a in allcs]) - set.intersection(*[set(a) for a in allcs]))
     if bad or missing:
-        raise AssertionError(f"[ptx_tp.bcast] {name}: NOT replicated; differing leaves={bad[:20]} missing-on-some-rank={missing[:20]}")
+        raise AssertionError(
+            f"[ptx_tp.bcast] {name}: not identical across ranks, differing leaves={bad[:20]} "
+            f"missing-on-some-rank={missing[:20]}"
+        )
     return cs

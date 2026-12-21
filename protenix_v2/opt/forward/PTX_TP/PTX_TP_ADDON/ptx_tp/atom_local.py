@@ -1,21 +1,8 @@
-"""ptx_tp/atom_local.py -- O(N_atom) construction of the local-attention padding masks (replicated-side lever).
+"""Build atom local-attention padding masks without a dense [N_atom, N_atom] tensor.
 
-Stock protenix 2.0.0 builds the [n_trunks, 32, 128] window padding bias of every atom local-attention call by
-allocating a DENSE [N_atom + q_pad, N_atom + 176] tensor (primitives.py 493-506: q.new_zeros(...), three slice
-fills with -inf, optimized_concat_split (a second dense copy), unfold, transpose) -- 6 calls per diffusion step
-(3 encoder + 3 decoder blocks) and 3 in the trunk's input embedder; rearrange_qk_to_dense_trunk(compute_mask=True)
-(primitives.py 380-396, called once per forward from protenix.update_input_feature_dict) does the same with a ones
-tensor.  Bytes per call ~ 2 x (N_atom^2) x elt: 62k atoms fp32 = 2 x 15.4 GB; 250k atoms = 2 x 250 GB.
-
-The window entries depend only on (n, n_queries, n_keys): entry [w, i, j] <-> query atom 32w+i, key atom
-32w+j-48; value 0 (mask 1) iff 32w+i < n and 0 <= 32w+j-48 < n, else -inf (mask 0).  This module computes them
-directly ([n_trunks, 32, 128], O(N_atom)); values are 0 / -inf(=-1e10 after the same dtype conversion) / bool, so
-the replacement is exact by construction (torch.equal to the stock construction).
-
-apply() monkeypatches primitives.rearrange_to_dense_trunk and {primitives,transformer}.rearrange_qk_to_dense_trunk;
-apply_from_env() does so when PTX_TP_ATOM_LOCAL=1 (default 1).  remove() restores the stock functions.
-Idea reference: window batching as in arXiv 2603.14806 (no code from it is used).
+Outputs match upstream exactly. Uses the idea of window batching as in arXiv 2603.14806.
 """
+
 import math
 import os
 
@@ -29,7 +16,7 @@ _STATS = {"dense_bias_calls_avoided": 0, "dense_mask_calls_avoided": 0, "bytes_a
 
 
 def trunk_valid_mask(n: int, n_queries: int, n_keys: int, device) -> torch.Tensor:
-    """[n_trunks, n_queries, n_keys] bool: window (w, i, j) is a real (query, key) atom pair."""
+    """Return a [n_trunks, n_queries, n_keys] bool mask of real query-key atom pairs."""
     n_trunks = int(math.ceil(n / n_queries))
     pad_left = (n_keys - n_queries) // 2
     w = torch.arange(n_trunks, device=device)
@@ -39,13 +26,18 @@ def trunk_valid_mask(n: int, n_queries: int, n_keys: int, device) -> torch.Tenso
 
 
 def rearrange_to_dense_trunk(q, k, v, n_queries, n_keys, attn_bias=None, inf: float = 1e10):
-    """Drop-in for primitives.rearrange_to_dense_trunk.  With a caller-supplied dense attn_bias the stock function is
-    used (that path is inherently O(n^2) and is not used by Protenix-v2 inference)."""
+    """Replace primitives.rearrange_to_dense_trunk, building the padding bias in O(n) when attn_bias is None."""
     if attn_bias is not None:
         return _ORIG["rearrange_to_dense_trunk"](q, k, v, n_queries, n_keys, attn_bias=attn_bias, inf=inf)
     n, d = q.shape[-2:]
     q_trunked, kv_trunked, padding_info = _P.rearrange_qk_to_dense_trunk(
-        q=q, k=[k, v], dim_q=-2, dim_k=[-2, -2], n_queries=n_queries, n_keys=n_keys, compute_mask=False,
+        q=q,
+        k=[k, v],
+        dim_q=-2,
+        dim_k=[-2, -2],
+        n_queries=n_queries,
+        n_keys=n_keys,
+        compute_mask=False,
     )
     valid = trunk_valid_mask(n, n_queries, n_keys, q.device)
     bias = torch.zeros(valid.shape, dtype=q.dtype, device=q.device).masked_fill_(~valid, -inf)
@@ -57,7 +49,7 @@ def rearrange_to_dense_trunk(q, k, v, n_queries, n_keys, attn_bias=None, inf: fl
 
 
 def rearrange_qk_to_dense_trunk(q, k, dim_q, dim_k, n_queries: int = 32, n_keys: int = 128, compute_mask: bool = True):
-    """Drop-in for primitives.rearrange_qk_to_dense_trunk: identical outputs; mask_trunked built in O(n)."""
+    """Replace primitives.rearrange_qk_to_dense_trunk, building mask_trunked in O(n)."""
     q_trunked, k_trunked, padding_info = _ORIG["rearrange_qk_to_dense_trunk"](
         q, k, dim_q, dim_k, n_queries=n_queries, n_keys=n_keys, compute_mask=False
     )
@@ -80,7 +72,8 @@ def apply() -> bool:
     _ORIG["rearrange_qk_to_dense_trunk"] = _P.rearrange_qk_to_dense_trunk
     _P.rearrange_to_dense_trunk = rearrange_to_dense_trunk
     _P.rearrange_qk_to_dense_trunk = rearrange_qk_to_dense_trunk
-    _T.rearrange_qk_to_dense_trunk = rearrange_qk_to_dense_trunk  # `from ... import` alias used by protenix.update_input_feature_dict
+    # transformer.py imports rearrange_qk_to_dense_trunk directly, so patch it there too.
+    _T.rearrange_qk_to_dense_trunk = rearrange_qk_to_dense_trunk
     return True
 
 
@@ -104,7 +97,7 @@ def report() -> dict:
 
 
 def dense_bytes_formula(n_atom: int, elt: int = 4, n_queries: int = 32, n_keys: int = 128) -> int:
-    """Bytes of ONE stock dense construction (the zeros/ones tensor + its permuted copy)."""
+    """Return the bytes that one upstream dense mask construction allocates."""
     n_trunks = int(math.ceil(n_atom / n_queries))
     q_pad = n_trunks * n_queries - n_atom
     pad_left = (n_keys - n_queries) // 2

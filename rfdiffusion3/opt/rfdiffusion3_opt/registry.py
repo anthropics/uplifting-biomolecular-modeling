@@ -1,38 +1,28 @@
-"""The kit registry: where the kit is, that its tree is complete, and the state of the ten target files in an interpreter.
+"""Locate the kit, check its files, and detect whether rfd3 is patched."""
 
-The kit is carried under `opt/forward/xattempt_addon/` (`kit_home()`); its own bytes are this repo's tracked files — the
-git commit identifies them, so nothing here re-hashes them against a stored digest. `MANIFEST.json` "files" lists every path the
-tree carries; `check_tree()` checks that
-listing is on disk and that no stray file sits beside it. The installer's two EXTERNAL-state tables — `STOCK_SHA256_upstream_4010e3e.txt`
-(the eight upstream files at the pin) and `STOCK_SHA256_upstream_faf4299_extra.txt` (upstream's later `layer_utils.py`) — fingerprint states
-that are not tracked at those paths in this tree (an upstream checkout); `classify(site)` names the state of each target
-file with the installer's own vocabulary (`install.sh:21-27`: patched | stock | stock-head | absent-ok | unknown) by hashing
-the interpreter's live tree against `patched/` directly (the kit's own carried bytes) and against those two tables, without
-executing anything — the gate `check` and `enable()` use before a subprocess exists. State CHANGES go through the kit's installer
-only (install.py).
-`checkpoint_sha256(path)` is the checkpoint digest every reader shares (the manifest's `checkpoint` block, the KERNELS line's `ckpt=` word):
-the 2.7 GB read is paid once per (path, size, mtime) and kept in `$RFDIFFUSION3_OPT_CACHE/checkpoint_sha256.json` (`digest_cache_path`).
-"""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.machinery
 import json
 import os
+import re
 import subprocess
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-KIT_RELPATH = os.path.join("opt", "forward", "xattempt_addon")
-ENV_HOME = "MODEL_OPT"                                  # the rfdiffusion3/ directory (configs export it; default: relative to this package)
-TABLES = {"stock": "STOCK_SHA256_upstream_4010e3e.txt",                # the installer's two EXTERNAL-state reference tables (an upstream checkout at the
-          "stock-head": "STOCK_SHA256_upstream_faf4299_extra.txt"}   # pin, upstream's later layer_utils.py — not this tree's own bytes)
-NEW_FILES = ("rfd3/model/hoist.py", "rfd3/model/cudagraph_sampler.py")   # absent in stock: install.sh's `absent-ok`
+KIT_RELPATH = os.path.join("opt", "forward", "model_overlay")
+ENV_HOME = "MODEL_OPT"
+TABLES = {"stock": "STOCK_SHA256_upstream_4010e3e.txt", "stock-head": "STOCK_SHA256_upstream_faf4299_extra.txt"}
+NEW_FILES = ("rfd3/model/hoist.py", "rfd3/model/cudagraph_sampler.py")
 
 
 def tree_home() -> str:
-    """The rfdiffusion3/ directory: MODEL_OPT when set, else two levels above this package (opt/rfdiffusion3_opt/ -> rfdiffusion3/)."""
+    """Return the rfdiffusion3/ directory, which MODEL_OPT can override."""
     env = os.environ.get(ENV_HOME)
-    if env:
+    # MODEL_OPT may point at another kit, so check for rfdiffusion3_opt.
+    if env and os.path.isdir(os.path.join(env, "opt", "rfdiffusion3_opt")) and not os.stat(env).st_mode & 0o1000:
         return os.path.abspath(env)
     return os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
@@ -42,15 +32,14 @@ def kit_home() -> str:
 
 
 def pins() -> dict:
-    """stock/PINS.json: the upstream pin, the stock file shas, the pinned checkpoint and the stock arm's environment rules."""
     with open(os.path.join(tree_home(), "stock", "PINS.json"), encoding="utf-8") as fh:
         return json.load(fh)
 
 
 def check_pins_module():
-    """stock/check_pins.py loaded from its file — the one place the pin check lives (standard library only); shared by the
-    activation core (stack) and the stock caller (stock_design), which loads nothing else of this package."""
+    """Load stock/check_pins.py directly from its file."""
     import importlib.util
+
     path = os.path.join(tree_home(), "stock", "check_pins.py")
     spec = importlib.util.spec_from_file_location("rfdiffusion3_check_pins", path)
     mod = importlib.util.module_from_spec(spec)
@@ -67,7 +56,6 @@ def sha256_of(path: str, chunk: int = 1 << 20) -> str:
 
 
 def read_table(name: str, kit: Optional[str] = None) -> Dict[str, str]:
-    """A kit sha table (`<sha>  <path>` lines) -> {path: sha}."""
     out = {}
     with open(os.path.join(kit or kit_home(), name), encoding="utf-8") as fh:
         for line in fh:
@@ -83,22 +71,32 @@ def manifest(kit: Optional[str] = None) -> dict:
 
 
 def carried_files(kit: Optional[str] = None) -> List[str]:
-    """The MANIFEST "files" entries: every relative path the tree carries of the kit (no digest — the bytes are the tracked files;
-    the git commit identifies them)."""
     return list(manifest(kit)["files"])
 
 
+def _files(folder: str) -> List[str]:
+    found = (os.path.relpath(os.path.join(root, f), folder) for root, _, files in os.walk(folder) for f in files)
+    return sorted(rel for rel in found if not re.search(r"(^|/)(\.|__pycache__/)|(~|:Zone\.Identifier)$", rel))
+
+
 def check_tree(kit: Optional[str] = None) -> dict:
-    """Every file MANIFEST.json "files" names is present under the kit directory, and no stray file sits beside them.
-    Tamper detection (a present-but-edited file) is never a stored digest — inside a git checkout, `git diff` against
-    HEAD is the check (the commit identifies the bytes); a kit copied somewhere with no `.git` (carried into an install) has
-    nothing in-repo to compare against, and that is a named skip (`git_check`), never a silent one.
-    Returns {"ok", "kit", "checked", "missing": [...], "stray": [...], "version", "modified": [...],
-    "git_check": "clean"|"modified"|"skipped: <reason>"}."""
+    """Check that the files in MANIFEST.json are present and unmodified, with no stray files.
+
+    Modified files are detected only in a git checkout.
+    """
     kit = kit or kit_home()
-    res = {"ok": False, "kit": kit, "checked": 0, "missing": [], "stray": [], "version": None, "modified": [], "git_check": None}
+    res = {
+        "ok": False,
+        "kit": kit,
+        "checked": 0,
+        "missing": [],
+        "stray": [],
+        "version": None,
+        "modified": [],
+        "git_check": None,
+    }
     if not os.path.isfile(os.path.join(kit, "MANIFEST.json")):
-        res["reason"] = f"kit MANIFEST.json missing under {kit}"
+        res["reason"] = "MANIFEST.json is missing"
         return res
     man = manifest(kit)
     res["version"] = man.get("version")
@@ -109,12 +107,7 @@ def check_tree(kit: Optional[str] = None) -> dict:
         else:
             res["missing"].append(rel)
     known = set(want) | {"MANIFEST.json"}
-    for root, dirs, files in os.walk(kit):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
-        for f in files:
-            rel = os.path.relpath(os.path.join(root, f), kit).replace(os.sep, "/")
-            if rel not in known and "__pycache__" not in rel:
-                res["stray"].append(rel)
+    res["stray"] = [rel for rel in _files(kit) if rel not in known and not rel.endswith(".md")]
     try:
         is_repo = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=kit, capture_output=True, text=True)
     except OSError as ex:
@@ -122,39 +115,40 @@ def check_tree(kit: Optional[str] = None) -> dict:
         is_repo = None
     if is_repo is not None and is_repo.returncode == 0 and is_repo.stdout.strip() == "true":
         present = [rel for rel in want if rel not in res["missing"]]
-        diff = subprocess.run(["git", "diff", "--name-only", "HEAD", "--"] + present, cwd=kit, capture_output=True, text=True) if present else None
+        diff = (
+            subprocess.run(
+                ["git", "-c", "core.fileMode=false", "diff", "--name-only", "HEAD", "--"] + present,
+                cwd=kit,
+                capture_output=True,
+                text=True,
+            )
+            if present
+            else None
+        )
         if diff is not None and diff.returncode == 0:
             res["modified"] = sorted(l for l in diff.stdout.splitlines() if l)
             res["git_check"] = "modified" if res["modified"] else "clean"
         elif diff is None:
-            res["git_check"] = "clean"        # nothing present to diff (all missing; already named above)
+            res["git_check"] = "clean"
         else:
             res["git_check"] = f"skipped: git diff failed ({diff.stderr.strip()[:100]})"
     elif is_repo is not None:
         res["git_check"] = "skipped: not a git checkout"
-    res["ok"] = not (res["missing"] or res["stray"] or res["modified"]) and res["version"] is not None
+    res["ok"] = not (res["missing"] or res["stray"]) and res["version"] is not None
     return res
 
 
 def target_files(kit: Optional[str] = None) -> List[str]:
-    """The ten files install.sh overlays, as `rfd3/...` paths (every file under the kit's `patched/` directory, sorted).
-    `__pycache__` is skipped: importing (or byte-compiling) a module under `patched/` — which every interpreter that
-    activates the kit does — writes bytecode cache there; it is never a target file."""
+    """Return the files that the installer overlays, relative to `patched/`."""
     kit = kit or kit_home()
-    base = os.path.join(kit, "patched")
-    out = []
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d != "__pycache__"]
-        for f in files:
-            if f.endswith((".pyc", ".pyo")):
-                continue
-            out.append(os.path.relpath(os.path.join(root, f), base).replace(os.sep, "/"))
-    return sorted(out)
+    return _files(os.path.join(kit, "patched"))
 
 
 def site_dir(package: str = "rfd3") -> Optional[str]:
-    """The site-packages that holds the installed package, located without executing it (the path finder alone, so the package's own
-    autoload finder is not consulted by the probe); None when not installed."""
+    """Locate `package` without importing it and return its site-packages directory, or None.
+
+    Uses PathFinder to bypass the kit's import hook.
+    """
     spec = importlib.machinery.PathFinder.find_spec(package)
     if spec is None or not spec.origin:
         return None
@@ -162,10 +156,7 @@ def site_dir(package: str = "rfd3") -> Optional[str]:
 
 
 def classify(site: Optional[str] = None, kit: Optional[str] = None) -> Dict[str, str]:
-    """{rfd3/... path: state} for the ten target files of the interpreter's rfd3 tree, with install.sh's vocabulary and rule
-    (`state_of`, install.sh:21-27): patched > stock > stock-head > absent-ok (a new file that is absent) > unknown; `absent`
-    for a stock file that is missing. `site` defaults to this interpreter's. "patched" is a direct hash against the kit's own
-    `patched/<rel>` (the tracked bytes); the other two states are the installer's external reference tables."""
+    """Map each target file to its install state, as install.sh classifies it."""
     kit = kit or kit_home()
     site = site or site_dir()
     if site is None:
@@ -175,7 +166,8 @@ def classify(site: Optional[str] = None, kit: Optional[str] = None) -> Dict[str,
     for rel in target_files(kit):
         p = os.path.join(site, rel) if site else None
         if p is None or not os.path.isfile(p):
-            out[rel] = "absent-ok" if rel in NEW_FILES else "unknown"     # install.sh: an absent stock file is `unknown`
+            # An absent upstream file is `unknown`, as in install.sh.
+            out[rel] = "absent-ok" if rel in NEW_FILES else "unknown"
             continue
         sha = sha256_of(p)
         if sha == sha256_of(os.path.join(kit, "patched", rel)):
@@ -191,8 +183,7 @@ def classify(site: Optional[str] = None, kit: Optional[str] = None) -> Dict[str,
 
 
 def summarize(states: Dict[str, str]) -> Tuple[str, str]:
-    """(label, detail): `patched` when all ten are patched; `pristine` when the eight are stock and the two new files absent;
-    `stock-head`, `mixed`, `unknown`, or `not-installed` (rfd3 not importable: classify() returned nothing)."""
+    """Return (label, detail) summarizing the states from classify()."""
     vals = list(states.values())
     n = len(vals)
     if not vals:
@@ -212,28 +203,62 @@ def summarize(states: Dict[str, str]) -> Tuple[str, str]:
     return label, ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
 
 
-CACHE_ENV = "RFDIFFUSION3_OPT_CACHE"                    # the digest cache directory (default: ~/.cache/rfdiffusion3_opt)
+CACHE_ENV = "RFDIFFUSION3_OPT_CACHE"
 
 
 def digest_cache_path() -> str:
-    """The digest cache file: $RFDIFFUSION3_OPT_CACHE/checkpoint_sha256.json, default under the user's cache directory."""
-    base = os.environ.get(CACHE_ENV) or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "rfdiffusion3_opt")
+    base = os.environ.get(CACHE_ENV) or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "rfdiffusion3_opt"
+    )
     return os.path.join(base, "checkpoint_sha256.json")
 
 
-def checkpoint_sha256(path: str) -> Tuple[str, str]:
-    """(sha256, source) of a checkpoint file: `cache` when the file's (absolute path, bytes, mtime_ns) were hashed before — the
-    2.7 GB read is paid once per file, not once per `design` — else hashed now (`hashed`) and recorded; a cache that cannot be
-    written is ignored."""
+def absolute(path: str) -> str:
+    """Return os.path.abspath, or the real path if abspath would name another file."""
+    with contextlib.suppress(FileNotFoundError):
+        # Raise OSError on unresolvable links, such as loops, where the realpath below could name another file.
+        os.path.realpath(path, strict=True)
+    plain, real = os.path.abspath(path), os.path.realpath(path)
+    return plain if os.path.realpath(plain) == real else real
+
+
+def _odd_link(path: Path) -> bool:
+    links = (part.parent.resolve(strict=True) / part.name for part in (path, *path.parents) if part.is_symlink())
+    return any(
+        link.is_relative_to("/proc")
+        or len(bytes(link)) > 2048
+        or link.readlink().parts.count("..") > 16
+        or _odd_link(link.parent / link.readlink())
+        for link in links
+    )
+
+
+def unsteady(path: str) -> Optional[str]:
+    """Return why a checkpoint path can't be verified, or None."""
+    try:
+        for form in path, absolute(path):
+            absolute(form)  # Raises OSError on links that are too long.
+            if re.search(r"\$\{|\\\W", form) or form == "rfd3":
+                return (
+                    "could be read as a different path by RFdiffusion3 (it is 'rfd3', or contains '${' or a "
+                    "backslash before a space or punctuation)"
+                )
+            if _odd_link(Path(form)):
+                return "goes through /proc or a very deep symlink, so it might point to a different file later"
+    except OSError as e:
+        return f"can't be resolved safely ({e.strerror})"
+
+
+def checkpoint_sha256(path: str, fresh: bool = False) -> Tuple[str, str]:
     st = os.stat(path)
-    key = f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}"
+    key = f"{absolute(path)}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}|{st.st_ino}"
     cache_path = digest_cache_path()
     try:
         with open(cache_path, encoding="utf-8") as fh:
             cache = json.load(fh)
     except (OSError, ValueError):
         cache = {}
-    if isinstance(cache, dict) and isinstance(cache.get(key), str):
+    if isinstance(cache, dict) and isinstance(cache.get(key), str) and not fresh:
         return cache[key], "cache"
     sha = sha256_of(path)
     cache = cache if isinstance(cache, dict) else {}

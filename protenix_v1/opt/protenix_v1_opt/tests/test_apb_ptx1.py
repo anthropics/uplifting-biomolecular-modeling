@@ -1,7 +1,5 @@
-"""The sampler attention-with-pair-bias adapter (opt/forward/v05_addon/ptxfpf/apb_ptx1.py, lever words ditattn / ditattnfp16 / atomattn over
-the shared core's carried kernel package opt_core/kernels/apb/fpf_apb): importable without torch; its routing decisions are pure functions of shapes, dtype names
-and the card's capability — a call or a card the cells do not serve steps aside BY NAME (a `stock:<word>` / a named condition), never silently,
-never as a refusal. No GPU needed; the one torch test runs where torch imports and skips itself on a CUDA machine."""
+"""Tests for the pair-bias attention adapter's routing and fallbacks. No GPU needed."""
+
 import ast
 import os
 import sys
@@ -11,14 +9,17 @@ import pytest
 from .conftest import KIT
 
 PTXFPF = os.path.join(KIT, "ptxfpf")
+
+
 def _core_pkg(sub):
-    """The shared core's carried package dir for an apb row word's subpackage (opt_core/kernels/apb/<sub>), located without importing torch."""
+    """Return the path of opt_core/kernels/apb/<sub> without importing torch."""
     import importlib.util
+
     spec = importlib.util.find_spec("opt_core")
     return os.path.join(os.path.dirname(spec.origin), "kernels", "apb", sub)
 
 
-PKG = _core_pkg("fpf_apb")                            # rows fpf_apb / fpf_atom: the core's carried fpf_apb 0.2.2, bound by word since kit 0.2.21 
+PKG = _core_pkg("fpf_apb")
 
 
 @pytest.fixture(scope="module")
@@ -33,14 +34,14 @@ def A():
 
 
 def _literal(path, name):
-    """The module-level `name = <literal>` of a source file (ast; no import)."""
+    """Return the literal value of a module-level assignment, without importing."""
     with open(path, encoding="utf-8") as fh:
         tree = ast.parse(fh.read())
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
             try:
                 return ast.literal_eval(node.value)
-            except ValueError:                                                     # a table spelled with dict(...) calls: evaluated with `dict` as the only name
+            except ValueError:
                 return eval(compile(ast.Expression(node.value), path, "eval"), {"__builtins__": {}}, {"dict": dict})
     raise KeyError(name)
 
@@ -49,7 +50,9 @@ def test_adapter_imports_without_torch():
     with open(os.path.join(PTXFPF, "apb_ptx1.py"), encoding="utf-8") as fh:
         tree = ast.parse(fh.read())
     top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    names = {a.name.split(".")[0] for n in top for a in n.names} | {n.module.split(".")[0] for n in top if isinstance(n, ast.ImportFrom) and n.module}
+    names = {a.name.split(".")[0] for n in top for a in n.names} | {
+        n.module.split(".")[0] for n in top if isinstance(n, ast.ImportFrom) and n.module
+    }
     assert not names & {"torch", "triton", "protenix", "opt_core.kernels.apb.fpf_apb.apb_triton"}, names
 
 
@@ -72,11 +75,11 @@ def test_cells_mirror_the_carried_package(A):
 def test_card_cell_measured_named_and_aside(A):
     assert A.card_cell("dit", None) == (None, None, "no CUDA device")
     cell, key, named = A.card_cell("dit", (7, 5))
-    assert cell is None and key is None and named.startswith("arch=sm_75")            # below Ampere: the lever installs on nothing, named
+    assert cell is None and key is None and named.startswith("arch=sm_75")
     assert A.card_cell("dit", (9, 0)) == ({"opd": "tf32x3", "bias_tma": True}, "9.0", None)
     assert A.card_cell("dit", (9, 0), fp16=True) == ({"opd": "fp16", "precast": True, "bias_tma": True}, "9.0", None)
     assert A.card_cell("atom", (9, 0)) == ({"opd": "tf32rn"}, "9.0", None)
-    for cc in ((8, 0), (10, 0), (12, 0)):                                             # unmeasured cards >= 8.0 ENGAGE the 9.0 cell and are named
+    for cc in ((8, 0), (10, 0), (12, 0)):  # Unlisted GPUs at sm_80 or newer use the 9.0 config.
         cell, key, named = A.card_cell("atom", cc)
         assert cell == {"opd": "tf32rn"} and key == "9.0" and "sm_%d%d" % cc in named and "cell=9.0" in named
     cell, key, named = A.card_cell("dit", ("8", "6"), fp16=True)
@@ -88,7 +91,7 @@ def test_geometry_words(A):
     assert A.geometry_word("atom", 4, 32, True) is None
     assert A.geometry_word("dit", 16, 48, False) == "geometry=16x48:nogate"
     assert A.geometry_word("dit", 16, 40, True) == "geometry=16x40"
-    assert A.geometry_word("dit", 12, 64, True) is None                               # another head count at a served width: per-head kernel, served
+    assert A.geometry_word("dit", 12, 64, True) is None
     assert A.geometry_word("atom", 8, 16, True) == "geometry=8x16"
     assert A.geometry_word("atom", 4, 32, False) == "geometry=4x32:nogate"
 
@@ -100,9 +103,9 @@ def test_dit_route_served_and_aside(A):
     assert A.dit_route(q, q, (H, N, N), H) is None
     assert A.dit_route(q, q, (1, 1, H, N, N), H) is None
     assert A.dit_route((1, S, N, 768), (1, S, N, 768), (1, 1, H, N, N), H) is None
-    assert A.dit_route(q, q, (1, H, N + 8, N + 8), H) is None                           # a padded square bias (row pitch >= N) is read in place
+    assert A.dit_route(q, q, (1, H, N + 8, N + 8), H) is None
     assert A.dit_route(q, q, (1, H, N, N), H, dtype="bfloat16") is None
-    assert A.dit_route(q, q, (S, H, N, N), H) == "stock:bias_per_sample"               # a real sample dim on the bias: not the shared pair bias
+    assert A.dit_route(q, q, (S, H, N, N), H) == "stock:bias_per_sample"
     assert A.dit_route(q, q, (S, 1, N, N), H) == "stock:bias_per_sample"
     assert A.dit_route(q, q, (2, 1, H, N, N), H) == "stock:bias_per_sample"
     assert A.dit_route(q, q, None, H) == "stock:no_bias"
@@ -127,7 +130,8 @@ def test_atom_route_served_and_aside(A):
         assert A.atom_route(q, q, None, (1, 1, H, T, NQ, NK), H, NQ, NK) is None
         assert A.atom_route(q, q, None, (S, H, T, NQ, NK), H, NQ, NK) == "stock:bias_per_sample"
         assert A.atom_route(q, q, None, (1, H, T + 1, NQ, NK), H, NQ, NK) == "stock:bias_shape"
-    q = (S, 1000, 128); T = 32
+    q = (S, 1000, 128)
+    T = 32
     assert A.atom_route(q, q, None, (1, H, T, NQ, NK), H, None, None) == "stock:global_call"
     assert A.atom_route(q, q, None, (1, H, T, 16, 64), H, 16, 64) == "stock:window=16x64"
     assert A.atom_route(q, q, (1, H, 1000, 1000), (1, H, T, NQ, NK), H, NQ, NK) == "stock:dense_bias"
@@ -151,8 +155,8 @@ def test_lever_facts_before_install_and_fp16_alone(A):
         f = A.lever_facts(w)
         assert f["state"] == "skipped" and f["served"] == 0 and f["reason"], (w, f)
     assert A.lever_facts("ditattnfp16")["reason"] == "rides_ditattn"
-    d = A.apply(None, ditattn=False, ditattnfp16=True, atomattn=False)                # the precision lever alone: nothing to install, named
-    assert d["dit"]["engaged"] is False and "ditattnfp16 without ditattn" in d["dit"]["named"]
+    d = A.apply(None, ditattn=False, ditattnfp16=True, atomattn=False)
+    assert d["dit"]["engaged"] is False and "ditattnfp16 requires ditattn" in d["dit"]["named"]
     assert A.lever_facts("ditattnfp16")["state"] == "skipped"
     assert A.lever_facts("ditattn")["state"] == "skipped"
     assert d["atom"]["engaged"] is False

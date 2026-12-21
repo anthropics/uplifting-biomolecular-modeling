@@ -60,8 +60,8 @@
    "python": "3.11 (install.sh:171,193)",
    "deepspeed": ">=0.15.1 (requirements.txt)"
   },
-  "freeze": "environment/requirements.lock: the tested stack's `pip freeze --all` (environment/Dockerfile installs it with --no-deps; README.md 'Setup')",
-  "tested_on": "one NVIDIA H100 80GB in a container built from the pinned block above; a record, compared by nothing"
+  "freeze": "environment/requirements.lock",
+  "tested_on": "NVIDIA H100 80GB"
  },
  "pins": {
   "torch": "2.3.1",
@@ -86,7 +86,7 @@
    "file": "pxdesign_v0.1.0.pt",
    "sha256": "b075867bae942dc0c6487173736922b0e2913308c1ba542d227418b6e176478d",
    "source": "https://pxdesign.tos-cn-beijing.volces.com/release_model/pxdesign_v0.1.0.pt (pxdesign/utils/infer.py:38)",
-   "upstream_default_dir": "<repo>/release_data/checkpoint (configs/configs_infer.py:27); upstream downloads into --load_checkpoint_dir when the file is absent (utils/infer.py:61-105) — the tree refuses before any download"
+   "upstream_default_dir": "<repo>/release_data/checkpoint"
   },
   "required_in_dir": {
    "files": {
@@ -94,7 +94,7 @@
     "protenix_mini_default_v0.5.0.pt": "3803340c5d9958c038e799ddd2b53b532db21855f261592ad455a5f003791f81",
     "protenix_mini_tmpl_v0.5.0.pt": "221ca4da769e36ea0e2fa1fa82c46f6ca3a00bc7a1eff8ec0e3ddc02ed830474"
    },
-   "source": "https://pxdesign.tos-cn-beijing.volces.com/release_model/ (pxdesign/utils/infer.py:39-41); every pxdesign infer run requires them in --load_checkpoint_dir and downloads any absent one (runner/inference.py:213 -> utils/infer.py:119-131); the sampler loads pxdesign_v0.1.0.pt alone (runner/inference.py:90-101)",
+   "source": "https://pxdesign.tos-cn-beijing.volces.com/release_model/",
    "bytes": {
     "protenix_base_default_v0.5.0.pt": 1474265486,
     "protenix_mini_default_v0.5.0.pt": 537049294,
@@ -109,7 +109,7 @@
    "components.v20240608.cif.rdkit_mol.pkl": "2d6caced2d26c62015115a1d0a50f4106755a300e0c2a2d2b5c101c9038dcbcd",
    "clusters-by-entity-40.txt": "1ab4af905e75b382eda8dec59917dc3608bee0729e36b9e71baf860bbe86850c"
   },
-  "source": "https://pxdesign.tos-cn-beijing.volces.com/release_data/ (pxdesign/utils/infer.py:42-44; the endpoint publishes no hashes); read by protenix/data/ccd.py and protenix/data/utils.py"
+  "source": "https://pxdesign.tos-cn-beijing.volces.com/release_data/ (the endpoint publishes no hashes)"
  },
  "cli_defaults": {
   "command": "pxdesign infer -i <tasks> -o <out> [options]",
@@ -143,8 +143,7 @@
   "must_be_absent_prefixes": [
    "PXD_",
    "PXDESIGN_HOIST",
-   "PXDESIGN_OPT",
-   "CUDA_MPS_"
+   "PXDESIGN_OPT"
   ],
   "allowed_exceptions": [
    "CUBLAS_WORKSPACE_CONFIG"

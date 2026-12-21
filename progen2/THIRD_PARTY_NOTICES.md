@@ -1,6 +1,6 @@
 # Third-party notices — `progen2/`
 
-This kit patches and restates code of the third-party component below at run time; the files concerned are listed. The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file
+This kit patches and restates code of the third-party components below at run time. The kit's own code is licensed under the Apache License 2.0 (LICENSE in this directory and at the top of the tree); this file
 concerns the third-party portions only. Licence texts that must travel with the restated code are
 reproduced verbatim under `third_party_licenses/`; the vendored upstream sources under `stock/` are unmodified and keep their own licence file.
 
@@ -20,21 +20,28 @@ reproduced verbatim under `third_party_licenses/`; the vendored upstream sources
 
 | Kit file | Relation to the upstream code |
 |---|---|
-| `opt/forward/engines/progen2/kits/v0_ew/patches.py` | replacement `forward` functions bound over the installed `modeling_progen` classes at run time; they reproduce statement runs of upstream `ProGenAttention.forward` and `ProGenAttention._attn` around the kit's fused element-wise kernel calls |
-| `opt/serving/pipeline_v0_4/components/plm_transfer_t1_v0/kit_t1.py` | the same kind of replacement bodies for the serving pipeline's transfer step |
-| `opt/serving/pipeline_v0_4/sampler_exact.py` (the exact sampler) and the one-read checkpoint loader `opt/serving/pipeline_v0_4/oneread_loader.py`, `opt/serving/pipeline_v0_4/progen2_decode.py`; `opt/progen2_opt/` (`generate.py`, `score.py`, `stack.py` and the other modules) | the sampler and loader re-implement, by behaviour, the sampling-loop bookkeeping and checkpoint loading that upstream obtains from `transformers` 4.16.2 (no statement of that package is copied); `progen2_opt` drives the installed upstream package otherwise unchanged |
+| `opt/forward/progen2_engines/progen2/kits/fused_ops/patches.py` | replacement `forward` functions bound over the installed `modeling_progen` classes at run time; they reproduce statement runs of upstream `ProGenAttention.forward` and `ProGenAttention._attn` around the kit's fused element-wise kernel calls. Those kernels (`kernels.cu`, beside it) restate the element-wise arithmetic of `modeling_progen.py` |
+| `opt/serving/sampling_pipeline/components/decode_cache/kit_t1.py` | the same kind of replacement bodies |
+| `opt/forward/progen2_engines/progen2/score/route.py`, `opt/forward/progen2_engines/progen2/kits/fast_scoring/__init__.py` | they follow upstream's `likelihood.py` |
+| `opt/serving/sampling_pipeline/progen2_decode.py` | it restates the function `ce` of upstream's `sample.py` |
+| `opt/serving/sampling_pipeline/sampler_exact.py` (the exact sampler) and the one-read checkpoint loader `opt/serving/sampling_pipeline/oneread_loader.py`, `opt/serving/sampling_pipeline/progen2_decode.py`; `opt/progen2_opt/` (`generate.py`, `score.py`, `stack.py` and the other modules) | the sampler and loader re-implement the sampling-loop bookkeeping and checkpoint loading that upstream obtains from `transformers` 4.16.2 (here 4.57.6; Apache-2.0; `sampler_exact.warpers_of` restates the three conditions under which that package adds its temperature, top-k and top-p warpers, and the sampler's loop a few more of its statements); `progen2_opt` drives the installed upstream package otherwise unchanged (`stock_compat.py`: a subclass of upstream's model class). That file also restates the top-p filter (`TopPLogitsWarper`) of `transformers` 4.16.2 |
 
 No upstream file is modified on disk.
 
+## PyTorch (BSD 3-Clause License)
+
+- Upstream: https://github.com/pytorch/pytorch · Licence text, with its copyright lines: `third_party_licenses/PyTorch.BSD-3-Clause.txt`.
+- `opt/forward/progen2_engines/progen2/kits/fused_ops/kernels.cu`, and so the library built from it, reproduces the arithmetic of PyTorch 2.8.0's CUDA
+  element-wise kernels, so that its results are identical. Its GELU follows `gelu_new` in `transformers` 4.16.2 (Apache-2.0).
+
 ## Binaries and weights
 
-- `opt/forward/engines/progen2/kits/v0_ew/libew_progen2.so` is compiled from the kit's own `kernels.cu` beside it (`BUILD.json` records the
+- `opt/forward/progen2_engines/progen2/kits/fused_ops/libew_progen2.so` is compiled from the kit's own `kernels.cu` beside it (`BUILD.json` records the
   source and compiler; `SHA256SUMS` the digest checked before it is loaded); it links the CUDA runtime dynamically (`libcudart.so.12`, not
-  redistributed) and embeds no third-party source or library beyond the device support routines the CUDA compiler itself emits into every
-  binary (NVIDIA CUDA Toolkit EULA, https://docs.nvidia.com/cuda/eula/).
+  redistributed) and embeds code that NVIDIA's compiler adds, such as libdevice math routines
+  (NVIDIA CUDA Toolkit EULA, https://docs.nvidia.com/cuda/eula/).
 - Data files: the vendored archive and `stock/src/` carry upstream's `progen2/tokenizer.json` (the tokenizer definition, part of the BSD-3-licensed
-  repository) and no sequence database, alignment or weight file; `opt/serving/pipeline_v0_4/components.json` and the JSON records under the
-  tests are written for this kit.
+  repository) and no sequence database, alignment or weight file; `opt/serving/sampling_pipeline/components.json` is written for this kit.
 - Model checkpoints (`progen2-small` … `progen2-xlarge`) are not part of this tree or of the images built from it: `./run.sh install --weights DIR`
   fetches them from the upstream addresses pinned in `stock/PINS.json` (sha256 checked). Upstream states they are BSD-3 licensed (sentence
   quoted above) and asks users to cite Nijkamp et al., "ProGen2: Exploring the Boundaries of Protein Language Models", as printed in the

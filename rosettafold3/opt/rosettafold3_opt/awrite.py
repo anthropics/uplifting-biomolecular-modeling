@@ -1,67 +1,71 @@
-"""Lever ``awrite``: the asynchronous writer — an item's output files are written by one side process while the fold process
-moves on to the next item; the loop never blocks on CIF / JSON serialisation.
+"""Write RF3 output files in a background process while the next item is folded.
 
-What it replaces. After each forward ``RF3InferenceEngine.run`` (``rf3/inference_engines/rf3.py``) writes, in the fold process and
-before it touches the next item: ``dump_ranking_scores`` (a 5-row CSV), ``dump_top_ranked_outputs`` (the best sample's CIF +
-summary + full confidences JSON) and ``RF3Output.dump`` per sample (CIF + two JSONs each) — 6 CIF serialisations (biotite) and 12 JSON
-dumps whose full-PAE matrices go through ``dump_json_compact_arrays`` (``json.dumps(indent=2)`` then a regex collapse loop over a
-string of tens of MB): seconds per item, growing with token count, all of it single-threaded Python.
-
-What it does instead. The three writer names of that module are replaced, class- and module-level, by submitters: each call pickles
-its arguments ONCE per item (``dump_ranking_scores`` carries the item's ``RF3Output`` list; the top-ranked and per-sample dumps that
-follow reference that list by sample index, so the confidences travel once) to the writer side process — forked with the featurizer at
-``_construct_pipeline``, before CUDA (``sidecar.py``) — which runs the UPSTREAM functions on the unpickled objects: same functions, same
-values → the same bytes, in the same order (one FIFO), merely later. The parent drains the writer's acknowledgements at every submit
-and at the end of ``run()`` (``AWRITE flush``: every file is on disk before ``run()`` returns, so the CLI's exit still means "written");
-a call the writer failed is re-run in the fold process by the stock statement with the writer's traceback printed (``errors=<n>``,
-never a lost file). ``dump_trajectories`` / in-memory results (``out_dir=None``) are untouched stock paths. A finite-value census
-rides the hand-off (``finite=<ok|NONFINITE:…>`` per item: coordinates and summary confidences checked with one reduction each, outside
-the forward clock; a report word, never a refusal — upstream's own ``assert_no_nans(network_output)`` in ``validation_step`` already
-raises on NaN before any writer runs).
-
-Named step-asides: ``n_gpu>1`` (declined by name at activation: LEVER ``state=off reason=conflict:n_gpu``, nothing forked), ``writer_gone`` (the side process died: stock writers from then
-on), ``no_cache`` (a dump whose item the writer was not handed: written in-process).
+The writer runs upstream's dump functions on pickled copies of the outputs. Each item's ranking file
+is written last. run() waits for all writes before returning, and a failed write is retried in the
+main process.
 """
+
 from __future__ import annotations
 
+import functools
+import os
 import sys
+import threading
 import time
 import traceback
 from collections import Counter
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import sidecar as _sc
+from .scripts import COMMAND, as_stock, holds_a_scripts_code, pinned, warn_once
+from .swaps import alone
 
 NAME = "awrite"
 ENGINE_MODULE = "rf3.inference_engines.rf3"
 ENGINE_CLASS = "RF3InferenceEngine"
 OUTPUT_CLASS = "RF3Output"
 CONSTRUCT = "_construct_pipeline"
-WRITERS = ("dump_ranking_scores", "dump_top_ranked_outputs")        # module-level writer functions of ENGINE_MODULE (+ RF3Output.dump)
+# Module-level writers in ENGINE_MODULE. RF3Output.dump is patched too.
+WRITERS = ("dump_ranking_scores", "dump_top_ranked_outputs")
 PREFIX = "[rosettafold3-opt]"
 FLUSH_TIMEOUT_S = 3600.0
+MOST_WAITING = 4  # Max items with pending writes before the main process blocks.
 
-STATE: Dict[str, Any] = {"armed": False, "installed": False, "on": False, "reason": None, "off_reason": None, "conflict": None, "n_gpu": 1,
-                         "writer_pid": None, "forked_before_cuda": None, "nice": _sc.NICE}
+STATE: Dict[str, Any] = {
+    "armed": False,
+    "installed": False,
+    "on": False,
+    "reason": None,
+    "off_reason": None,
+    "conflict": None,
+    "n_gpu": 1,
+    "writer_pid": None,
+    "forked_before_cuda": None,
+    "nice": _sc.NICE,
+}
 CENSUS: Counter = Counter()
 ITEMS: List[dict] = []
 _ORIG: Dict[str, Any] = {}
-_W: Dict[str, Any] = {"car": None, "pending": {}, "item": None, "outs": None, "n_call": 0}      # the parent's writer link, its in-flight calls, the current item's outputs
+# Writer process handle, in-flight calls and the current item's outputs.
+_W: Dict[str, Any] = {"car": None, "pending": {}, "item": None, "outs": None, "n_call": 0}
 
 
 class AwriteRefused(RuntimeError):
-    """The lever cannot be installed (upstream reshaped)."""
+    """Raised when upstream lacks the functions this optimization replaces."""
 
 
 def _say(line: str) -> None:
     print(f"{PREFIX} AWRITE {line}", file=sys.stderr, flush=True)
 
 
-# ---------------------------------------------------------------- the writer (child) side
+def _status(line: str, problem: bool = False) -> None:
+    if problem or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        _say(line)
+
+
 def _serve(rx, tx, originals: dict) -> None:
-    """Messages: ``("item", example_id, outputs)`` caches the item's RF3Output list; ``("call", call_id, fn, example_id, args, kwargs)``
-    runs ``originals[fn]`` — ``dump_ranking_scores`` / ``dump_top_ranked_outputs`` get the cached list as their first argument, ``dump``
-    the cached sample ``args[0]`` (an index) as ``self``; reply ``("done", call_id, fn, seconds)`` or ``("error", call_id, fn, traceback)``."""
+    """Handle write requests in the writer process using the current item's cached outputs."""
     cache: Dict[str, list] = {}
 
     def handle(msg):
@@ -82,18 +86,20 @@ def _serve(rx, tx, originals: dict) -> None:
                 else:
                     originals[fn](outs, *args, **kwargs)
                 return ("done", call_id, fn, time.perf_counter() - t0)
-            except Exception:                               # noqa: BLE001
+            except Exception:  # noqa: BLE001
+                cache.clear()  # Fail this item's later calls so the main process reruns them in order.
                 return ("error", call_id, fn, traceback.format_exc())
         return ("error", -1, "?", f"unknown message {kind!r}")
 
-    _sc.serve_loop(rx, tx, handle, threaded=True)          # a reader thread drains the inbox while a write runs: the parent's hand-off never waits on it
+    # A reader thread drains the pipe so sends don't block during a write.
+    _sc.serve_loop(rx, tx, handle, threaded=True)
 
 
-# ---------------------------------------------------------------- the fold process side
 def finite_word(outputs) -> str:
-    """``ok`` when every sample's coordinates and summary numbers are finite; else ``NONFINITE:<what>`` (first offender)."""
+    """Return `ok` if coordinates and summary confidences are finite, else an error label."""
     import math
     import numpy as np
+
     try:
         for o in outputs:
             c = getattr(getattr(o, "atom_array", None), "coord", None)
@@ -108,12 +114,11 @@ def finite_word(outputs) -> str:
                     if isinstance(x, float) and not math.isfinite(x):
                         return f"NONFINITE:{k}:sample{getattr(o, 'sample_idx', '?')}"
         return "ok"
-    except Exception as e:                                   # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         return f"unchecked:{type(e).__name__}"
 
 
 def _drain(block: bool = False, until: Optional[int] = None) -> None:
-    """Read the writer's acknowledgements: every one waiting (``block=False``), or until call ``until`` is acknowledged."""
     car = _W["car"]
     while _W["pending"] and car is not None:
         if not block and not car.poll():
@@ -138,7 +143,7 @@ def _drain(block: bool = False, until: Optional[int] = None) -> None:
                     _item_line(rec["itemrec"])
         else:
             CENSUS["errors"] += 1
-            _say(f"writer failed {fn} for item={rec['ex']} (the stock statement runs here):\n{reply[3]}")
+            _say(f"writer failed {fn} for item={rec['ex']}, running it in the main process instead:\n{reply[3]}")
             _run_here(rec)
         if until is not None and call_id == until:
             return
@@ -150,18 +155,24 @@ def _item_line(ir: dict) -> None:
     ir["printed"] = True
     lag = (ir.get("t_ack") or time.perf_counter()) - ir["t0"]
     ir["lag_s"] = round(lag, 3)
-    _say(f"done item={ir['item']} calls={ir['calls']} files={ir['files']} write_s={ir.get('write_s', 0.0):.3f} here_s={ir.get('here_s', 0.0):.3f} "
-         f"ack_lag_s={lag:.3f} (write_s: the writer's own seconds; ack_lag_s: hand-off -> last acknowledgement read, an upper bound quantised by the parent's drain points)")
+    _status(
+        f"done item={ir['item']} calls={ir['calls']} files={ir['files']} write_s={ir.get('write_s', 0.0):.3f} "
+        f"here_s={ir.get('here_s', 0.0):.3f} ack_lag_s={lag:.3f}"
+    )
 
 
 def _run_here(rec: dict) -> None:
-    """Fallback: the stock statement in the fold process for one call (writer error / writer gone)."""
+    """Run one write call in the main process instead of the writer."""
     fn, args, kwargs, outs = rec["fn"], rec["args"], rec["kwargs"], rec["outs"]
-    t0 = time.perf_counter()
+    # Once an in-process write fails, skip that item's remaining writes, including its ranking file.
+    if rec["itemrec"].get("failed"):
+        return
+    t0, rec["itemrec"]["failed"] = time.perf_counter(), True
     if fn == "dump":
         _ORIG["dump"](outs[int(args[0])], *args[1:], **kwargs)
     else:
         _ORIG[fn](outs, *args, **kwargs)
+    del rec["itemrec"]["failed"]
     CENSUS["files_here"] += rec["files"]
     CENSUS["calls_here"] += 1
     rec["itemrec"]["done"] += 1
@@ -171,7 +182,7 @@ def _run_here(rec: dict) -> None:
 def _writer_gone(why: str) -> None:
     if STATE["off_reason"] is None:
         STATE["off_reason"] = f"writer_gone:{why}"
-        _say(f"writer gone ({why}); pending calls and every later file written in the fold process")
+        _say(f"background writer unavailable ({why}). Writing the remaining files in the main process.")
     pend = list(_W["pending"].values())
     _W["pending"].clear()
     for rec in pend:
@@ -184,16 +195,28 @@ _FILES = {"dump_ranking_scores": 1, "dump_top_ranked_outputs": 3, "dump": 3}
 def _submit(fn: str, ex: str, outs: list, args: tuple, kwargs: dict) -> None:
     car = _W["car"]
     ir = _W["item"]
-    if ir is None or ir["item"] != ex:                        # first writer call of this item: hand the writer the item's outputs once
+    # First call for this item: send its outputs to the writer once.
+    if ir is None or ir["item"] != ex or _W["outs"] is not outs:
         if ir is not None:
             ir["closed"] = True
             if ir["done"] == ir["calls"]:
                 _item_line(ir)
-        ir = {"item": ex, "t0": time.perf_counter(), "calls": 0, "files": 0, "done": 0, "handoff_s": 0.0, "mib": 0.0,
-              "finite": finite_word(outs)}
+        while len({id(rec["itemrec"]) for rec in _W["pending"].values()}) >= MOST_WAITING:
+            _drain(block=True, until=next(iter(_W["pending"])))
+        ir = {
+            "item": ex,
+            "t0": time.perf_counter(),
+            "calls": 0,
+            "files": 0,
+            "done": 0,
+            "handoff_s": 0.0,
+            "mib": 0.0,
+            "finite": finite_word(outs),
+        }
         _W["item"] = ir
         _W["outs"] = outs
-        ITEMS.append(ir); del ITEMS[:-64]
+        ITEMS.append(ir)
+        del ITEMS[:-64]
         CENSUS["items"] += 1
         if ir["finite"] != "ok":
             CENSUS["nonfinite"] += 1
@@ -204,12 +227,16 @@ def _submit(fn: str, ex: str, outs: list, args: tuple, kwargs: dict) -> None:
                 n = car.send(("item", ex, outs))
             except _sc.SidecarError as e:
                 _writer_gone(str(e))
-            except Exception as e:                           # noqa: BLE001 — the item's objects do not pickle: the stock writers, here, from now on (named)
+            except Exception as e:  # noqa: BLE001  # If pickling fails, write all remaining files in-process.
                 _writer_gone(f"unpicklable:{type(e).__name__}: {e}")
         ir["handoff_s"] += time.perf_counter() - t0
-        ir["mib"] += n / 2 ** 20
-        _say(f"item={ex} handoff_s={ir['handoff_s']:.3f} pickled_mib={ir['mib']:.1f} finite={ir['finite']} samples={len(outs)}"
-             + ("" if n else f" here={(STATE['off_reason'] or 'writer_gone').split(':')[0]}"))
+        ir["mib"] += n / 2**20
+        _status(
+            f"item={ex} handoff_s={ir['handoff_s']:.3f} pickled_mib={ir['mib']:.1f} "
+            f"finite={ir['finite']} samples={len(outs)}"
+            + ("" if n else f" here={(STATE['off_reason'] or 'writer_gone').split(':')[0]}"),
+            ir["finite"] != "ok",
+        )
     rec = {"fn": fn, "ex": ex, "args": args, "kwargs": kwargs, "outs": outs, "files": _FILES.get(fn, 1), "itemrec": ir}
     ir["calls"] += 1
     ir["files"] += rec["files"]
@@ -234,46 +261,121 @@ def _submit(fn: str, ex: str, outs: list, args: tuple, kwargs: dict) -> None:
     _drain(block=False)
 
 
+def hooked() -> bool:
+    names = (
+        "RF3Output compile_af3_style_confidence_outputs annotate_atom_array_b_factor_with_plddt dump_ranking_scores "
+        "dump_top_ranked_outputs to_cif_file dump_json_compact_arrays"
+    )
+    return not COMMAND and holds_a_scripts_code(
+        [getattr(sys.modules.get(ENGINE_MODULE), name, len) for name in names.split()],
+        used=("rf3.utils.predicted_error", "rf3.metrics."),
+    )
+
+
+def _write(fn: str, outputs, out_dir, example_id, *args, **kwargs) -> None:
+    """Submit a writer call with an absolute out_dir, since the writer has its own cwd."""
+    if _W.get("thread") == threading.get_ident():
+        _submit(fn, str(example_id), outputs, (Path(out_dir).absolute(), example_id, *args), kwargs)
+    else:  # Write synchronously, since nothing flushes pending writes outside run().
+        _ORIG[fn](outputs, out_dir, example_id, *args, **kwargs)
+
+
 def _shim_ranking(outputs, out_dir, example_id, *args, **kwargs):
-    _submit("dump_ranking_scores", str(example_id), outputs, (out_dir, example_id) + tuple(args), kwargs)
+    """Write the ranking file last, since `skip_existing` takes it to mean the item is done."""
+    if _W.get("thread") != threading.get_ident():
+        if _W.get("aside"):
+            warn_once(
+                "your code takes part in scoring or writing results, so the original code writes them. That can be "
+                "slower, and lets skip_existing=true skip an input that was only partly written."
+            )
+        return _ORIG["dump_ranking_scores"](outputs, out_dir, example_id, *args, **kwargs)
+    _write_held_ranking()
+    # Remove a stale ranking file.
+    if os.access(stale := Path(out_dir, f"{example_id}_ranking_scores.csv"), os.W_OK):
+        stale.unlink(missing_ok=True)
+    _W["ranking"] = functools.partial(
+        _submit,
+        "dump_ranking_scores",
+        str(example_id),
+        outputs,
+        (Path(out_dir).absolute(), example_id) + tuple(args),
+        kwargs,
+    )
+
+
+def _write_held_ranking() -> None:
+    if write := _W.pop("ranking", None):
+        write()
 
 
 def _shim_top(outputs, out_dir, example_id, *args, **kwargs):
-    _submit("dump_top_ranked_outputs", str(example_id), outputs, (out_dir, example_id) + tuple(args), kwargs)
-    return max(outputs, key=lambda o: o.summary_confidences.get("ranking_score", float("-inf")))   # what upstream returns (run() ignores it)
+    _write("dump_top_ranked_outputs", outputs, out_dir, example_id, *args, **kwargs)
+    if _W.get("thread") == threading.get_ident() and not _W["samples"]:
+        _write_held_ranking()
+    # Match upstream's return value.
+    return max(outputs, key=lambda o: o.summary_confidences.get("ranking_score", float("-inf")))
 
 
-def _shim_dump(self, *args, **kwargs):
+def _shim_dump(self, out_dir, *args, **kwargs):
     ir, outs = _W["item"], _W["outs"]
     idx = None
     if ir is not None and outs is not None and ir["item"] == getattr(self, "example_id", None):
         idx = next((i for i, o in enumerate(outs) if o is self), None)
-    if idx is None:                                          # a dump whose object the writer was not handed: the stock statement, here, named
+    if idx is None:
         CENSUS["here:no_cache"] += 1
         CENSUS["calls_here"] += 1
         CENSUS["files_here"] += _FILES["dump"]
-        return _ORIG["dump"](self, *args, **kwargs)
-    _submit("dump", ir["item"], outs, (idx,) + tuple(args), kwargs)
+        return _ORIG["dump"](self, out_dir, *args, **kwargs)
+    _submit("dump", ir["item"], outs, (idx, Path(out_dir).absolute(), *args), kwargs)
+    if self is outs[-1]:
+        _write_held_ranking()
+
+
+def _flush_on_all_gpus(engine) -> None:
+    fabric, failed = getattr(getattr(engine, "trainer", None), "fabric", None), 1
+    try:
+        flush()
+        failed = 0
+    finally:
+        if getattr(fabric, "world_size", 1) > 1 and fabric.all_reduce(failed, reduce_op="sum") and not failed:
+            raise RuntimeError(
+                "the process on another GPU failed to write its output files. Its error is in the same log."
+            )
 
 
 def _wrap_run(orig):
+    @alone  # Serialize run() calls, since they share one writer process.
     def run(self, *args, **kwargs):
+        _W["thread"], _W["samples"] = (
+            None if hooked() else threading.get_ident(),
+            kwargs.get("dump_predictions", *args[2:3] or [True]),
+        )
+        _W["aside"], ended = _W["thread"] is None, False
         try:
-            return orig(self, *args, **kwargs)
+            made = orig(self, *args, **kwargs)
+            _write_held_ranking()
+            ended = True
+            return made
         finally:
-            flush()
+            _W["thread"], _W["ranking"], _W["aside"] = None, None, False
+            _flush_on_all_gpus(self) if ended else flush()
+
     run.__wrapped__ = orig
-    run.__name__ = "run_awrite"
+    run.__name__ = "run"  # A pickled bound method is found again by this name.
     return run
 
 
 def flush() -> None:
-    """Block until every submitted call is acknowledged (end of ``run()``); prints ``AWRITE flush``."""
+    """Block until every submitted call is acknowledged."""
     if _W["car"] is None:
         return
     n = len(_W["pending"])
     t0 = time.perf_counter()
-    _drain(block=True)
+    try:
+        _drain(block=True)
+    except TimeoutError:  # Finish writing before a script's time limit ends the run.
+        _drain(block=True)
+        raise
     ir = _W["item"]
     if ir is not None:
         ir["closed"] = True
@@ -281,54 +383,82 @@ def flush() -> None:
     _W["outs"] = None
     dt = time.perf_counter() - t0
     CENSUS["flush_wait_ms"] += int(dt * 1000)
-    _say(f"flush pending={n} wait_s={dt:.3f} calls={CENSUS.get('calls', 0)} done={CENSUS.get('calls_done', 0)} "
-         f"here={CENSUS.get('calls_here', 0)} errors={CENSUS.get('errors', 0)}")
+    _status(
+        f"flush pending={n} wait_s={dt:.3f} calls={CENSUS.get('calls', 0)} done={CENSUS.get('calls_done', 0)} "
+        f"here={CENSUS.get('calls_here', 0)} errors={CENSUS.get('errors', 0)}"
+    )
+
+
+def _release(pid: int) -> None:
+    """Stop the writer once no engine is left, except in forked children."""
+    _W["engines"] -= 1
+    if pid == os.getpid() and _W["car"] and not (_W["engines"] or _W["pending"]):
+        car, _W["car"] = _W["car"], None
+        car.stop()
+        car.proc = None  # Close its last file descriptors.
 
 
 def _wrap_construct(orig):
     def _construct_pipeline(self, *args, **kwargs):
         out = orig(self, *args, **kwargs)
         try:
+            if not COMMAND:
+                _W["engines"] = _W.get("engines", 0) + 1
+                _sc.when_done(self, _release)
             start_writer()
-        except Exception as e:                               # noqa: BLE001
-            STATE.update({"on": False, "off_reason": f"start_failed:{type(e).__name__}", "reason": f"{type(e).__name__}: {e}"})
-            _say(f"writer not started ({type(e).__name__}: {e}); files written in the fold process")
+        except Exception as e:  # noqa: BLE001
+            STATE.update(
+                {"on": False, "off_reason": f"start_failed:{type(e).__name__}", "reason": f"{type(e).__name__}: {e}"}
+            )
+            _say(f"writer not started ({type(e).__name__}: {e}), writing files in the main process")
         return out
+
     _construct_pipeline.__wrapped__ = orig
     _construct_pipeline.__name__ = "_construct_pipeline_awrite"
     return _construct_pipeline
 
 
 def start_writer() -> Optional[_sc.Sidecar]:
-    if _W["car"] is not None:
+    if _W["car"] is not None or STATE["off_reason"] == "as_stock":
         return _W["car"]
     if int(STATE.get("n_gpu") or 1) > 1:
         STATE["off_reason"] = "n_gpu>1"
-        _say("not forked: n_gpu>1 (the row-sharded line writes as stock)")
+        _status("not forked: n_gpu>1 (with several GPUs, the original code writes the files)")
         return None
     try:
         car = _sc.Sidecar(NAME, _serve, (dict(_ORIG),), nice=int(STATE.get("nice") or _sc.NICE)).start()
-    except Exception as e:                                  # noqa: BLE001 — the platform refuses a side process (fork / pipes): the writers stay in the loop, named
+    except Exception as e:  # noqa: BLE001  # If the writer process can't start, write files in-process.
         STATE["off_reason"] = f"start_refused:{type(e).__name__}"
-        _say(f"not forked: start_refused ({type(e).__name__}: {e}) — every file written in the loop as stock")
+        _say(
+            f"background writer not started: start_refused ({type(e).__name__}: {e}). Writing "
+            "files in the main process."
+        )
         return None
     _W["car"] = car
     STATE.update({"on": True, "writer_pid": car.pid, "forked_before_cuda": car.forked_before_cuda})
-    _say(f"writer pid={car.pid} forked_before_cuda={car.forked_before_cuda} nice={car.nice}")
+    _status(f"writer pid={car.pid} forked_before_cuda={car.forked_before_cuda} nice={car.nice}")
     return car
 
 
 def enable(engine_module=None) -> dict:
-    """Install on ``rf3.inference_engines.rf3``: the two module-level writers, ``RF3Output.dump``, ``RF3InferenceEngine.run`` (flush at
-    its end) and ``_construct_pipeline`` (the fork point). Idempotent; a reshaped upstream is :class:`AwriteRefused`."""
+    """Patch upstream's writer functions and inference engine. Idempotent."""
     m = engine_module if engine_module is not None else __import__(ENGINE_MODULE, fromlist=["_"])
     cls = getattr(m, ENGINE_CLASS, None)
     ocls = getattr(m, OUTPUT_CLASS, None)
     missing = [w for w in WRITERS if not callable(getattr(m, w, None))]
-    missing += [w for w, ok in ((f"{OUTPUT_CLASS}.dump", hasattr(ocls, "dump")), (f"{ENGINE_CLASS}.run", hasattr(cls, "run")),
-                                (f"{ENGINE_CLASS}.{CONSTRUCT}", hasattr(cls, CONSTRUCT))) if not ok]
+    missing += [
+        w
+        for w, ok in (
+            (f"{OUTPUT_CLASS}.dump", hasattr(ocls, "dump")),
+            (f"{ENGINE_CLASS}.run", hasattr(cls, "run")),
+            (f"{ENGINE_CLASS}.{CONSTRUCT}", hasattr(cls, CONSTRUCT)),
+        )
+        if not ok
+    ]
     if missing:
-        STATE.update({"installed": False, "on": False, "reason": "upstream reshaped: " + ",".join(missing)})
+        STATE.update(
+            {"installed": False, "on": False, "reason": "unsupported rf3 version, missing: " + ",".join(missing)}
+        )
         raise AwriteRefused(STATE["reason"])
     if not getattr(m.dump_ranking_scores, "_rosettafold3_opt_awrite", False):
         _ORIG["dump_ranking_scores"] = m.dump_ranking_scores
@@ -345,6 +475,7 @@ def enable(engine_module=None) -> dict:
         cur = getattr(cls, CONSTRUCT)
         _ORIG[CONSTRUCT] = cur
         setattr(cls, CONSTRUCT, _wrap_construct(cur))
+        _sc.watch_closing(cls)
     STATE.update({"installed": True, "reason": None})
     return describe()
 
@@ -365,23 +496,33 @@ def disable(engine_module=None) -> None:
     STATE.update({"installed": False, "on": False})
 
 
-CONFLICT_N_GPU = ("the row-sharded line (n_gpu > 1: rowpair) runs the item's writers in every rank process as stock; the lever is a single-GPU "
-                  "lever and steps aside by name pending a measured n_gpu=2 run (composition #6)")
+CONFLICT_N_GPU = "not supported with n_gpu > 1, where output files are written by the original code"
 
 
 def decline(kind: str, why: str) -> dict:
-    """Off BY NAME for this process (``conflict:<kind>`` on the LEVER line; the tally block carries the sentence): nothing is forked or installed."""
     STATE.update(on=False, installed=False, conflict=kind, reason=why, off_reason=kind)
     return describe()
 
 
+def order_only(module) -> None:
+    """Write each ranking file last, without a background writer."""
+    if pinned(module):
+        STATE["off_reason"] = "as_stock"
+        enable(module)
+    else:
+        as_stock(
+            f"{module.__file__} has been edited",
+            "As in the original code, skip_existing=true can skip an input that was only partly written.",
+        )
+
+
 def arm(rep: dict, install_watch: Callable) -> dict:
-    """Activation-time hook: when the row names ``awrite``, install on ``rf3.inference_engines.rf3`` as soon as it executes."""
+    """Patch the RF3 inference module once it is imported, if `awrite` is enabled."""
     if NAME not in (rep.get("levers") or []) or STATE.get("armed"):
         return rep
     STATE["armed"] = True
     STATE["n_gpu"] = int(rep.get("n_gpu") or 1)
-    if STATE["n_gpu"] > 1:                                     # the row-sharded line: off by name in every rank, like confhoist / confln (rowpair owns the item loop there)
+    if STATE["n_gpu"] > 1:  # Not supported in row-sharded multi-GPU runs.
         rep[NAME] = decline("n_gpu", CONFLICT_N_GPU)
         return rep
 
@@ -402,25 +543,51 @@ def arm(rep: dict, install_watch: Callable) -> dict:
 
 def census() -> dict:
     c = dict(CENSUS)
-    here = {k[len("here:"):]: v for k, v in c.items() if k.startswith("here:")}
-    return {"items": c.get("items", 0), "calls": c.get("calls", 0), "calls_done": c.get("calls_done", 0), "calls_here": c.get("calls_here", 0),
-            "files_done": c.get("files_done", 0), "files_here": c.get("files_here", 0), "errors": c.get("errors", 0),
-            "nonfinite": c.get("nonfinite", 0), "here": here, "flush_wait_ms": c.get("flush_wait_ms", 0), "by_key": c}
+    here = {k[len("here:") :]: v for k, v in c.items() if k.startswith("here:")}
+    return {
+        "items": c.get("items", 0),
+        "calls": c.get("calls", 0),
+        "calls_done": c.get("calls_done", 0),
+        "calls_here": c.get("calls_here", 0),
+        "files_done": c.get("files_done", 0),
+        "files_here": c.get("files_here", 0),
+        "errors": c.get("errors", 0),
+        "nonfinite": c.get("nonfinite", 0),
+        "here": here,
+        "flush_wait_ms": c.get("flush_wait_ms", 0),
+        "by_key": c,
+    }
 
 
 def describe() -> dict:
-    return {"on": bool(STATE["on"]), "installed": bool(STATE["installed"]), "reason": STATE["reason"], "off_reason": STATE["off_reason"], "conflict": STATE["conflict"],
-            "writer_pid": STATE["writer_pid"], "forked_before_cuda": STATE["forked_before_cuda"], "nice": STATE["nice"],
-            "rule": "an item's writers run in one pre-CUDA-forked side process on the item's own objects; flushed before run() returns; stock statement here by name otherwise",
-            "census": census(), "items": [{k: v for k, v in ir.items() if k not in ("printed", "t0", "t_ack", "closed")} for ir in ITEMS]}
+    return {
+        "on": bool(STATE["on"]),
+        "installed": bool(STATE["installed"]),
+        "reason": STATE["reason"],
+        "off_reason": STATE["off_reason"],
+        "conflict": STATE["conflict"],
+        "writer_pid": STATE["writer_pid"],
+        "forked_before_cuda": STATE["forked_before_cuda"],
+        "nice": STATE["nice"],
+        "rule": (
+            "writes each input's output files in a background process started before CUDA, finishes before run() "
+            "returns, and falls back to the original writers otherwise"
+        ),
+        "census": census(),
+        "items": [{k: v for k, v in ir.items() if k not in ("printed", "t0", "t_ack", "closed")} for ir in ITEMS],
+    }
 
 
 def lever_tokens(desc: Optional[dict] = None) -> List[Tuple[str, Any]]:
-    """(key, value) tokens for the LEVER line: files=<written by the writer> here=<written in-process> errors nonfinite flush_wait_ms."""
     d = desc or describe()
     c = d.get("census") or census()
-    out: List[Tuple[str, Any]] = [("files", c["files_done"]), ("here", c["files_here"]), ("errors", c["errors"]), ("nonfinite", c["nonfinite"]),
-                                  ("flush_wait_ms", c["flush_wait_ms"])]
+    out: List[Tuple[str, Any]] = [
+        ("files", c["files_done"]),
+        ("here", c["files_here"]),
+        ("errors", c["errors"]),
+        ("nonfinite", c["nonfinite"]),
+        ("flush_wait_ms", c["flush_wait_ms"]),
+    ]
     if c["here"]:
         out.append(("here_by", "|".join(f"{k}:{v}" for k, v in sorted(c["here"].items()))))
     return out

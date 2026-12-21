@@ -13,14 +13,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// From Protenix's protenix/model/layer_norm/kernel/layer_norm_cuda_kernel.cu.
+// Modified by Anthropic PBC (first published 2026-09-17): kernels launch on the current CUDA stream.
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <iostream>
-
 #include <THC/THCDeviceUtils.cuh>
-
 #include "ATen/ATen.h"
 #include "ATen/AccumulateType.h"
 #include "ATen/cuda/CUDAContext.h"

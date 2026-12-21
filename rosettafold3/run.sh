@@ -1,28 +1,63 @@
 #!/bin/bash
-# RoseTTAFold3 optimized — single entry point: a thin wrapper over `python -m rosettafold3_opt` (the installed rosettafold3_opt package:
-# `run.sh install` puts it, editable, into the PATCHED interpreter only).
-#   run.sh pred    [--config h100] [--mode M] --input <json|cif|dir|list> --out_dir <dir> [--seeds S] [key=value ...]   rf3 fold on the input as given (key=value: rf3 fold's own overrides, verbatim; --seeds: one fold per seed)
-#   run.sh check   [--config h100] [--mode M]      dry run: the tree state of both interpreters, the row, the pins, the GPU, cuEquivariance importable; nothing is applied
-#   run.sh warm    [--config h100] [--mode M]      one public-input prediction to fill the caches
-#   --no-compile (pred|check|warm, any mode): the release tree's sanctioned word for "no torch.compile" = MODEL_OPT_LEVERS_OFF=compile; this kit has no compile
-#                  lever and upstream rf3 compiles nothing, so it is accepted as a no-op and reported (`compile=none` on the ACTIVE / DRY-RUN / EXIT lines)
-#   run.sh install [--make-venv] [--weights DIR] [--stock-python P] [--opt-python P] [--no-addon] [--config h100]   the install step: the patched interpreter
-#                  opt/venv (derived from the stock interpreter by --make-venv when absent), the shared core and this kit installed editable into it, the pin check on
-#                  both interpreters (stock/check_pins.py), the add-on applied once with both tree states asserted (--no-addon: every step but the add-on — the patched
-#                  interpreter's rf3 files stay as found until a later `run.sh install`; a container image is built so); --weights DIR also fetches the pinned checkpoint
-#                  into DIR with upstream's own downloader and checks its sha256 (stock/PINS.json "weights") — DIR/rf3_foundry_01_24_latest_remapped.ckpt is then
-#                  your ROSETTAFOLD3_OPT_CKPT; the stock interpreter = --stock-python, else ROSETTAFOLD3_OPT_STOCK_PYTHON, else stock/venv/bin/python, else python on PATH
-# --config <cfg> sources configs/<cfg>.env: deployment parameters only (the two interpreters, the checkpoint, the JIT cache).
-# Mode = --mode when given, else ROSETTAFOLD3_OPT from the environment, else the package default (fast — the standing rule; exact
-# reproduces stock's outputs; README.md names the cold one-item trade-off); a --mode that disagrees with a set ROSETTAFOLD3_OPT is refused. Modes (fast|exact|big|off) are the rows of opt/rosettafold3_opt/modes.py;
-# this script validates none of them.
-# `--mode off` is the stock route: the package's one stock caller (opt/rosettafold3_opt/stock_fold.py — the upstream CLI on the pristine
-# interpreter, nothing from this tree on its path) in a clean subprocess that proves its environment and its tree by sha; `pred` is its
-# only command (the stock arm has no warm). Every route runs on the patched interpreter's package and refuses
-# (rc 3) unless the pinned upstream is installed at the pin (stock/check_pins.py) there. Exit codes: 0 ok, 1 failed, 2 usage, 3 not active / pins not met.
+print_help() {
+  cat <<'EOF'
+Usage: bash run.sh COMMAND [options]
+
+Run RoseTTAFold3 with inference optimizations.
+
+Commands:
+  install [--make-venv] [--weights DIR]  Install the kit into opt/venv (--make-venv creates it).
+                                         With --weights, also download the weights to DIR.
+  pred --input PATH --out_dir DIR        Predict structures. Accepts rf3 fold key=value settings.
+  check                                  Check the installation and GPU without running the model.
+  warm                                   Compile the GPU kernels ahead of time.
+
+Options:
+  --mode MODE    fast   Fastest (default). Results differ slightly from the original code.
+                 exact  Runs the original's calculations faster.
+                 big    Uses less GPU memory, for large inputs.
+                 off    Runs the original code (pred and check only).
+  --config NAME  Load GPU settings from configs/NAME.env: h100, h200 or a100.
+
+install options:
+  --stock-python P  The Python that has the original RoseTTAFold3.
+  --opt-python P    The Python to install the kit into. Default: opt/venv/bin/python.
+  --no-addon        Leave the rf3 files unpatched until a later install.
+
+pred options:
+  --input PATH      A JSON input file, a CIF or PDB file, or a directory of such files.
+  --seeds S[,S...]  Run one prediction per seed, into OUT_DIR/seed-S/.
+  --n_gpu P         Split one prediction across P GPUs of this machine (2, 4 or 8, big mode only).
+  --ckpt FILE       Checkpoint file. Default: $ROSETTAFOLD3_OPT_CKPT.
+  --log FILE        Log file. Default: OUT_DIR/pred.log.
+
+The mode can also be set with ROSETTAFOLD3_OPT. pred needs ROSETTAFOLD3_OPT_CKPT or --ckpt.
+
+Run 'bash run.sh pred --help' for all options. See README.md for setup and examples.
+Set MODEL_OPT_VERBOSE=1 to print detailed status lines.
+
+Exit codes: 0 success, 1 run failed, 2 usage error,
+            3 setup error, other: from rf3 fold.
+EOF
+}
+case "${1:-} ${2:-}" in "-h "*|"--help "*|"install -h"|"install --help") print_help; exit 0 ;; esac
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); export MODEL_OPT=$HERE
-usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+# A first run needs room to build kernels. The spare folder must be private, and short enough for socket paths.
+has_room() (set -C; f=$(mktemp -up "$1") && trap 'rm "$f"' EXIT && echo > "$f") 2>/dev/null
+U=$EUID _TMP=${TMPDIR:-/tmp} _SPARE=${XDG_CACHE_HOME:-~/.cache}/model_opt_tmp
+if [ ! -e "$_TMP/model_opt_jit-uid$U" ] && [ -w "$_TMP" ] && ! has_room "$_TMP" && [ -O ~ ] && [ ${#_SPARE} -le 75 ] &&
+  mkdir -p -m 700 "$_SPARE" 2>/dev/null && [[ $(stat -c '%u %a' "$_SPARE") == "$U "*700 ]] && has_room "$_SPARE"; then
+  echo "WARNING: $_TMP is full, so temporary files go to $_SPARE." >&2; export TMPDIR=$_SPARE
+fi
+[[ ! ${CUDA_MPS_ACTIVE_THREAD_PERCENTAGE-} =~ ^\ *0*[0-9][0-9]?([^0-9]|$) ]] || echo "WARNING: CUDA_MPS_ACTIVE_THREAD_PERCENTAGE is below 100, so on an H100 or H200 results can be wrong with no error. On those GPUs, request a whole GPU." >&2
+[ -z "${MODEL_OPT-}" ] || [ -d "$MODEL_OPT/opt/rosettafold3_opt" ] || unset MODEL_OPT MODEL_OPT_STACK_KEY $(env | grep -F "=${MODEL_OPT_JIT_ROOT-}/${MODEL_OPT_STACK_KEY:-none}/" | grep -o '^[A-Z0-9_]*_DIR')  # Drop what another kit's config set in this shell.
+HERE=$(f=${BASH_SOURCE[0]-}; d=$(cd "$(dirname "$f")" && pwd); [[ ! -L $f && ! -L $d && $d -ef $(dirname "$f") ]] && echo "$d" || dirname "$(readlink -f "$f")"); export MODEL_OPT=$HERE
+export PYTHONSAFEPATH=1  # Keep the working directory off sys.path.
+if [[ :${PYTHONPATH:-x}: == *::* ]]; then  # Python reads an empty entry as the working directory.
+  PYTHONPATH=$(printf %s "$PYTHONPATH" | sed -E 's/:+/:/g; s/^:|:$//g')
+  for _name in rf3 foundry; do [ ! -f $_name/__init__.py ] || (set -f; IFS=:; for d in $PYTHONPATH; do [ ! "$d" -ef . ] || exit 0; done; echo "[rosettafold3-opt] WARNING: this run uses the installed $_name, which may not be ./$_name" >&2); done
+fi
+usage() { print_help >&2; exit 2; }
 CFG=""; CMD=""; MODE=""; CLIMODE=""; NOCOMPILE=""; ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -35,44 +70,64 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$CMD" in pred|check|warm|install) ;; *) usage ;; esac
-[ -n "$NOCOMPILE" ] && export MODEL_OPT_LEVERS_OFF="${MODEL_OPT_LEVERS_OFF:+${MODEL_OPT_LEVERS_OFF},}compile"   # --no-compile: the levers-off word `compile` (leversoff.ABSENT: accepted, a no-op here, reported compile=none)
-# [install]-jitcache v4.3 — seed the compile caches shipped in the image, or this stack's key dir of a read-only preset root; with no preset root and no image cache, a private per-user root (identical in every kit; KIT = the kit's log tag)
+# `--no-compile` is a no-op, since this kit has no compile optimization.
+[ -n "$NOCOMPILE" ] && export MODEL_OPT_LEVERS_OFF="${MODEL_OPT_LEVERS_OFF:+${MODEL_OPT_LEVERS_OFF},}compile"
+# [install]-jitcache v4.3: seed the compile caches
 J="${MODEL_OPT_JIT_ROOT:-}"; I="${MODEL_OPT_JIT_IMAGE:-/opt/jit_cache}"; W=""; N="${MODEL_OPT_JIT_SEED_MAX_FILES:-5000}"; U=$(id -u); T="${TMPDIR:-/tmp}/model_opt_jit-uid$U"
-case "$N" in ''|*[!0-9]*) echo "run.sh: MODEL_OPT_JIT_SEED_MAX_FILES is a file count in digits, not '$N'" >&2; exit 2 ;; esac
-seedroot() {   # the writable copy's root, per user (the uid ends its name): made here with mode 0700, or made so by an earlier run of this user; a path another user owns or can write, or a symbolic link, is neither written through nor read
+# Avoid a noexec or world-writable, non-sticky temp directory.
+case "$(stat -Lc %A "${TMPDIR:-/tmp}" 2>/dev/null) $(findmnt -no OPTIONS -T "${TMPDIR:-/tmp}" 2>/dev/null)" in ????????w[!tT]*|*noexec*) [ ! -O "${HOME:-}" ] || [ ! -w "$HOME" ] || T="${XDG_CACHE_HOME:-$HOME/.cache}/model_opt_jit-uid$U" ;; esac
+case "$N" in ''|*[!0-9]*) echo "run.sh: MODEL_OPT_JIT_SEED_MAX_FILES must be a number, got '$N'" >&2; exit 2 ;; esac
+# Create the per-user cache root. Reject it if it is a symlink, owned by another user, or writable by group or others.
+seedroot() {
   mkdir -p "${T%/*}" 2>/dev/null || :; mkdir -m 700 "$T" 2>/dev/null || :
-  if [ -d "$T" ] && [ ! -L "$T" ] && [ -O "$T" ]; then case $(stat -c %a "$T" 2>/dev/null) in ''|*[2367]|*[2367]?) ;; *) return 0 ;; esac; fi   # group / other write bits in the mode's last two digits refuse it too
-  echo "[rosettafold3-kit] jit cache: $T refused (another owner, open to group or others, a symbolic link, or not creatable): nothing is seeded there" >&2; return 1
+  if [ -d "$T" ] && [ ! -L "$T" ] && [ -O "$T" ]; then case $(stat -c %a "$T" 2>/dev/null) in ''|*[2367]|*[2367]?) ;; *) touch -c "$T" 2>/dev/null; return 0 ;; esac; fi
+  echo "[rosettafold3-kit] jit cache: $T cannot be used. It must be a directory that only you can write to, and not a symbolic link. Remove it, or set MODEL_OPT_JIT_ROOT to a new private directory." >&2; return 1
 }
-if [ -n "$J" ] && ! { mkdir -p "$J" && [ -w "$J" ]; } 2>/dev/null; then   # a preset root this process cannot write: this stack's key dir (≤ MODEL_OPT_JIT_SEED_MAX_FILES files, default 5000) seeds a writable copy; larger / no key: the root is left as is
+# Copy the cache $1 (or its subdirectory $2) into $J. A .seeding file marks an unfinished copy.
+seedcopy() {
+  # Copy anyway if flock times out or fails.
+  mkdir -p "$J$2" && {
+    flock -w 600 9 2>/dev/null || :
+    # cp -a keeps source modes, so restore 0700 on the private root. The first chmod lets a retry
+    # overwrite read-only files from an interrupted copy.
+    [ -e "$J/.seeded" ] || { chmod -R u+w "$J$2" 2>/dev/null; cp -a --remove-destination "$1$2/." "$J$2/" && chmod -R u+w "$J" && { [ "$J" != "$T" ] || chmod 700 "$T"; } && find "$J" -name '__grp__*.json' -exec sed -i "s#$1/#$J/#g" {} + && touch "$J/.seeded"; } ||
+      # Remove a failed subdirectory copy while still holding the lock.
+      { [ -z "$2" ] || { chmod -R u+w "$J$2"; rm -rf "$J$2"; } 2>/dev/null; false; }
+  } 9>>"$J/.seeding" && rm -f "$J/.seeding"  # Open in append mode so an existing file is not truncated.
+}
+# If the preset root is read-only, copy its cache for MODEL_OPT_STACK_KEY into a writable per-user
+# root when small enough.
+if [ -n "$J" ] && ! { mkdir -p "$J" && [ -w "$J" ]; } 2>/dev/null; then
   R="$J"; J="$T"; K="${MODEL_OPT_STACK_KEY:-}"; W=""
   if ! seedroot; then :
   elif [ -e "$J/.seeded" ]; then W="seeded from read-only root"
   elif [ -n "$K" ] && [ -d "$R/$K" ] && [ "$(find "$R/$K" -type f 2>/dev/null | head -n $((N+1)) | wc -l)" -le "$N" ]; then
-    { mkdir -p "$J/$K" && cp -a "$R/$K/." "$J/$K/" && chmod -R u+w "$J" && find "$J" -name '__grp__*.json' -exec sed -i "s#$R/#$J/#g" {} + && touch "$J/.seeded" && W="seeded from read-only root"; } || rm -rf "$J/$K"
-  fi; if [ -n "$W" ]; then mkdir -p "$J"; else J="$R"; fi   # nothing seeded: the root stays where the caller put it (readers still hit it; the writers step aside by name)
+    if seedcopy "$R" "/$K"; then W="seeded from read-only root"; fi
+  fi; if [ -n "$W" ]; then mkdir -p "$J"; else J="$R"; fi  # If nothing was seeded, keep the caller's read-only root.
 fi
 if [ -d "$I" ] && [ -n "$(ls -A "$I" 2>/dev/null)" ]; then
   if [ -z "$J" ]; then if [ -w "$I" ]; then J="$I"; W="in-image"; elif seedroot; then J="$T"; W="seeded from image"; fi
-  elif [ -z "$(ls -A "$J" 2>/dev/null)" ]; then W="seeded from image"; elif [ -z "$W" ]; then W="user"; fi
-  if [ "$W" = "seeded from image" ]; then [ -e "$J/.seeded" ] || { mkdir -p "$J" && cp -a "$I/." "$J/" && chmod -R u+w "$J" && { [ "$J" != "$T" ] || chmod 700 "$T"; } && find "$J" -name '__grp__*.json' -exec sed -i "s#$I/#$J/#g" {} + && touch "$J/.seeded"; } || W="unseeded"; fi   # cp -a gives the copy the image directory's mode: the per-user root keeps 0700
-elif [ -z "$J" ] && seedroot; then J="$T"; export MODEL_OPT_JIT_ROOT="$J"; fi   # no preset root and no image cache: the private per-user root seedroot made or checked is this run's cache root, exported without a printed line; a refused one is named by seedroot and the run has no cache root
+  elif [ -z "$(ls -A "$J" 2>/dev/null)" ] || { [ -O "$J" ] && [ -w "$J" ] && [ -f "$J/.seeding" ] && [ ! -L "$J/.seeding" ] && [ -O "$J/.seeding" ] && [ ! -e "$J/.seeded" ]; }; then W="seeded from image"; elif [ -z "$W" ]; then W="user"; fi
+  if [ "$W" = "seeded from image" ]; then [ -e "$J/.seeded" ] || seedcopy "$I" "" || W="unseeded"; fi
+# With no image cache and no root set, use the per-user root.
+elif [ -z "$J" ] && seedroot; then J="$T"; export MODEL_OPT_JIT_ROOT="$J"; fi
 [ -z "$W" ] || { export MODEL_OPT_JIT_ROOT="$J"; echo "[rosettafold3-kit] jit cache: $J ($W)"; }
 if [ -n "$CFG" ]; then
-  [ -f "$HERE/configs/$CFG.env" ] || { echo "run.sh: no such config: $CFG (see $HERE/configs/)" >&2; exit 2; }
-  source "$HERE/configs/$CFG.env" || exit $?            # the config refuses (rc 3, the package's NOT ACTIVE line) when rosettafold3_opt or its pinned core is not importable
+  [ -f "$HERE/configs/$CFG.env" ] || { echo "run.sh: config not found: $CFG (see $HERE/configs/)" >&2; exit 2; }
+  [[ $CFG != */* ]] || { echo "run.sh: --config takes a name from $HERE/configs/, not a path" >&2; exit 2; }
+  source "$HERE/configs/$CFG.env" || exit $?  # The config can fail if the package or opt_core cannot be imported.
 fi
 FROM="the environment"; [ -n "$CFG" ] && FROM="configs/$CFG.env"
 ENVMODE=${ROSETTAFOLD3_OPT:-}
 if [ -n "$MODE" ] && [ -n "$ENVMODE" ] && [ "$MODE" != "$ENVMODE" ]; then
-  echo "run.sh: --mode $MODE disagrees with ROSETTAFOLD3_OPT=$ENVMODE from $FROM; one run has one mode — drop one of them" >&2; exit 2
+  echo "run.sh: --mode $MODE disagrees with ROSETTAFOLD3_OPT=$ENVMODE from $FROM. Set only one of them." >&2; exit 2
 fi
 MODE=${MODE:-$ENVMODE}
-if [ "$CMD" = install ]; then                                                                     # THE INSTALL STEP (README.md 'Install'): every piece of the kit goes into the PATCHED
-  CORE=$HERE/../common/opt_core                                                                   # interpreter; the stock interpreter is only ever read. The shared core, pinned by
-  WEIGHTS=""; MAKEVENV=""; STOCKPY=""; OPTPY=""; PASS=()                                          # opt/pyproject.toml [tool.opt_core]. --weights DIR is this step's own flag; --make-venv,
-  set -- ${ARGS[@]+"${ARGS[@]}"}                                                                  # --stock-python, --opt-python and anything else are the package's install command's
-  while [ $# -gt 0 ]; do                                                                          # (python -m rosettafold3_opt install), passed on to it
+if [ "$CMD" = install ]; then  # Install into the patched interpreter and leave the upstream one unmodified.
+  CORE=$HERE/../common/opt_core
+  WEIGHTS=""; MAKEVENV=""; STOCKPY=""; OPTPY=""; PASS=()
+  set -- ${ARGS[@]+"${ARGS[@]}"}
+  while [ $# -gt 0 ]; do
     case "$1" in
       --weights)        [ $# -ge 2 ] || usage; WEIGHTS=$2; shift 2 ;;
       --weights=*)      WEIGHTS=${1#--weights=}; shift ;;
@@ -84,47 +139,49 @@ if [ "$CMD" = install ]; then                                                   
       *)                PASS+=("$1"); shift ;;
     esac
   done
-  STOCK=${STOCKPY:-${ROSETTAFOLD3_OPT_STOCK_PYTHON:-}}                                             # the pristine interpreter: --stock-python, else ROSETTAFOLD3_OPT_STOCK_PYTHON, else
-  if [ -z "$STOCK" ]; then if [ -x "$HERE/stock/venv/bin/python" ]; then STOCK=$HERE/stock/venv/bin/python; else STOCK=$(command -v python || true); fi; fi   # stock/venv/bin/python when it exists, else `python` on PATH
-  OPT=${OPTPY:-${ROSETTAFOLD3_OPT_PYTHON:-$HERE/opt/venv/bin/python}}                             # the patched interpreter: --opt-python, else ROSETTAFOLD3_OPT_PYTHON, else opt/venv/bin/python
-  [ -f "$CORE/pyproject.toml" ] || { echo "run.sh: the shared core is not at $CORE — unpack or clone the release so that common/ sits beside rosettafold3/ (README.md 'Install')" >&2; exit 3; }
-  [ -n "$STOCK" ] && [ -x "$STOCK" ] || { echo "run.sh: no stock interpreter (--stock-python, ROSETTAFOLD3_OPT_STOCK_PYTHON, stock/venv/bin/python or python on PATH): the interpreter that has the pinned stack and stock rc-foundry installed (README.md 'Install')" >&2; exit 3; }
-  if [ ! -x "$OPT" ]; then                                                                        # no patched interpreter yet: --make-venv derives it from the stock one — the package's own
-    [ -n "$MAKEVENV" ] || { echo "run.sh: no patched interpreter at $OPT: run.sh install --make-venv derives it from $STOCK (or create it with the pinned stack installed and name it: ROSETTAFOLD3_OPT_PYTHON / --opt-python)" >&2; exit 3; }
-    PYTHONPATH=$HERE/opt${PYTHONPATH:+:$PYTHONPATH} "$STOCK" -m rosettafold3_opt install --stock-python "$STOCK" --opt-python "$OPT" ${PASS[@]+"${PASS[@]}"} || exit $?   # install command, run from this tree by the stock interpreter
-  fi                                                                                              # (nothing of the kit is installed anywhere yet): the venv, the core, the add-on, the states
-  "$OPT" -m pip install -q --no-build-isolation --no-deps -e "$CORE" || { echo "run.sh: pip install -e $CORE into $OPT failed" >&2; exit 1; }           # the shared core, editable
-  "$OPT" -m pip install -q --no-build-isolation --no-deps -e "$HERE/opt" || { echo "run.sh: pip install -e $HERE/opt into $OPT failed" >&2; exit 1; }   # this kit, editable (its .pth hook with it)
-  for _p in "$OPT" "$STOCK"; do                                                                   # the pin check: stock rc-foundry at the pinned commit, on both interpreters
-    "$_p" -I "$HERE/stock/check_pins.py" || { echo "run.sh: the pinned upstream is not installed at the pin on $_p (stock/PINS.json)" >&2; exit 3; }
+  STOCK=${STOCKPY:-${ROSETTAFOLD3_OPT_STOCK_PYTHON:-}}
+  if [ -z "$STOCK" ]; then if [ -x "$HERE/stock/venv/bin/python" ]; then STOCK=$HERE/stock/venv/bin/python; else STOCK=$(command -v python || true); fi; fi
+  OPT=${OPTPY:-${ROSETTAFOLD3_OPT_PYTHON:-$HERE/opt/venv/bin/python}}
+  [ -f "$CORE/pyproject.toml" ] || { echo "run.sh: shared library not found at $CORE. Unpack or clone the full release so that common/ is next to rosettafold3/. See README.md." >&2; exit 3; }
+  [ -n "$STOCK" ] && [ -x "$STOCK" ] || { echo "run.sh: Python interpreter for the original code not found. Provide one that has the original rc-foundry and the required library versions installed, using --stock-python, ROSETTAFOLD3_OPT_STOCK_PYTHON, stock/venv/bin/python or python on PATH. See README.md." >&2; exit 3; }
+  if [ ! -x "$OPT" ]; then
+    [ -n "$MAKEVENV" ] || { echo "run.sh: optimized Python interpreter not found at $OPT. Run run.sh install --make-venv to create it from $STOCK, or create one with the required library versions and set ROSETTAFOLD3_OPT_PYTHON or --opt-python." >&2; exit 3; }
+    PYTHONPATH=$HERE/opt${PYTHONPATH:+:$PYTHONPATH} "$STOCK" -m rosettafold3_opt install --stock-python "$STOCK" --opt-python "$OPT" ${PASS[@]+"${PASS[@]}"} || exit $?
+  fi
+  # A read-only venv, as in an Apptainer image, is already installed, so only fetch weights.
+  if [ -n "$WEIGHTS" ] && [ ! -w "${OPT%/*}" ]; then "$OPT" -m rosettafold3_opt.weights "$WEIGHTS" || exit 1; exit 0; fi
+  "$OPT" -m pip install -q --no-build-isolation --no-deps -e "$CORE" || { echo "run.sh: pip install -e $CORE into $OPT failed" >&2; exit 1; }
+  "$OPT" -m pip install -q --no-build-isolation --no-deps -e "$HERE/opt" || { echo "run.sh: pip install -e $HERE/opt into $OPT failed" >&2; exit 1; }
+  for _p in "$OPT" "$STOCK"; do
+    "$_p" -I "$HERE/stock/check_pins.py" || { echo "run.sh: the required rc-foundry version is not installed for $_p (see stock/PINS.json)" >&2; exit 3; }
   done
-  "$OPT" -m rosettafold3_opt install --stock-python "$STOCK" --opt-python "$OPT" ${PASS[@]+"${PASS[@]}"} || exit $?                                    # the add-on applied once (kept when already applied; left out under --no-addon); both tree states asserted by sha
-  if [ -n "$WEIGHTS" ]; then "$OPT" -m rosettafold3_opt.weights "$WEIGHTS" || exit 1; fi          # --weights DIR: the pinned checkpoint, fetched with upstream's downloader when absent, digest-checked
-  _w="${WEIGHTS:-<dir>}/rf3_foundry_01_24_latest_remapped.ckpt"; [ -n "$WEIGHTS" ] || _w="$_w (run.sh install --weights <dir> fetches it)"
-  echo "[rosettafold3-opt install] DONE stock=$STOCK opt=$OPT — next: export ROSETTAFOLD3_OPT_STOCK_PYTHON=$STOCK ROSETTAFOLD3_OPT_CKPT=$_w; then: bash run.sh check --config h100"
+  "$OPT" -m rosettafold3_opt install --stock-python "$STOCK" --opt-python "$OPT" ${PASS[@]+"${PASS[@]}"} || exit $?
+  if [ -n "$WEIGHTS" ]; then "$OPT" -m rosettafold3_opt.weights "$WEIGHTS" || exit 1; fi
+  _w="${WEIGHTS:-<dir>}/rf3_foundry_01_24_latest_remapped.ckpt"; [ -n "$WEIGHTS" ] && printf -v _w %q "$_w" || _w="$_w (run.sh install --weights <dir> fetches it)"
+  echo "[rosettafold3-opt install] DONE stock=$STOCK opt=$OPT. Next: export ROSETTAFOLD3_OPT_STOCK_PYTHON=$(printf %q "$STOCK") ROSETTAFOLD3_OPT_CKPT=$_w; then run: bash run.sh check --config h100"
   exit 0
 fi
 PY=${ROSETTAFOLD3_OPT_PYTHON:-}
 if [ -z "$PY" ]; then if [ -x "$HERE/opt/venv/bin/python" ]; then PY=$HERE/opt/venv/bin/python; else PY=$(command -v python || true); fi; fi
-[ -n "$PY" ] && [ -x "$PY" ] || { echo "run.sh: no interpreter: set ROSETTAFOLD3_OPT_PYTHON or create opt/venv (run.sh install --make-venv)" >&2; exit 3; }
+[ -n "$PY" ] && [ -x "$PY" ] || { echo "run.sh: Python interpreter not found. Set ROSETTAFOLD3_OPT_PYTHON or create opt/venv with run.sh install --make-venv." >&2; exit 3; }
 export ROSETTAFOLD3_OPT_PYTHON=$PY
-if [ "$MODE" = off ]; then                                        # stock route: `pred --mode off` = the package's stock caller in a clean subprocess
-  case "$CMD" in pred|check) ;; *) echo "run.sh: --mode off has one command, pred (plus check; the stock arm has no warm)" >&2; exit 2 ;; esac
+if [ "$MODE" = off ]; then
+  case "$CMD" in pred|check) ;; *) echo "run.sh: --mode off supports only the pred and check commands" >&2; exit 2 ;; esac
 fi
-_rc=0; _imp=$("$PY" -m rosettafold3_opt._require 2>&1) || _rc=$?                                                 # the package's producer check (opt_core and every module it loads, _core.REQUIRED): whatever it prints is surfaced verbatim and its
-if [ "$_rc" -ne 0 ]; then                                                                                            # exit code is run.sh's (NOT ACTIVE reason=core_missing|producer_missing → 3; any other import-time failure → that rc);
-  [ -n "$_imp" ] && echo "$_imp" >&2                                                                                 # 'not installed' is said ONLY when a stripped interpreter answers the absence sentinel (41), exit 3
-  _abs=0; [ "$_rc" -eq 3 ] || { ( for _v in $(compgen -e | grep '^ROSETTAFOLD3_OPT' || true); do unset "$_v"; done; exec "$PY" -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("rosettafold3_opt") is not None else 41)' ) 2>/dev/null || _abs=$?; }   # 3 = refused by name: nothing to ask; else ONE question,
-  if [ "$_abs" -eq 41 ]; then echo "run.sh: rosettafold3_opt is not installed on $PY: $PY -m pip install -e $HERE/opt" >&2; exit 3; fi            # every ROSETTAFOLD3_OPT* name stripped: is the
-  exit "$_rc"                                                                                                        # package ABSENT (find_spec None → sentinel 41)? any other answer (a start-up hook refusing, no python) is not absence: the original code
+_rc=0; _imp=$("$PY" -m rosettafold3_opt._require 2>&1) || _rc=$?  # Check that the package and opt_core import.
+if [ "$_rc" -ne 0 ]; then
+  [ -n "$_imp" ] && echo "$_imp" >&2
+  # The subshell exits with 41 if the package is not installed.
+  _abs=0; [ "$_rc" -eq 3 ] || { ( for _v in $(compgen -e | grep '^ROSETTAFOLD3_OPT' || true); do unset "$_v"; done; exec "$PY" -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("rosettafold3_opt") is not None else 41)' ) 2>/dev/null || _abs=$?; }
+  if [ "$_abs" -eq 41 ]; then echo "run.sh: rosettafold3_opt is not installed for $PY. Install it with: $PY -m pip install -e $HERE/opt" >&2; exit 3; fi
+  exit "$_rc"
 fi; unset _imp _rc
-if [ -z "$CLIMODE" ] && [ -n "$ENVMODE" ] && [ "$ENVMODE" != off ]; then case "$CMD" in pred|check|warm)     # the ENV ROUTE (ROSETTAFOLD3_OPT=<mode> names the mode, no --mode: the variable's route, whose activation is the .pth hook's) needs the
-  env -u ROSETTAFOLD3_OPT "$PY" - "$HERE/opt" <<'PY' || exit 3                                                                          # hook LIVE in this interpreter: a fresh interpreter (the route's own `python`: no -I, so a user-site install counts when the user site
-                                                                                                                           # is enabled) must carry the hook module at start-up (the site-processed .pth's effect;
-import os, site, sys                                                                                                       # a copy on PYTHONPATH or an unprocessed file proves nothing) — refused by name, exit 3, the diagnostic in the line; the --mode route
-                                                                                                                           # is not gated (the package's CLI activates in-process; its ACTIVE line is the evidence); --mode off / ROSETTAFOLD3_OPT=off need no hook
+# Check that the .pth hook is loaded when ROSETTAFOLD3_OPT alone sets a mode other than `off`.
+if [ -z "$CLIMODE" ] && [ -n "$ENVMODE" ] && [ "$ENVMODE" != off ]; then case "$CMD" in pred|check|warm)
+  env -u ROSETTAFOLD3_OPT "$PY" - "$HERE/opt" <<'PY' || exit 3
+import os, site, sys
 MOD, NAME = "rosettafold3_opt._autoload", "rosettafold3_opt_autoload.pth"
-LINE = open(os.path.join(sys.argv[1], NAME)).read()                                                                       # the kit's own .pth text (generated by opt/_build_backend.py): a site copy with other text is stale
+LINE = open(os.path.join(sys.argv[1], NAME)).read()
 if MOD in sys.modules:
     sys.exit(0)
 searched = []
@@ -134,15 +191,15 @@ for d in list(site.getsitepackages() if hasattr(site, "getsitepackages") else []
 hits = [os.path.join(d, NAME) for d in searched if os.path.isfile(os.path.join(d, NAME))]
 stale = [h for h in hits if open(h).read() != LINE]
 if stale:
-    why = f"{stale[0]} is a stale copy (its text is not the kit's opt/{NAME})"
+    why = f"{stale[0]} is a stale copy (it differs from opt/{NAME})"
 elif hits:
-    why = f"{hits[0]} is present but not processed (site.py did not execute it: a copy beside a PYTHONPATH entry, a user site that is disabled — ENABLE_USER_SITE={site.ENABLE_USER_SITE} — or an import that failed at start-up)"
+    why = f"{hits[0]} is present but not processed (it is outside site-packages, in a disabled user site (ENABLE_USER_SITE={site.ENABLE_USER_SITE}), or its import failed)"
 else:
-    why = f"{NAME} is absent from the searched sites ({', '.join(searched)})"
-print(f"[rosettafold3-opt] NOT ACTIVE: the .pth hook is not live on {sys.executable} ({MOD} is not imported at interpreter start): {why} — the env route ROSETTAFOLD3_OPT=<mode> would run stock silently on it; install the kit into this interpreter: {sys.executable} -m pip install -e {os.environ['MODEL_OPT']}/opt", file=sys.stderr)
+    why = f"{NAME} was not found in {', '.join(searched)}"
+print(f"[rosettafold3-opt] NOT ACTIVE: the kit is not loaded at startup by {sys.executable}, so ROSETTAFOLD3_OPT would have no effect: {why}. Install the kit with: {sys.executable} -m pip install -e {os.environ['MODEL_OPT']}/opt", file=sys.stderr)
 sys.exit(3)
 PY
 ;; esac; fi
-"$PY" -I "$HERE/stock/check_pins.py" >/dev/null || { echo "run.sh: the pinned upstream is not installed at the pin on $PY (stock/PINS.json)" >&2; exit 3; }
+"$PY" -I "$HERE/stock/check_pins.py" >/dev/null || { echo "run.sh: the required rc-foundry version is not installed for $PY (see stock/PINS.json)" >&2; exit 3; }
 MODEARG=(); [ -n "$MODE" ] && MODEARG=(--mode "$MODE")
 exec "$PY" -m rosettafold3_opt "$CMD" ${MODEARG[@]+"${MODEARG[@]}"} ${ARGS[@]+"${ARGS[@]}"}

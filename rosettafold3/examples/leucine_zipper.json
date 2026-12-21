@@ -1,0 +1,9 @@
+[
+  {
+    "name": "gcn4_leucine_zipper",
+    "components": [
+      {"seq": "RMKQLEDKVEELLSKNYHLENEVARLKKLVGER", "chain_id": "A"},
+      {"seq": "RMKQLEDKVEELLSKNYHLENEVARLKKLVGER", "chain_id": "B"}
+    ]
+  }
+]

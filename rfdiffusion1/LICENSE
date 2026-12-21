@@ -1,11 +1,11 @@
 Original code in this directory is licensed under the Apache License, Version 2.0; the full licence text follows below and is also in the LICENSE file at the
-top of the source tree. Copyright 2026 Anthropic, PBC. Files outside stock/ that derive from third-party projects are identified in THIRD_PARTY_NOTICES.md and
-keep their upstream notices and licences; nothing in the Apache-2.0 grant overrides them.
+top of the source tree. Copyright 2026 Anthropic, PBC. Files outside stock/ that derive from third-party projects (see THIRD_PARTY_NOTICES.md)
+keep their upstream licences; nothing in the Apache-2.0 grant overrides them.
 This package builds on the upstream project RFdiffusion, which is under its own licence (BSD-3-Clause); its licence text is at
 third_party_licenses/RFdiffusion.BSD-3-Clause.txt. STOCK.md states the exact upstream version, whether upstream files are included here (unmodified under
 stock/) or fetched at install time, and any declared install-time patches. Nothing in the Apache-2.0 grant above applies to third-party files, wherever they sit
-in this directory; THIRD_PARTY_NOTICES.md identifies them.
-Third-party components used by the original code are listed in THIRD_PARTY_NOTICES.md, with licence texts under third_party_licenses/.
+in this directory; see THIRD_PARTY_NOTICES.md.
+For third-party components used by the original code, see THIRD_PARTY_NOTICES.md and third_party_licenses/.
 Model weights are not included in this directory or in any image built from it; STOCK.md names the weights this package expects and where they are obtained;
 their terms are set by their providers.
 

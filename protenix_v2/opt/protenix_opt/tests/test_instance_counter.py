@@ -1,6 +1,5 @@
-"""The model-instance count behind the late-activation rule: a constructor wrap on stock's Protenix class, registered at activation —
-on the class when its module is already imported (existing instances found once by a gc scan), at the module's import otherwise (a
-meta-path finder) — and the gc scan only when the class cannot be wrapped. The activation report notes that fallback."""
+"""Tests for the Protenix instance counter that enable() checks before activating."""
+
 import gc
 import importlib
 import inspect
@@ -23,7 +22,6 @@ MARKERS = ["T1:fused", "BLK:2(pro+cueq+epi+fusion_transition)", "DEADSKIP:hooked
 
 
 def _entry() -> dict:
-    """The core's counter entry for the model class under test (opt_core.instances: {"state", "finder"})."""
     return instances._entry(stack.MODEL_MODULE, stack.MODEL_CLASS)
 
 
@@ -38,7 +36,6 @@ class _Frozen(type):
 
 @pytest.fixture
 def counter(monkeypatch):
-    """A fresh counter on a test-private module name; activation state and the meta path restored afterwards."""
     name = "_ptx_counter_test_module"
     monkeypatch.setattr(stack, "MODEL_MODULE", name)
     monkeypatch.setattr(instances, "_COUNTERS", {})
@@ -68,17 +65,18 @@ def test_not_imported_means_no_instances(counter):
 def test_counted_path_on_an_imported_class(counter):
     cls = type("Protenix", (Model,), {})
     sys.modules[counter] = _module(counter, cls)
-    before = cls("pre")                                                   # exists before the counter: found once by the gc scan
+    before = cls("pre")  # Created before the counter, so found by the gc scan.
     sig = inspect.signature(cls)
     assert stack.register_instance_counter() == {"n": 1, "method": "counted", "built": 0}
     assert _state()["gc_seeded"] == 1
     assert inspect.signature(cls) == sig, "the class signature is kept"
-    a = cls("a"); b = cls("b", 1, x=2)
+    a = cls("a")
+    b = cls("b", 1, x=2)
     assert stack.instance_check() == {"n": 3, "method": "counted", "built": 2}
     assert (a.configs, b.configs) == ("a", "b")
     del a, before
     assert stack.instance_check()["n"] == 1, "no gc pass needed: a released instance leaves the count at once"
-    stack.register_instance_counter()                                     # idempotent: one wrap per class
+    stack.register_instance_counter()
     cls("c")
     assert stack.instance_check()["built"] == 3 and stack.instance_check()["n"] == 1
     del b
@@ -94,10 +92,12 @@ def test_finder_path_wraps_the_class_at_its_import(counter, tmp_path):
     try:
         assert stack.register_instance_counter() == {"n": 0, "method": "none", "built": 0}
         assert isinstance(sys.meta_path[0], instances._ClassFinder) and _entry()["finder"] is sys.meta_path[0]
-        stack.register_instance_counter()                                 # idempotent: one finder
+        stack.register_instance_counter()
         assert sum(isinstance(f, instances._ClassFinder) for f in sys.meta_path) == 1
-        mod = importlib.import_module(counter)                            # the import happens on the program's own schedule
-        assert not any(isinstance(f, instances._ClassFinder) for f in sys.meta_path), "the finder fires once and removes itself"
+        mod = importlib.import_module(counter)
+        assert not any(isinstance(f, instances._ClassFinder) for f in sys.meta_path), (
+            "the finder fires once and removes itself"
+        )
         cls = getattr(mod, stack.MODEL_CLASS)
         assert _state()["cls"] is cls
         assert stack.instance_check() == {"n": 0, "method": "counted", "built": 0}
@@ -121,17 +121,21 @@ def test_gc_scan_when_the_class_cannot_be_wrapped(counter):
     assert stack.instance_check()["n"] == 0
 
 
-# ------------------------------------------------------------------------------------------------ through enable() ----
 def _protenix_stubs(model_path=None):
-    protenix = types.ModuleType("protenix"); protenix.__path__ = []
-    model = types.ModuleType("protenix.model"); model.__path__ = [model_path] if model_path else []
+    protenix = types.ModuleType("protenix")
+    protenix.__path__ = []
+    model = types.ModuleType("protenix.model")
+    model.__path__ = [model_path] if model_path else []
     return {"protenix": protenix, "protenix.model": model}
 
 
 def _enable():
     apply = mock.Mock(return_value=(list(MARKERS), {}))
-    with mock.patch.object(stack, "protenix_version", return_value="2.0.0"), mock.patch.object(stack, "gpu_probe_smi", return_value=H100), \
-         mock.patch.object(stack, "gpu_info", return_value=H100), mock.patch.object(stack, "_apply", apply), redirect_stderr(io.StringIO()):
+    with mock.patch.object(stack, "protenix_version", return_value="2.0.0"), mock.patch.object(
+        stack, "gpu_probe_smi", return_value=H100
+    ), mock.patch.object(stack, "gpu_info", return_value=H100), mock.patch.object(
+        stack, "_apply", apply
+    ), redirect_stderr(io.StringIO()):
         return protenix_opt.enable("exact")
 
 
@@ -144,13 +148,15 @@ def activation(monkeypatch):
     saved_env, saved_path = dict(os.environ), list(sys.meta_path)
     yield
     sys.meta_path[:] = saved_path
-    os.environ.clear(); os.environ.update(saved_env)
+    os.environ.clear()
+    os.environ.update(saved_env)
     stack._REPORT = None
 
 
 def test_activation_counts_from_the_model_import_on(activation, tmp_path):
-    """enable() before protenix.model.protenix is imported: the finder wraps the class at its import; a later instance is counted."""
-    (tmp_path / "protenix.py").write_text("class Protenix:\n    def __init__(self, configs):\n        self.configs = configs\n")
+    (tmp_path / "protenix.py").write_text(
+        "class Protenix:\n    def __init__(self, configs):\n        self.configs = configs\n"
+    )
     mods = _protenix_stubs(str(tmp_path))
     with mock.patch.dict(sys.modules, mods):
         sys.modules.pop(stack.MODEL_MODULE, None)
@@ -168,12 +174,15 @@ def test_activation_counts_from_the_model_import_on(activation, tmp_path):
 
 def test_activation_refusal_names_the_method_and_the_gc_fallback_is_noted(activation):
     mods = _protenix_stubs()
-    cls = _Frozen("Protenix", (), {"__init__": lambda self, configs=None: None})          # a class the wrap cannot touch
+    cls = _Frozen("Protenix", (), {"__init__": lambda self, configs=None: None})  # Frozen class that cannot be wrapped.
     mods[stack.MODEL_MODULE] = _module(stack.MODEL_MODULE, cls)
     instance = cls()
     with mock.patch.dict(sys.modules, mods):
         r = _enable()
-        assert not r["active"] and "a Protenix model instance already exists in this process (1 live, gc)" in r["reason"]
+        assert (
+            not r["active"]
+            and "a Protenix model instance already exists in this process (1 found, method: gc)" in r["reason"]
+        )
         assert stack.instance_check() == {"n": 1, "method": "gc", "built": 0}
         del instance
         gc.collect()
@@ -190,7 +199,10 @@ def test_activation_refusal_on_a_counted_instance(activation):
     instance = cls({})
     with mock.patch.dict(sys.modules, mods):
         r = _enable()
-        assert not r["active"] and "a Protenix model instance already exists in this process (1 live, counted)" in r["reason"]
+        assert (
+            not r["active"]
+            and "a Protenix model instance already exists in this process (1 found, method: counted)" in r["reason"]
+        )
         del instance
         stack._REPORT = None
         r = _enable()

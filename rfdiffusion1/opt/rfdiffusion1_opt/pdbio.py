@@ -1,28 +1,22 @@
-"""Lever IO1 — the PDB writers of ``rfdiffusion.util`` (``writepdb``, ``writepdb_multi``) re-expressed over numpy arrays, byte for byte.
+"""Faster PDB writers that aim for byte-identical output.
 
-Upstream writes every ATOM record through one ``%`` format per atom after indexing torch tensors element by element (``util.py:272-414``
-``writepdb``; ``:661-722`` ``writepdb_multi``: per atom a ``torch.all(torch.isnan(...))`` and three 0-d tensor reads); on the trajectory files of
-one design (2 files × 50 models × L residues × 14 atom slots) that is seconds of CPU inside every design's completion window. These two
-functions produce the same bytes from the same arguments — the same format string, the same operands converted to the same Python numbers
-(``tolist()`` of a float32 array is the exact widening ``float(tensor)`` performs), the same atom order, skips, counters, chain letters,
-residue numbers and ``ENDMDL`` records — with the per-atom tensor indexing replaced by one host copy per model.
-
-Proof in the process, not only in the tests: the first call of each writer per argument signature (shapes, dtypes, flags) also runs
-upstream's own function into a sibling file and compares the bytes (``_verify``); unequal bytes keep UPSTREAM's file as the output, count
-``n_mismatch`` and print ``pdb writer lever IO1: MISMATCH …`` — the driver process then exits 5 at the end of the pass (``driver_run``), so a
-divergent writer can neither ship a wrong byte nor pass silently. ``arm()`` patches the two names on ``rfdiffusion.util`` before the kit driver
-imports them (``from rfdiffusion.util import writepdb_multi, writepdb`` — ``rfd_bench.py:81``); the stock command
-line never runs this module.
+These are the PDB writers of `rfdiffusion.util` (`writepdb`, `writepdb_multi`) re-expressed over
+numpy arrays. The format follows `util.py:272-414` `writepdb` and `util.py:661-722`
+`writepdb_multi`.
 """
+
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 from typing import Callable, Dict, Optional
 
-TAG = "pdb writer lever IO1"
-ENV, VALUE = "RFD_PDBIO", "1"                       # the lever's switch: the mode's environment row (registry IO1), exported by stack.driver_environment
-FMT = "%-6s%5s %4s %3s %s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f\n"   # util.py:298 = :316 = :335 = :399 = :700, verbatim
+TAG = "Optimization IO1 (faster PDB writer)"
+ENV, VALUE = "RFD_PDBIO", "1"
+# ATOM record format, as in util.py:298 = :316 = :335 = :399 = :700, verbatim.
+FMT = "%-6s%5s %4s %3s %s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f\n"
 
 _state = dict(armed=False, n_calls=0, n_verified=0, n_mismatch=0, verified_keys=[], mismatches=[], seconds=0.0)
 _orig: Dict[str, Callable] = {}
@@ -32,15 +26,15 @@ def stats() -> dict:
     return dict(_state, verified_keys=list(_state["verified_keys"]), mismatches=list(_state["mismatches"]))
 
 
-# ----------------------------------------------------------------------------------------------------------------- the text (no torch)
-HIS_D = (" N  ", " CA ", " C  ", " O  ", " CB ", " CG ", " NE2", " CD2", " CE1", " ND1", None, None, None, None, " H  ", " HA ", "1HB ", "2HB ",
-         " HD2", " HE1", " HD1", None, None, None, None, None, None)          # util.py:363-391, upstream's protonated-histidine atom names
+# Follows util.py:363-391, upstream's protonated-histidine atom names.
+HIS_D = (
+    " N  ", " CA ", " C  ", " O  ", " CB ", " CG ", " NE2", " CD2", " CE1", " ND1", None, None, None, None, " H  ",
+    " HA ", "1HB ", "2HB ", " HD2", " HE1", " HD1", None, None, None, None, None, None,
+)
 
 
 def text_single(al, ndim, natoms, s_list, idx, Bf, binderlen, chain_idx, his_d, aa2long, num2aa) -> str:
-    """The ATOM records ``writepdb`` writes (util.py:285-414) from plain Python numbers: ``al`` the coordinates as nested lists (``tolist()`` of the
-    squeezed array), ``ndim`` / ``natoms`` its rank and atom-axis length, ``s_list`` / ``idx`` / ``Bf`` the residue types, residue numbers and clamped
-    B-factors as lists, ``his_d[i]`` upstream's histidine test result per residue (util.py:358-361; read only on the 14/27-atom branch)."""
+    """Return the ATOM records that `writepdb` writes, from Python lists."""
     lines = []
     ctr = 1
     for i, s in enumerate(s_list):
@@ -54,15 +48,20 @@ def text_single(al, ndim, natoms, s_list, idx, Bf, binderlen, chain_idx, his_d, 
         rn, ri, B = num2aa[s], idx[i], Bf[i]
         if ndim == 2:
             x = al[i]
-            lines.append(FMT % ("ATOM", ctr, " CA ", rn, chain, ri, x[0], x[1], x[2], 1.0, B)); ctr += 1
+            lines.append(FMT % ("ATOM", ctr, " CA ", rn, chain, ri, x[0], x[1], x[2], 1.0, B))
+            ctr += 1
         elif natoms == 3:
             row = al[i]
             for j, atm_j in enumerate((" N  ", " CA ", " C  ")):
-                x = row[j]; lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B)); ctr += 1
+                x = row[j]
+                lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B))
+                ctr += 1
         elif natoms == 4:
             row = al[i]
             for j, atm_j in enumerate((" N  ", " CA ", " C  ", " O  ")):
-                x = row[j]; lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B)); ctr += 1
+                x = row[j]
+                lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B))
+                ctr += 1
         else:
             if natoms != 14 and natoms != 27:
                 print("bad size!", (len(al), natoms, 3))
@@ -71,14 +70,14 @@ def text_single(al, ndim, natoms, s_list, idx, Bf, binderlen, chain_idx, his_d, 
             row = al[i]
             for j, atm_j in enumerate(atms):
                 if j < natoms and atm_j is not None:
-                    x = row[j]; lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B)); ctr += 1
+                    x = row[j]
+                    lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain, ri, x[0], x[1], x[2], 1.0, B))
+                    ctr += 1
     return "".join(lines)
 
 
 def text_multi(models, seq_rows, Bf, chain_ids, stop, aa2long, num2aa) -> str:
-    """The records ``writepdb_multi`` writes (util.py:680-722): ``models`` a list of (coordinates as nested lists, all-NaN mask as nested lists of
-    bool) per model, ``seq_rows`` the per-model residue types, ``Bf`` the clamped B-factors, ``stop`` the atom index the two ``break``s of
-    util.py:688-691 amount to (3 backbone-only, 14 without hydrogens, None otherwise); one ``ENDMDL`` per model."""
+    """Return the records that `writepdb_multi` writes, one `ENDMDL` per model."""
     chunks = []
     for (al, nanall), srow in zip(models, seq_rows):
         lines = []
@@ -93,20 +92,21 @@ def text_multi(models, seq_rows, Bf, chain_ids, stop, aa2long, num2aa) -> str:
                     break
                 if atm_j is None:
                     continue
-                if nrow[j]:                                                 # IndexError past the atom axis exactly where upstream's atomscpu[i, j] raises
+                if nrow[j]:
                     continue
                 x = row[j]
-                lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain_id, i + 1, x[0], x[1], x[2], 1.0, B)); ctr += 1
+                lines.append(FMT % ("ATOM", ctr, atm_j, rn, chain_id, i + 1, x[0], x[1], x[2], 1.0, B))
+                ctr += 1
         lines.append("ENDMDL\n")
         chunks.append("".join(lines))
     return "".join(chunks)
 
 
-# ----------------------------------------------------------------------------------------------------------------- the writers (torch in, upstream's signatures)
 def writepdb(filename, atoms, seq, binderlen=None, idx_pdb=None, bfacts=None, chain_idx=None):
-    """``rfdiffusion.util.writepdb`` (util.py:272-414), the same bytes."""
+    """Write the same bytes as `rfdiffusion.util.writepdb` (util.py:272-414)."""
     import torch
     from rfdiffusion.chemical import aa2long, num2aa
+
     scpu = seq.cpu().squeeze()
     atomscpu = atoms.cpu().squeeze()
     if bfacts is None:
@@ -116,41 +116,44 @@ def writepdb(filename, atoms, seq, binderlen=None, idx_pdb=None, bfacts=None, ch
     Bf = torch.clamp(bfacts.cpu(), 0, 1).tolist()
     a = atomscpu.detach().numpy()
     s_list = scpu.tolist()
-    if not isinstance(s_list, list):                                  # a 0-d squeeze (L == 1): upstream iterates a 0-d tensor, which raises; so does this
+    if not isinstance(s_list, list):  # Like upstream, raise on a single-residue sequence.
         raise TypeError("iteration over a 0-d tensor")
     idx = [int(v) for v in (idx_pdb.tolist() if hasattr(idx_pdb, "tolist") else idx_pdb)]
     natoms = a.shape[1] if a.ndim > 1 else 0
     his_d = None
-    if a.ndim == 3 and natoms in (14, 27):                              # upstream's histidine test (util.py:358-361), evaluated with torch as upstream evaluates it
-        his_d = [bool(s == 8 and torch.linalg.norm(atomscpu[i, 9, :] - atomscpu[i, 5, :]) < 1.7) for i, s in enumerate(s_list)]
+    if a.ndim == 3 and natoms in (14, 27):  # Run upstream's histidine protonation check in torch so the results match.
+        his_d = [
+            bool(s == 8 and torch.linalg.norm(atomscpu[i, 9, :] - atomscpu[i, 5, :]) < 1.7)
+            for i, s in enumerate(s_list)
+        ]
     text = text_single(a.tolist(), a.ndim, natoms, s_list, idx, Bf, binderlen, chain_idx, his_d, aa2long, num2aa)
     with open(filename, "w") as f:
         f.write(text)
 
 
 def writepdb_multi(filename, atoms_stack, bfacts, seq_stack, backbone_only=False, chain_ids=None, use_hydrogens=True):
-    """``rfdiffusion.util.writepdb_multi`` (util.py:661-722), the same bytes."""
+    """Write the same bytes as `rfdiffusion.util.writepdb_multi` (util.py:661-722)."""
     import numpy as np
     import torch
     from rfdiffusion.chemical import aa2long, num2aa
     from rfdiffusion.util import N_BACKBONE_ATOMS, N_HEAVY
+
     if seq_stack.ndim != 2:
         T = atoms_stack.shape[0]
         seq_stack = torch.tile(seq_stack, (T, 1))
     seq_stack = seq_stack.cpu()
     Bf = torch.clamp(bfacts.cpu(), 0, 1).tolist()
-    stop = N_BACKBONE_ATOMS if backbone_only else (N_HEAVY if not use_hydrogens else None)   # the two `break`s of util.py:688-691, in their order
+    stop = N_BACKBONE_ATOMS if backbone_only else (N_HEAVY if not use_hydrogens else None)
     models = []
-    for atoms, _srow in zip(atoms_stack, seq_stack):                        # upstream's zip: the shorter of the two stacks bounds the models written
+    for atoms, _srow in zip(atoms_stack, seq_stack):  # Like upstream, zip stops at the shorter stack.
         ac = atoms.detach().cpu() if isinstance(atoms, torch.Tensor) else atoms
         a = ac.numpy() if isinstance(ac, torch.Tensor) else np.asarray(ac)
-        models.append((a.tolist(), np.isnan(a).all(axis=-1).tolist()))       # util.py:692 `torch.all(torch.isnan(atomscpu[i, j]))` per atom, as one mask per model
+        models.append((a.tolist(), np.isnan(a).all(axis=-1).tolist()))
     text = text_multi(models, seq_stack.tolist(), Bf, chain_ids, stop, aa2long, num2aa)
     with open(filename, "w") as f:
         f.write(text)
 
 
-# ----------------------------------------------------------------------------------------------------------------- proof + arming
 def _key(name: str, args: tuple, kwargs: dict) -> str:
     def d(v):
         if hasattr(v, "shape") and hasattr(v, "dtype"):
@@ -158,7 +161,28 @@ def _key(name: str, args: tuple, kwargs: dict) -> str:
         if isinstance(v, (list, tuple)):
             return f"seq{len(v)}"
         return repr(v) if isinstance(v, (bool, int, float, str, type(None))) else type(v).__name__
-    return name + "(" + ",".join(d(a) for a in args[1:]) + ";" + ",".join(f"{k}={d(v)}" for k, v in sorted(kwargs.items())) + ")"
+
+    return (
+        name
+        + "("
+        + ",".join(d(a) for a in args[1:])
+        + ";"
+        + ",".join(f"{k}={d(v)}" for k, v in sorted(kwargs.items()))
+        + ")"
+    )
+
+
+def move(draft: str, path: str) -> None:
+    """Move `draft` to `path`, falling back to copying if renaming fails.
+
+    Removal errors are ignored because filesystems that cannot rename may also fail to delete.
+    """
+    try:
+        os.replace(draft, path)
+    except OSError:
+        shutil.copyfile(draft, path)
+        with contextlib.suppress(OSError):
+            os.remove(draft)
 
 
 def _verified(name: str, fast: Callable) -> Callable:
@@ -169,40 +193,50 @@ def _verified(name: str, fast: Callable) -> Callable:
         fast(filename, *args, **kwargs)
         _state["n_calls"] += 1
         key = _key(name, (filename,) + args, kwargs)
-        if key not in _state["verified_keys"]:                              # first call per signature: upstream's own writer beside ours, bytes compared
-            ref = f"{filename}.upstream~"
+        # On the first call per signature, also run upstream's writer and compare bytes.
+        if key not in _state["verified_keys"]:
+            ref = f"{filename}.{os.urandom(4).hex()}.upstream~"
             _orig[name](ref, *args, **kwargs)
             with open(filename, "rb") as fa, open(ref, "rb") as fb:
                 same = fa.read() == fb.read()
             if same:
-                os.remove(ref)
+                with contextlib.suppress(OSError):  # Some mounts cannot delete files.
+                    os.remove(ref)
                 _state["n_verified"] += 1
                 _state["verified_keys"].append(key)
-                print(f"{TAG}: confirmed {key} byte-equal to rfdiffusion.util.{name}", flush=True)
+                print(f"{TAG}: the output matches rfdiffusion.util.{name}.", flush=True)
             else:
-                os.replace(ref, filename)                                   # the output is upstream's bytes; the event is counted and loud
+                os.replace(ref, filename)  # Keep upstream's output on a mismatch.
                 _state["n_mismatch"] += 1
                 _state["mismatches"].append(key)
-                print(f"{TAG}: MISMATCH {key} — upstream's bytes kept for {os.path.basename(filename)}; the pass exits 5", flush=True)
+                print(
+                    f"{TAG}: MISMATCH for {key}. Keeping the original writer's version of "
+                    f"{os.path.basename(filename)}.",
+                    flush=True,
+                )
         _state["seconds"] += time.time() - t0
+
     wrapper.__name__ = name
     wrapper.__wrapped_upstream__ = True
     return wrapper
 
 
 def arm(value: Optional[str]) -> Optional[dict]:
-    """Under ``RFD_PDBIO=1``: replace ``rfdiffusion.util.writepdb`` / ``writepdb_multi`` with the confirmed writers above before the kit
-    driver imports them; prints the lever's applied-line. Any other value: nothing (the mode's row does not carry the lever)."""
+    """Patch `rfdiffusion.util` with these writers if `value` is "1".
+
+    Call before other modules import them from `rfdiffusion.util`.
+    """
     if value != VALUE:
         return None
     import rfdiffusion.util as U
+
     if _state["armed"]:
         return stats()
     for name, fast in (("writepdb", writepdb), ("writepdb_multi", writepdb_multi)):
         _orig[name] = getattr(U, name)
         setattr(U, name, _verified(name, fast))
     _state["armed"] = True
-    print(f"{TAG}: armed (rfdiffusion.util.writepdb, writepdb_multi -> rfdiffusion1_opt.pdbio; first call per signature confirmed against upstream's writer)", flush=True)
+    print(f"{TAG} enabled: True", flush=True)
     return stats()
 
 

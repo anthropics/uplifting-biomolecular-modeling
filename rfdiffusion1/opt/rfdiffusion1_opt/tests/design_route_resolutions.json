@@ -1,7 +1,7 @@
 {
- "DEFAULT_MODE_RULE": "no --mode = fast, on every route (design, the served line --pack K); --mode or RFDIFFUSION1_OPT names another",
+ "DEFAULT_MODE_RULE": "fast is the default mode",
  "NOT_SERVED": {
-  "off": "--pack has no stock row: the stock command line is one process per invocation (stock/src/scripts/run_inference.py), no resident worker to pack; run --mode off without --pack"
+  "off": "--pack does not work with --mode off. Remove --pack, or use exact or fast mode."
  },
  "NUMERICS": {
   "exact": {
@@ -10,7 +10,7 @@
    "matmul": "highest",
    "matmul_tf32": false,
    "policy": "fp32_strict",
-   "set_by": "opt/forward/fast_inference/drivers/rfd_bench.py:45-46 (--tf32 0, the driver's default: both TF32 flags off; float32 matmul precision and autocast at torch's defaults, highest / none)"
+   "set_by": "rfd_bench.py --tf32 0"
   },
   "fast": {
    "autocast": null,
@@ -18,7 +18,7 @@
    "matmul": "highest",
    "matmul_tf32": true,
    "policy": "tf32",
-   "set_by": "opt/forward/fast_inference/drivers/rfd_bench.py:45-46 under lever TF32's switch --tf32 1 (both TF32 flags on; float32 matmul precision and autocast at torch's defaults); the SE(3) add-on's Triton dots stay at input_precision=ieee (rfd_se3fast/kernels.py: tl.dot input_precision ieee)"
+   "set_by": "rfd_bench.py --tf32 1"
   },
   "off": {
    "policy": "untouched"
@@ -56,7 +56,7 @@
    "IO1"
   ],
   "mode": "exact",
-  "note": "the base kit's exact levers C1 + P + E_einsum with its whole-forward CUDA graph W1 (one captured graph per forward phase) on the resident driver alone",
+  "note": "cached constants (C1), faster preprocessing (P), faster einsum (E_einsum), CUDA graphs (W1) and a faster PDB writer (IO1)",
   "served": false,
   "settings": {
    "compose_overrides": [
@@ -102,7 +102,7 @@
    "IO1"
   ],
   "mode": "exact",
-  "note": "the base kit's exact levers C1 + P + E_einsum with its whole-forward CUDA graph W1 (one captured graph per forward phase) on the resident driver alone",
+  "note": "cached constants (C1), faster preprocessing (P), faster einsum (E_einsum), CUDA graphs (W1) and a faster PDB writer (IO1)",
   "served": false,
   "settings": {
    "compose_overrides": [
@@ -159,7 +159,7 @@
    "TF32"
   ],
   "mode": "fast",
-  "note": "exact's line + RFD_SE3FAST=t2 (the SE(3) add-on's dense Triton layer, armed in the driver process by driver_run.py) + --triton-ln 1 (K2, Triton row LayerNorm) + --tf32 1 (TF32 tensor-core GEMMs)",
+  "note": "exact, plus a Triton SE(3) layer (T2), a Triton LayerNorm (K2) and TF32 matrix multiplication",
   "served": false,
   "settings": {
    "compose_overrides": [
@@ -213,7 +213,7 @@
    "TF32"
   ],
   "mode": "fast",
-  "note": "exact's line + RFD_SE3FAST=t2 (the SE(3) add-on's dense Triton layer, armed in the driver process by driver_run.py) + --triton-ln 1 (K2, Triton row LayerNorm) + --tf32 1 (TF32 tensor-core GEMMs)",
+  "note": "exact, plus a Triton SE(3) layer (T2), a Triton LayerNorm (K2) and TF32 matrix multiplication",
   "served": false,
   "settings": {
    "compose_overrides": [
@@ -239,7 +239,7 @@
   "flags": [],
   "levers": [],
   "mode": "off",
-  "note": "python -s $RFD_ROOT/scripts/run_inference.py <overrides> per case (stock_cli.py)",
+  "note": "the original RFdiffusion",
   "served": false,
   "settings": {
    "compose_overrides": [],
@@ -255,7 +255,7 @@
   "flags": [],
   "levers": [],
   "mode": "off",
-  "note": "python -s $RFD_ROOT/scripts/run_inference.py <overrides> per case (stock_cli.py)",
+  "note": "the original RFdiffusion",
   "served": false,
   "settings": {
    "compose_overrides": [],

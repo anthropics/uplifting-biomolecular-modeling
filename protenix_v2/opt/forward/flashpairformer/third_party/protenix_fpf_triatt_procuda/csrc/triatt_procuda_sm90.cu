@@ -1,11 +1,7 @@
-// triatt_procuda_sm90.cu — sm_90a tri-attention prologue kernel (lever `triatt_prologue_cuda`):
-//   z [NI, NJ, 256] bf16 (any row strides; ending node = transposed view) -> LayerNorm (the F1 cell's 'welford' emulation of upstream fast_layernorm, op for op)
-//   -> q|k|v|g = x_ln @ W^T (bf16 out, fp32 accumulate, one K=256 chain per 64-col chunk = 16 x wgmma.m64n64k16, k ascending) + pair bias = fp32(bf16(x_ln @ Wb^T)).
-// Persistent + warp-specialized (416 threads): WG2 = 4 producer warps stream raw z rows through a per-warp cp.async ring and normalise them into the 128B-swizzled
-// A tile; warp 12 streams the 64-col weight chunks through a 3-slot TMA ring; WG0/WG1 = consumers: each copies its 64 A rows once per tile into registers
-// (ldmatrix), then per chunk: 16 x wgmma (A from registers) -> wait -> epilogue (bf16 pack -> stmatrix into swizzled staging -> TMA scatter-store into q/k/v
-// ([I,H,J,D] or head-major, padded or not — all in the tensor maps) / g [I,J,256]); pair bias by bounds-checked global stores.  The two consumer warpgroups
-// alternate on the tensor cores.  No fast-math compilation: every LayerNorm op is explicit PTX (rn / ftz / approx as in the emulated arithmetic).
+// SM90 triangle-attention prologue: LayerNorm of z [NI, NJ, 256] bf16, then the q, k, v, g and pair
+// bias projections.
+//
+// For the ending node, z is a transposed view. LayerNorm follows upstream's fast_layernorm.
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -16,25 +12,24 @@
 namespace f1v2 {
 
 
-constexpr int BI = 8, BJ = 16, BM = BI * BJ;          // 128 rows per tile = (8 i) x (16 j)
+constexpr int BI = 8, BJ = 16, BM = BI * BJ;  // Tile shape. Each (i, j) pair is one row.
 constexpr int C = 256, H = 8, D = 32, HD = H * D, HB = 16;
-constexpr int NCH_QKVG = 16;                          // 16 chunks of 64 output columns (q0..q3,k0..k3,v0..v3,g0..g3) + 1 bias chunk (16 cols, 8 valid)
+constexpr int NCH_QKVG = 16;  // 16 chunks of 64 columns for q, k, v, g, plus one bias chunk.
 constexpr int NCH = NCH_QKVG + 1;
-constexpr int THREADS = 416;                          // WG0, WG1 = consumers (wgmma), WG2 = producers (LN), warp 12 = W-chunk TMA issuer
-constexpr int WSLOTS = 3;                             // weight-chunk ring
-constexpr int NSTG = 2;                               // staging buffers per consumer WG
-constexpr int CP_ROWS = 16;                           // per-producer-warp cp.async ring of raw z rows (prefetch depth CP_ROWS-1 rows)
-constexpr int A_BYTES = BM * C * 2;                   // 65536: [4 kc][128 rows][128 B] swizzle-128B (single buffer; consumers copy it to registers at tile start)
-constexpr int WSLOT_BYTES = 64 * C * 2;               // 32768 per W slot: [4 kc][64 n][128 B] swizzle-128B (bias chunk: [4][16][128 B] = 8 KB inside)
-constexpr int STG_BYTES = 8192;                       // per (wg, buffer): q/k/v box [2 h][4 i][16 j][32 d] bf16 (64-B rows, swizzle-64B) or g box [4 i][16 j][64 c] (128-B rows, swizzle-128B)
-constexpr int CP_BYTES = CP_ROWS * C * 2;             // 8192 per producer warp: [CP_ROWS][512 B] raw rows (lane l owns bytes 16l..16l+15 of a row)
+constexpr int THREADS = 416;  // Two consumer warpgroups, one producer warpgroup and one weight loader warp.
+constexpr int WSLOTS = 3;
+constexpr int NSTG = 2;
+constexpr int CP_ROWS = 16;
+constexpr int A_BYTES = BM * C * 2;  // Normalized z tile, with 128-byte swizzle.
+constexpr int WSLOT_BYTES = 64 * C * 2;
+constexpr int STG_BYTES = 8192;
+constexpr int CP_BYTES = CP_ROWS * C * 2;
 constexpr int OFF_A = 0, OFF_W = A_BYTES, OFF_STG = OFF_W + WSLOTS * WSLOT_BYTES, OFF_CP = OFF_STG + 2 * NSTG * STG_BYTES, OFF_BAR = OFF_CP + 4 * CP_BYTES;
-constexpr int BAR_AFULL = 0, BAR_AEMPTY = 8, BAR_WFULL = 16, BAR_WEMPTY = 16 + 8 * WSLOTS;     // byte offsets inside the barrier block
-constexpr int SMEM_BYTES = OFF_BAR + 16 + 16 * WSLOTS + 64;   // 229504
+constexpr int BAR_AFULL = 0, BAR_AEMPTY = 8, BAR_WFULL = 16, BAR_WEMPTY = 16 + 8 * WSLOTS;
+constexpr int SMEM_BYTES = OFF_BAR + 16 + 16 * WSLOTS + 64;
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 
-// ------------------------------------------------------------------ mbarrier / fences
 __device__ __forceinline__ void mbar_init(uint32_t bar, uint32_t count) { asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(bar), "r"(count)); }
 __device__ __forceinline__ void mbar_arrive(uint32_t bar) { asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(bar) : "memory"); }
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint32_t bar, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(bar), "r"(bytes) : "memory"); }
@@ -46,12 +41,11 @@ __device__ __forceinline__ void fence_proxy_async() { asm volatile("fence.proxy.
 __device__ __forceinline__ void fence_barrier_init() { asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
 __device__ __forceinline__ void named_bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(n) : "memory"); }
 
-// ------------------------------------------------------------------ TMA
 __device__ __forceinline__ void tma_load_2d(uint32_t dst, const CUtensorMap* tm, int c0, int c1, uint32_t bar) {
     asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  :: "r"(dst), "l"(reinterpret_cast<uint64_t>(tm)), "r"(c0), "r"(c1), "r"(bar) : "memory");
 }
-__device__ __forceinline__ void cp_async_16(uint32_t dst, const void* src, uint32_t src_bytes) {   // 16-B global->shared async copy, zero-fills when src_bytes == 0
+__device__ __forceinline__ void cp_async_16(uint32_t dst, const void* src, uint32_t src_bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(dst), "l"(src), "r"(src_bytes) : "memory");
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
@@ -72,13 +66,12 @@ __device__ __forceinline__ void bulk_commit() { asm volatile("cp.async.bulk.comm
 template <int N> __device__ __forceinline__ void bulk_wait_read() { asm volatile("cp.async.bulk.wait_group.read %0;" :: "n"(N) : "memory"); }
 template <int N> __device__ __forceinline__ void bulk_wait() { asm volatile("cp.async.bulk.wait_group %0;" :: "n"(N) : "memory"); }
 
-// ------------------------------------------------------------------ wgmma helpers
 __device__ __forceinline__ uint64_t make_desc(uint32_t saddr) {
-    // K-major operand, 128-B swizzle: start addr >>4 | LBO 16 B (ignored for swizzled K-major) | SBO = 1024 B (8 rows x 128 B) | swizzle mode 1 (128B)
+    // K-major, 128-byte swizzle, 1024 B between 8-row groups.
     return static_cast<uint64_t>((saddr & 0x3FFFF) >> 4) | (1ull << 16) | (64ull << 32) | (1ull << 62);
 }
 template <int N> __device__ __forceinline__ void wgmma_wait() { asm volatile("wgmma.wait_group.sync.aligned %0;" :: "n"(N) : "memory"); }
-// keeps the compiler from moving accumulator registers across the async completion point (cf. CUTLASS warpgroup_fence_operand)
+// Keep accumulator registers from moving across wgmma completion, as in CUTLASS warpgroup_fence_operand.
 __device__ __forceinline__ void fence_acc(float (&d)[32]) {
     #pragma unroll
     for (int i = 0; i < 32; ++i) asm volatile("" : "+f"(d[i]) :: "memory");
@@ -93,8 +86,9 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], uint32_t addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr) : "memory");
 }
 
-// chunk MMA, A from registers (RS): wgmma.fence; 16 x wgmma m64n64k16 (K ascending, first overwrites D); commit — one opaque block; the 16 B descriptors
-// are warp-uniform expressions of dB (ptxas keeps them in uniform registers)
+// Compute one 64-column chunk over K=256 with A in registers.
+//
+// The first wgmma overwrites the accumulator, and K steps run in ascending order.
 __device__ __forceinline__ void mma_chunk_n64(float (&d)[32], const uint32_t (&a)[16][4], uint64_t dB) {
     asm volatile(
         "{\n .reg .pred pf, pt;\n"
@@ -121,8 +115,7 @@ __device__ __forceinline__ void mma_chunk_n64(float (&d)[32], const uint32_t (&a
         : "r"(a[0][0]), "r"(a[0][1]), "r"(a[0][2]), "r"(a[0][3]), "r"(a[1][0]), "r"(a[1][1]), "r"(a[1][2]), "r"(a[1][3]), "r"(a[2][0]), "r"(a[2][1]), "r"(a[2][2]), "r"(a[2][3]), "r"(a[3][0]), "r"(a[3][1]), "r"(a[3][2]), "r"(a[3][3]), "r"(a[4][0]), "r"(a[4][1]), "r"(a[4][2]), "r"(a[4][3]), "r"(a[5][0]), "r"(a[5][1]), "r"(a[5][2]), "r"(a[5][3]), "r"(a[6][0]), "r"(a[6][1]), "r"(a[6][2]), "r"(a[6][3]), "r"(a[7][0]), "r"(a[7][1]), "r"(a[7][2]), "r"(a[7][3]), "r"(a[8][0]), "r"(a[8][1]), "r"(a[8][2]), "r"(a[8][3]), "r"(a[9][0]), "r"(a[9][1]), "r"(a[9][2]), "r"(a[9][3]), "r"(a[10][0]), "r"(a[10][1]), "r"(a[10][2]), "r"(a[10][3]), "r"(a[11][0]), "r"(a[11][1]), "r"(a[11][2]), "r"(a[11][3]), "r"(a[12][0]), "r"(a[12][1]), "r"(a[12][2]), "r"(a[12][3]), "r"(a[13][0]), "r"(a[13][1]), "r"(a[13][2]), "r"(a[13][3]), "r"(a[14][0]), "r"(a[14][1]), "r"(a[14][2]), "r"(a[14][3]), "r"(a[15][0]), "r"(a[15][1]), "r"(a[15][2]), "r"(a[15][3]),
           "l"(dB + (uint64_t)0), "l"(dB + (uint64_t)2), "l"(dB + (uint64_t)4), "l"(dB + (uint64_t)6), "l"(dB + (uint64_t)512), "l"(dB + (uint64_t)514), "l"(dB + (uint64_t)516), "l"(dB + (uint64_t)518), "l"(dB + (uint64_t)1024), "l"(dB + (uint64_t)1026), "l"(dB + (uint64_t)1028), "l"(dB + (uint64_t)1030), "l"(dB + (uint64_t)1536), "l"(dB + (uint64_t)1538), "l"(dB + (uint64_t)1540), "l"(dB + (uint64_t)1542), "r"(0));
 }
-// chunk MMA, A from registers (RS): wgmma.fence; 16 x wgmma m64n16k16 (K ascending, first overwrites D); commit — one opaque block; the 16 B descriptors
-// are warp-uniform expressions of dB (ptxas keeps them in uniform registers)
+// Compute the 16-column bias chunk over K=256 with A in registers.
 __device__ __forceinline__ void mma_chunk_n16(float (&d)[32], const uint32_t (&a)[16][4], uint64_t dB) {
     asm volatile(
         "{\n .reg .pred pf, pt;\n"
@@ -150,73 +143,130 @@ __device__ __forceinline__ void mma_chunk_n16(float (&d)[32], const uint32_t (&a
           "l"(dB + (uint64_t)0), "l"(dB + (uint64_t)2), "l"(dB + (uint64_t)4), "l"(dB + (uint64_t)6), "l"(dB + (uint64_t)128), "l"(dB + (uint64_t)130), "l"(dB + (uint64_t)132), "l"(dB + (uint64_t)134), "l"(dB + (uint64_t)256), "l"(dB + (uint64_t)258), "l"(dB + (uint64_t)260), "l"(dB + (uint64_t)262), "l"(dB + (uint64_t)384), "l"(dB + (uint64_t)386), "l"(dB + (uint64_t)388), "l"(dB + (uint64_t)390), "r"(0));
 }
 
-// ------------------------------------------------------------------ LN arithmetic: op-for-op transcription of the F1 cell's emulation of LayerNormForwardV2<bf16,float4> (-O3 --use_fast_math SASS)
-__device__ __forceinline__ float rcp_fast(float a) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); return r; }
-__device__ __forceinline__ float rsqrt_fast(float a) { float r; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); return r; }
-__device__ __forceinline__ float mul_rn(float a, float b) { float r; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float add_rn(float a, float b) { float r; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float sub_rn(float a, float b) { float r; asm("sub.rn.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
-__device__ __forceinline__ float fma_rn(float a, float b, float c) { float r; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c)); return r; }
-__device__ __forceinline__ float max_f(float a, float b) { float r; asm("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b)); return r; }
+// Namespace protenix_ln is from Protenix's protenix/model/layer_norm/kernel/layer_norm_cuda_kernel.cu
+// (Apache-2.0).
+// Copyright 2024 ByteDance and/or its affiliates.
+// Copyright 2020 The OneFlow Authors.
+// Copyright 2021- HPC-AI Technology Inc.
+// Modified by Anthropic PBC (last changed 2026-12-12): normalizes rows of 256 values held in registers.
+namespace protenix_ln {
 
-__device__ __forceinline__ void welford_merge(float& mean, float& m2, float ca, float r_n, int mask) {
-    float b_mean = __shfl_xor_sync(0xffffffffu, mean, mask);
-    float b_m2 = __shfl_xor_sync(0xffffffffu, m2, mask);
-    float delta = sub_rn(b_mean, mean);
-    float t = mul_rn(delta, delta);
-    t = mul_rn(ca, t);
-    float nb_n = mul_rn(ca, r_n);
-    float s = fma_rn(nb_n, t, b_m2);
-    mean = fma_rn(nb_n, delta, mean);
-    m2 = add_rn(m2, s);
+// Arithmetic that rounds once per call and treats subnormal numbers as zero.
+__device__ __forceinline__ float add(float a, float b) {
+  float y;
+  asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
 }
 
-// ------------------------------------------------------------------ kernel params
+__device__ __forceinline__ float sub(float a, float b) {
+  float y;
+  asm("sub.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
+
+__device__ __forceinline__ float mul(float a, float b) {
+  float y;
+  asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+  return y;
+}
+
+__device__ __forceinline__ float mul_add(float a, float b, float c) {
+  float y;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(y) : "f"(a), "f"(b), "f"(c));
+  return y;
+}
+
+// The GPU's approximation of 1 / sqrt(a).
+__device__ __forceinline__ float fast_rsqrt(float a) {
+  float y;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(a));
+  return y;
+}
+
+// Apply Protenix's LayerNorm to R rows of 256 values, in place.
+//
+// The whole warp must call this. Lane l holds columns 8l to 8l + 7 of each row x, of the weight w and
+// of the bias b, all converted from bf16. The caller converts the results to bf16.
+//
+// Follows LayerNormForwardV2 in Protenix 2.0.0's layer_norm_cuda_kernel.cu.
+template <int R>
+__device__ __forceinline__ void layer_norm_rows(float (&x)[R][8], const float (&w)[8], const float (&b)[8], float eps) {
+  // Find the mean of this lane's values and their sum of squared deviations, as in WelfordOnline.
+  float mean[R] = {}, m2[R] = {};
+  for (int r = 0; r < R; ++r) {
+    for (int i = 0; i < 8; ++i) {
+      const float delta = sub(x[r][i], mean[r]);
+      mean[r] = mul_add(delta, 1.f / (i + 1), mean[r]);
+      m2[r] = mul_add(delta, sub(x[r][i], mean[r]), m2[r]);
+    }
+  }
+
+  // Combine the lanes, as in WelfordWarpAllReduce. Each step merges two groups of `count` values.
+  for (int mask = 16, count = 8; mask >= 1; mask /= 2, count *= 2) {
+    for (int r = 0; r < R; ++r) {
+      const float other_mean = __shfl_xor_sync(0xffffffff, mean[r], mask);
+      const float other_m2 = __shfl_xor_sync(0xffffffff, m2[r], mask);
+      const float delta = sub(other_mean, mean[r]);
+      mean[r] = mul_add(delta, 0.5f, mean[r]);
+      m2[r] = add(m2[r], mul_add(mul(mul(delta, delta), count), 0.5f, other_m2));
+    }
+  }
+
+  // Normalize, then apply the weight and the bias.
+  for (int r = 0; r < R; ++r) {
+    const float variance = fmaxf(mul(m2[r], 1.f / 256), 0.f);
+    const float inv_std = fast_rsqrt(add(variance, eps));
+    for (int i = 0; i < 8; ++i) x[r][i] = mul_add(mul(sub(x[r][i], mean[r]), inv_std), w[i], b[i]);
+  }
+}
+
+}  // namespace protenix_ln
+
 struct Params {
-    const __nv_bfloat16* Z; long long s_zi, s_zj;       // element strides of the row frame (i, j); channel stride 1
+    const __nv_bfloat16* Z; long long s_zi, s_zj;  // Element strides along i and j. Channels are contiguous.
     int NI, NJ;
     const __nv_bfloat16* lnw; const __nv_bfloat16* lnb; float eps;
-    float* bias; long long NIP, NJP;                    // bias[(h*NIP + i)*NJP + j]
+    float* bias; long long NIP, NJP;
     int n_tiles, n_tj;
 };
 
-// epilogue of chunk c from accumulator set `a` (runs while the next chunk's MMAs execute)
+// Write chunk c: q, k, v, g by TMA store, bias by direct stores.
 __device__ __forceinline__ void epilogue_chunk(float (&a)[32], int c, int wg, int w4, int frow, int fcol2, bool elected, uint32_t stg_base,
                                                const CUtensorMap* tmQ, const CUtensorMap* tmK, const CUtensorMap* tmV, const CUtensorMap* tmG,
                                                int i0, int j0, const Params& P) {
     fence_acc(a);
     const int lane = frow * 4 + fcol2;
     if (c < NCH_QKVG) {
-        const uint32_t stg = stg_base + (c % NSTG) * STG_BYTES; // free: the store that last read it (chunk c-2) completed before chunk c-1's barrier (wait_read<0> below)
-        // accumulator fragment (per warp 16 j-rows x 64 cols) -> bf16 -> 4 x stmatrix.x4: matrices m = {(rows 0-7, cb), (rows 8-15, cb), (rows 0-7, cb+1), (rows 8-15, cb+1)},
-        // cb = 8-col block; lane l addresses row (l&7) of matrix (l>>3).  Staging layouts (TMA boxes): q/k/v [hloc][i=w4][j][32 d] 64-B rows SWIZZLE_64B
-        // (16-B unit ^= (R>>1)&3); g [i=w4][j][64 c] 128-B rows SWIZZLE_128B (unit ^= R&7).
-        const int mrow = lane & 7, msel = lane >> 3;                      // this lane's address role: row within matrix, matrix index 0..3
-        const int jr = (msel & 1) * 8 + mrow;                             // j row of the addressed matrix
+        // This buffer is free, since chunk c-2's store has finished reading it.
+        const uint32_t stg = stg_base + (c % NSTG) * STG_BYTES;
+        // Write the accumulators to the swizzled staging buffer as bf16.
+        const int mrow = lane & 7, msel = lane >> 3;
+        const int jr = (msel & 1) * 8 + mrow;
         #pragma unroll
-        for (int gq = 0; gq < 4; ++gq) {                                  // col blocks cb = 2*gq, 2*gq+1
-            const int cb = 2 * gq + (msel >> 1);                          // col block this lane addresses
+        for (int gq = 0; gq < 4; ++gq) {
+            const int cb = 2 * gq + (msel >> 1);
             uint32_t addr;
             if (c < 12) { const int R = ((cb >> 2) * 4 + w4) * 16 + jr; addr = stg + R * 64 + (((cb & 3) ^ ((R >> 1) & 3)) << 4); }
             else        { const int R = w4 * 16 + jr;                    addr = stg + R * 128 + ((cb ^ (R & 7)) << 4); }
             stsm_x4(addr, pack_bf16(a[8 * gq + 0], a[8 * gq + 1]), pack_bf16(a[8 * gq + 2], a[8 * gq + 3]),
                           pack_bf16(a[8 * gq + 4], a[8 * gq + 5]), pack_bf16(a[8 * gq + 6], a[8 * gq + 7]));
         }
-        fence_proxy_async();                              // this thread's staging writes -> visible to the TMA (async proxy)
-        if (elected) bulk_wait_read<0>();                 // every earlier store has finished reading its staging buffer (chunk c+1 reuses chunk c-1's)
+        fence_proxy_async();  // Make staging writes visible to the TMA store.
+        // Earlier TMA stores must finish reading the staging buffer before it is reused.
+        if (elected) bulk_wait_read<0>();
         named_bar_sync(1 + wg, 128);
         if (elected) {
             if (c < 12) {
                 const int which = c >> 2, h0 = (c & 3) * 2;
                 const CUtensorMap* tm = which == 0 ? tmQ : (which == 1 ? tmK : tmV);
-                tma_store_4d(tm, stg, 0, j0, i0, h0);          // dims (d, j, i, h)
+                tma_store_4d(tm, stg, 0, j0, i0, h0);
             } else {
-                tma_store_3d(tmG, stg, (c - 12) * 64, j0, i0);  // dims (col, j, i)
+                tma_store_3d(tmG, stg, (c - 12) * 64, j0, i0);
             }
             bulk_commit();
         }
     } else {
-        // bias chunk: n16 accumulator, fragment group 0 = heads 2*fcol2 + {0,1}; value = fp32(bf16(acc)); bias[(h*NIP + i)*NJP + j]
+        // Bias is rounded to bf16, stored as fp32 at bias[(h*NIP + i)*NJP + j].
         const int i = i0 + w4;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -242,26 +292,29 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
     const uint32_t sbase = smem_u32(smem);
     const uint32_t sA = sbase + OFF_A, sW = sbase + OFF_W, sSTG = sbase + OFF_STG, sCP = sbase + OFF_CP, sBAR = sbase + OFF_BAR;
     const int tid = threadIdx.x, lane = tid & 31;
-    const int warp = __shfl_sync(0xffffffffu, tid >> 5, 0);          // provably warp-uniform
-    const int wg = warp >> 2;                            // 0,1 consumers; 2 producers; warp 12 = W issuer
+    const int warp = __shfl_sync(0xffffffffu, tid >> 5, 0);
+    const int wg = warp >> 2;
     const int my_tiles = ((int)blockIdx.x < P.n_tiles) ? (P.n_tiles - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x : 0;
 
     if (tid == 0) {
-        mbar_init(sBAR + BAR_AFULL, 4);                  // A_full: 4 producer warps arrive
-        mbar_init(sBAR + BAR_AEMPTY, 8);                 // A_empty: 8 consumer warps arrive (after copying their rows to registers)
+        mbar_init(sBAR + BAR_AFULL, 4);
+        // Each of the 8 consumer warps arrives after copying its rows of A into registers.
+        mbar_init(sBAR + BAR_AEMPTY, 8);
+        // BAR_WFULL waits for the TMA loads, and BAR_WEMPTY for both consumer warpgroups.
         #pragma unroll
-        for (int s = 0; s < WSLOTS; ++s) { mbar_init(sBAR + BAR_WFULL + 8 * s, 1); mbar_init(sBAR + BAR_WEMPTY + 8 * s, 2); }   // W_full: issuer expect_tx; W_empty: 2 WGs
+        for (int s = 0; s < WSLOTS; ++s) { mbar_init(sBAR + BAR_WFULL + 8 * s, 1); mbar_init(sBAR + BAR_WEMPTY + 8 * s, 2); }
         fence_barrier_init();
     }
     __syncthreads();
 
     if (warp == 12) {
-        // =========================================================== W ISSUER: stream every chunk's weights through the 4-slot ring, as far ahead as W_empty allows
+        // Weight loader warp: stream each chunk's weights through the TMA ring.
         if (lane == 0) {
             const uint32_t total_chunks = (uint32_t)my_tiles * NCH;
             for (uint32_t g = 0; g < total_chunks; ++g) {
                 const uint32_t slot = g % WSLOTS, u = g / WSLOTS;
-                mbar_wait(sBAR + BAR_WEMPTY + 8 * slot, (u & 1) ^ 1);   // both WGs released the slot's previous chunk
+                // Wait until both consumer warpgroups have released this slot.
+                mbar_wait(sBAR + BAR_WEMPTY + 8 * slot, (u & 1) ^ 1);
                 const uint32_t dst = sW + slot * WSLOT_BYTES, fb = sBAR + BAR_WFULL + 8 * slot;
                 const int cn = (int)(g % NCH);
                 if (cn < NCH_QKVG) {
@@ -278,14 +331,9 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
         return;
     }
     if (wg == 2) {
-        // =========================================================== PRODUCERS: each warp streams its rows (32 per tile, flattened across tiles) through a CP_ROWS-deep cp.async ring
-        // (lane l copies bytes 16l..16l+15 of a row = channels 8l..8l+7; rows outside [NI, NJ) are zero-filled), normalises them (LayerNormForwardV2 arithmetic) and writes
-        // the bf16 result into the swizzled A tile
-        const int pw = warp - 8;                         // 0..3 -> tile rows [32*pw, 32*pw+32)
-        const float r1 = rcp_fast(1.f), r2 = rcp_fast(2.f), r3 = rcp_fast(3.f), r4 = rcp_fast(4.f), r5 = rcp_fast(5.f), r6 = rcp_fast(6.f), r7 = rcp_fast(7.f), r8 = rcp_fast(8.f);
-        const float rr[8] = {r1, r2, r3, r4, r5, r6, r7, r8};
-        const float rns[5] = {rcp_fast(16.f), rcp_fast(32.f), rcp_fast(64.f), rcp_fast(128.f), rcp_fast(256.f)};
-        const float rC = rcp_fast(256.f);
+        // Producers: load z rows, normalize them with LayerNormForwardV2 arithmetic, and write bf16
+        // into the swizzled A tile.
+        const int pw = warp - 8;
         float wv[8], bv[8];
         {
             uint4 wq = *reinterpret_cast<const uint4*>(P.lnw + 8 * lane), bq = *reinterpret_cast<const uint4*>(P.lnb + 8 * lane);
@@ -296,10 +344,9 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
         const int kc = lane >> 3, unit = lane & 7;
         const uint32_t abase = sA + kc * 16384;
         const uint32_t cpbase = sCP + pw * CP_BYTES + lane * 16;
-        constexpr int PR = 2;                      // rows normalised together (independent dependency chains interleaved statement by statement)
+        constexpr int PR = 2;
         static_assert(32 % PR == 0 && CP_ROWS % PR == 0 && CP_ROWS > PR, "ring/PR");
-        const int nrows = my_tiles * 32;                 // flattened row sequence R -> tile lt = R/32, tile row r = pw*32 + R%32 (i-row r>>4, j = r&15)
-        // per-tile source bases: this warp's 32 rows are 2 i-rows x 16 j; row R's 16 B for this lane = base(i-row) + j*s_zj*2 + 16*lane
+        const int nrows = my_tiles * 32;
         const long long sj2 = P.s_zj * 2;
         auto row_src = [&](int R, uint32_t& nbytes) -> const char* {
             const int lt = R >> 5, r = pw * 32 + (R & 31);
@@ -310,7 +357,7 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
             nbytes = valid ? 16u : 0u;
             return valid ? (reinterpret_cast<const char*>(P.Z) + ((long long)i * P.s_zi) * 2 + (long long)j * sj2 + 16 * lane) : reinterpret_cast<const char*>(P.Z);
         };
-        auto issue_rows = [&](int R0) {                 // cp.async rows R0..R0+PR-1 (one commit group); rows past the end copy 0 bytes (zero-fill) so group counting stays uniform
+        auto issue_rows = [&](int R0) {  // Rows past the end copy 0 bytes so commit-group counts stay uniform.
             #pragma unroll
             for (int u = 0; u < PR; ++u) {
                 uint32_t nb; const char* src = row_src(R0 + u, nb);
@@ -318,7 +365,7 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
             }
             cp_async_commit();
         };
-        constexpr int AHEAD = CP_ROWS / PR - 1;          // groups in flight ahead of the one being consumed
+        constexpr int AHEAD = CP_ROWS / PR - 1;
         #pragma unroll
         for (int g = 0; g < AHEAD; ++g) issue_rows(g * PR);
         #pragma unroll 1
@@ -326,102 +373,66 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
             const int lt = R0 >> 5, q0 = R0 & 31;
             issue_rows(R0 + AHEAD * PR);
  
-            cp_async_wait<AHEAD>();                      // the group holding rows R0..R0+PR-1 has landed (this lane's own bytes)
+            cp_async_wait<AHEAD>();
             uint4 cur[PR];
             #pragma unroll
             for (int u = 0; u < PR; ++u)
                 asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];" : "=r"(cur[u].x), "=r"(cur[u].y), "=r"(cur[u].z), "=r"(cur[u].w) : "r"(cpbase + ((R0 + u) % CP_ROWS) * (C * 2)) : "memory");
  
-            if (q0 == 0) mbar_wait(sBAR + BAR_AEMPTY, (lt & 1) ^ 1);   // consumers have copied the previous tile out of A
+            // Wait until consumers have copied the previous tile out of A.
+            if (q0 == 0) mbar_wait(sBAR + BAR_AEMPTY, (lt & 1) ^ 1);
  
-            float x[PR][8], mean[PR], m2[PR];
+            float x[PR][8];
             #pragma unroll
             for (int u = 0; u < PR; ++u) {
                 const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&cur[u]);
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) x[u][e] = __bfloat162float(xp[e]);
-                mean[u] = 0.f; m2[u] = 0.f;
             }
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {                                // per-lane sequential Welford, counts 1..8 (PR rows interleaved)
-                #pragma unroll
-                for (int u = 0; u < PR; ++u) {
-                    float d1 = sub_rn(x[u][e], mean[u]);
-                    mean[u] = fma_rn(d1, rr[e], mean[u]);
-                    float d2 = sub_rn(x[u][e], mean[u]);
-                    m2[u] = fma_rn(d1, d2, m2[u]);
-                }
-            }
-            #pragma unroll
-            for (int st = 0; st < 5; ++st) {                             // xor-butterfly all-reduce (masks 16,8,4,2,1; counts 8..128)
-                const int mask = 16 >> st;
-                const float ca = (float)(8 << st), r_n = rns[st];
-                float bm[PR], b2[PR];
-                #pragma unroll
-                for (int u = 0; u < PR; ++u) { bm[u] = __shfl_xor_sync(0xffffffffu, mean[u], mask); b2[u] = __shfl_xor_sync(0xffffffffu, m2[u], mask); }
-                #pragma unroll
-                for (int u = 0; u < PR; ++u) {
-                    float delta = sub_rn(bm[u], mean[u]);
-                    float t = mul_rn(delta, delta);
-                    t = mul_rn(ca, t);
-                    float nb_n = mul_rn(ca, r_n);
-                    float sm = fma_rn(nb_n, t, b2[u]);
-                    mean[u] = fma_rn(nb_n, delta, mean[u]);
-                    m2[u] = add_rn(m2[u], sm);
-                }
-            }
+            protenix_ln::layer_norm_rows<PR>(x, wv, bv, P.eps);
             #pragma unroll
             for (int u = 0; u < PR; ++u) {
                 const int r = pw * 32 + q0 + u;
-                float var = mul_rn(rC, m2[u]);
-                var = max_f(var, 0.f);
-                const float inv = rsqrt_fast(add_rn(var, P.eps));
                 uint32_t packed[4];
                 #pragma unroll
-                for (int e = 0; e < 8; e += 2) {
-                    const float y0 = fma_rn(mul_rn(inv, sub_rn(x[u][e], mean[u])), wv[e], bv[e]);
-                    const float y1 = fma_rn(mul_rn(inv, sub_rn(x[u][e + 1], mean[u])), wv[e + 1], bv[e + 1]);
-                    packed[e >> 1] = pack_bf16(y0, y1);
-                }
+                for (int e = 0; e < 8; e += 2) packed[e >> 1] = pack_bf16(x[u][e], x[u][e + 1]);
                 asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" :: "r"(abase + r * 128 + ((unit ^ (r & 7)) << 4)), "r"(packed[0]), "r"(packed[1]), "r"(packed[2]), "r"(packed[3]) : "memory");
             }
  
-            if (q0 + PR == 32) { __syncwarp(); if (lane == 0) mbar_arrive(sBAR + BAR_AFULL); }   // A_full (4 arrivals; release orders the st.shared above)
+            // mbar_arrive makes the writes above visible to consumers.
+            if (q0 + PR == 32) { __syncwarp(); if (lane == 0) mbar_arrive(sBAR + BAR_AFULL); }
         }
         cp_async_wait<0>();
         return;
     }
 
-    // =============================================================== CONSUMERS (2 warpgroups)
     const int wtid = tid & 127;
-    const int w4 = warp & 3;                             // warp within WG -> accumulator rows 16*w4.. == tile i-row offset within the WG's 4 rows
-    const int frow = lane >> 2, fcol2 = lane & 3;        // fragment row (j = frow, frow+8) and column-pair index
-    const bool elected = (wtid == 0);                    // per-WG TMA-store issuer / barrier arriver
+    const int w4 = warp & 3;
+    const int frow = lane >> 2, fcol2 = lane & 3;
+    const bool elected = (wtid == 0);
     const uint32_t stg_base = sSTG + wg * NSTG * STG_BYTES;
-    // ldmatrix source addresses for this thread's A fragments: row within the tile, 16-B unit (before swizzle) = 2*(ks&3) + lane>>4, block kc = ks>>2
     const int arow = wg * 64 + w4 * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
     const uint32_t a_rowbase = sA + arow * 128;
     const int a_uhi = lane >> 4, a_sw = arow & 7;
 
-    auto waitB = [&](uint32_t g) {                       // wait W_full for global chunk g, return its B descriptor
+    auto waitB = [&](uint32_t g) {
         const uint32_t slot = g % WSLOTS, u = g / WSLOTS;
         mbar_wait(sBAR + BAR_WFULL + 8 * slot, u & 1);
         return make_desc(sW + slot * WSLOT_BYTES);
     };
-    // retire global chunk g (its MMAs are complete): release its W slot (the issuer warp refills it)
     auto retire = [&](uint32_t g) {
         if (elected) mbar_arrive(sBAR + BAR_WEMPTY + 8 * (g % WSLOTS));
     };
-    uint32_t afr[16][4];                                 // this thread's A fragments for the whole tile (16 k-steps x 4 regs)
+    uint32_t afr[16][4];  // A fragments: 16 k-steps x 4 registers.
     float acc0[32], accB[32];
     #pragma unroll
     for (int i = 0; i < 32; ++i) { acc0[i] = 0.f; accB[i] = 0.f; }
-    uint32_t gc = 0;                                     // global chunk counter (chunk 0 of the current tile)
+    uint32_t gc = 0;
     int lt = 0;
     for (int tile = blockIdx.x; tile < P.n_tiles; tile += gridDim.x, ++lt, gc += NCH) {
         const int ti = tile / P.n_tj, tj = tile - ti * P.n_tj;
-        const int i0 = ti * BI + wg * 4, j0 = tj * BJ;                   // this WG's output box origin (4 i-rows x 16 j)
-        mbar_wait(sBAR + BAR_AFULL, lt & 1);   // producers finished this tile's A
+        const int i0 = ti * BI + wg * 4, j0 = tj * BJ;
+        mbar_wait(sBAR + BAR_AFULL, lt & 1);
  
         #pragma unroll
         for (int ks = 0; ks < 16; ++ks) {
@@ -429,11 +440,11 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
             ldsm_x4(afr[ks], a_rowbase + (ks >> 2) * 16384 + ((u ^ a_sw) << 4));
         }
         __syncwarp();
-        if (lane == 0) mbar_arrive(sBAR + BAR_AEMPTY);                    // this warp's rows are in registers: producers may overwrite A
+        // This warp's rows are in registers, so producers may overwrite A.
+        if (lane == 0) mbar_arrive(sBAR + BAR_AEMPTY);
  
 
-        // per-WG serial pipeline (chain -> wait 0 -> epilogue); tensor-core overlap comes from the two WGs alternating (ping-pong), not from reading an older
-        // accumulator while a newer chain is in flight (ptxas 13.0 serializes every HGMMA in that pattern)
+        // The two consumer warpgroups alternate on the tensor cores.
         #pragma unroll 1
         for (int c = 0; c < NCH_QKVG; ++c) {
  const uint64_t dB = waitB(gc + c); 
@@ -447,12 +458,11 @@ f1v2_kernel(const __grid_constant__ CUtensorMap tmW, const __grid_constant__ CUt
             epilogue_chunk(accB, 16, wg, w4, frow, fcol2, elected, stg_base, &tmQ, &tmK, &tmV, &tmG, i0, j0, P);
         }
     }
-    if (elected) bulk_wait<0>();                                          // all TMA stores complete before smem is released
+    if (elected) bulk_wait<0>();  // Wait for all TMA stores before shared memory is released.
 }
 
 }  // namespace f1v2
 
-// ====================================================================================================================== host
 typedef CUresult (*EncodeTiledFn)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*, const cuuint32_t*, const cuuint32_t*,
                                   CUtensorMapInterleave, CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 static EncodeTiledFn g_encode = nullptr;
@@ -475,12 +485,16 @@ static int encode(CUtensorMap* tm, CUtensorMapDataType dt, int rank, void* base,
 
 extern "C" {
 
-// Returns 0 on success; 1000*k + CUresult for tensor-map k encoding failures; negative = CUDA runtime error.
+// Launch the triangle-attention prologue kernel.
+//
+// Returns 0 on success, 1000*k + CUresult if tensor map k fails to encode, or a negative value on
+// other errors.
 int f1v2_launch(const void* Z, long long s_zi, long long s_zj, int NI, int NJ,
                 const void* lnw, const void* lnb, float eps,
                 const void* Wqkvg, const void* Wb,
-                void* Q, void* K, void* V, long long q_si, long long q_sh,      // element strides of q/k/v along i and h (j stride = D, d stride = 1); valid extents NI/NJ
-                void* G, long long g_si,                                        // g element (i, j, c) at i*g_si + j*HD + c
+                // Element strides of q, k, v along i and h. The j stride is D.
+                void* Q, void* K, void* V, long long q_si, long long q_sh,
+                void* G, long long g_si,  // g element (i, j, c) is at i*g_si + j*HD + c.
                 float* bias, long long NIP, long long NJP,
                 void* stream_ptr, int grid_ctas)
 {
@@ -492,15 +506,15 @@ int f1v2_launch(const void* Z, long long s_zi, long long s_zj, int NI, int NJ,
         attr_done = true;
     }
     CUtensorMap tmW, tmWB, tmQ, tmK, tmV, tmG;
-    {   // W [1024 n][256 k] bf16, K inner; box {64 k, 64 n}, swizzle 128B
+    {
         cuuint64_t dims[2] = {(cuuint64_t)C, (cuuint64_t)(4 * HD)}; cuuint64_t str[1] = {(cuuint64_t)C * 2}; cuuint32_t box[2] = {64, 64};
         int r = encode(&tmW, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(Wqkvg), dims, str, box, CU_TENSOR_MAP_SWIZZLE_128B); if (r) return 1000 + r;
     }
-    {   // Wb [16 n][256 k]
+    {
         cuuint64_t dims[2] = {(cuuint64_t)C, (cuuint64_t)HB}; cuuint64_t str[1] = {(cuuint64_t)C * 2}; cuuint32_t box[2] = {64, (cuuint32_t)HB};
         int r = encode(&tmWB, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2, const_cast<void*>(Wb), dims, str, box, CU_TENSOR_MAP_SWIZZLE_128B); if (r) return 2000 + r;
     }
-    {   // q/k/v: dims (d=32, j=NJ, i=NI, h=H), element strides (1, D, q_si, q_sh); box {32, 16, 4, 2}; swizzle 64B (64-B inner rows)
+    {
         cuuint64_t dims[4] = {(cuuint64_t)D, (cuuint64_t)NJ, (cuuint64_t)NI, (cuuint64_t)H};
         cuuint64_t str[3] = {(cuuint64_t)D * 2, (cuuint64_t)q_si * 2, (cuuint64_t)q_sh * 2};
         cuuint32_t box[4] = {(cuuint32_t)D, (cuuint32_t)BJ, 4, 2};
@@ -509,7 +523,7 @@ int f1v2_launch(const void* Z, long long s_zi, long long s_zj, int NI, int NJ,
         r = encode(&tmK, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, K, dims, str, box, CU_TENSOR_MAP_SWIZZLE_64B); if (r) return 4000 + r;
         r = encode(&tmV, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, V, dims, str, box, CU_TENSOR_MAP_SWIZZLE_64B); if (r) return 5000 + r;
     }
-    {   // g: dims (c=256, j=NJ, i=NI), strides (1, HD, g_si); box {64, 16, 4}; swizzle 128B
+    {
         cuuint64_t dims[3] = {(cuuint64_t)HD, (cuuint64_t)NJ, (cuuint64_t)NI};
         cuuint64_t str[2] = {(cuuint64_t)HD * 2, (cuuint64_t)g_si * 2};
         cuuint32_t box[3] = {64, (cuuint32_t)BJ, 4};

@@ -1,0 +1,30 @@
+{
+ "name": "RFD3_KIT_OVERLAY",
+ "version": "1.8",
+ "what": "ten-file overlay on the installed rfd3/model package of RosettaCommons foundry at the pinned commit: eight upstream files with guarded hunks, two new modules (hoist.py, cudagraph_sampler.py). RFD3_COMPILE and RFD3_TOKEN_SDPA (mode fast) are not exact.",
+ "class": "Can reproduce the original's designs",
+ "upstream": {
+  "repo": "RosettaCommons/foundry",
+  "pinned_commit": "4010e3e2e7350edada3e25a45c908c6bf407df4d",
+  "later_head": "faf42996a3cfc5f2caa726777c5745dd74c9b040: layer_utils.py differs from the pin by one line (a static RMSNorm size for torch.compile)",
+  "licence": "BSD-3-Clause"
+ },
+ "files": [
+  "LICENSE",
+  "LICENSE_foundry_BSD-3-Clause.md",
+  "NOTICE",
+  "STOCK_SHA256_upstream_4010e3e.txt",
+  "STOCK_SHA256_upstream_faf4299_extra.txt",
+  "install.sh",
+  "patched/rfd3/model/RFD3_diffusion_module.py",
+  "patched/rfd3/model/cudagraph_sampler.py",
+  "patched/rfd3/model/hoist.py",
+  "patched/rfd3/model/inference_sampler.py",
+  "patched/rfd3/model/layers/attention.py",
+  "patched/rfd3/model/layers/block_utils.py",
+  "patched/rfd3/model/layers/blocks.py",
+  "patched/rfd3/model/layers/encoders.py",
+  "patched/rfd3/model/layers/layer_utils.py",
+  "patched/rfd3/model/layers/pairformer_layers.py"
+ ]
+}

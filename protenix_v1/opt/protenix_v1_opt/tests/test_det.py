@@ -1,5 +1,5 @@
-"""The deterministic recipe (det.py): the kit's detpatch files, refused once scatter_utils is imported, the modules swapped in-process.
-The swap itself needs torch (the detpatch files import it) — that part runs where torch is installed (the stack image), else skips."""
+"""Tests for det.py, which swaps in the kit's deterministic scatter modules."""
+
 import os
 import sys
 import types
@@ -44,8 +44,9 @@ def test_swap_in_process(monkeypatch, tmp_path):
         mod = sys.modules[D.STOCK_MODULE]
         assert os.path.realpath(mod.__file__) == os.path.realpath(os.path.join(KIT, K.DETPATCH_RELPATHS[1]))
         import protenix.utils
+
         assert protenix.utils.scatter_utils is mod
-    finally:                                                  # the recipe's variables are process state: leave the environment as found
+    finally:  # Restore environment variables set by `D.install`.
         for k, v in before.items():
             if v is None:
                 os.environ.pop(k, None)

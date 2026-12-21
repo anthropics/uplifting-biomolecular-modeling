@@ -1,90 +1,103 @@
-"""python -m pxdesign_opt {design,check,warm} [--mode exact|fast|big|off] ...
+"""Command-line interface for the PXDesign kit.
 
-A thin command layer over the kit code and the upstream CLI. It never re-implements a lever, a mode or a test:
-
-* ``design`` — one design job (a task file x the seeds x N_sample) at upstream's own options (options.py), written in the upstream dump
-               layout plus ``opt_manifest.json``. ``--mode off``: the stock caller ``stock_infer.py`` in a clean subprocess (every variable
-               of the kit stripped and proved absent, no kit directory on sys.path): ``--det 0`` execs the upstream console script
-               (route ``cli``), ``--det 1`` runs the in-process upstream route (route ``inprocess``); ``LAYERNORM_TYPE`` reaches that
-               process as the caller's environment has it (configs/<gpu>.env exports ``fast_layernorm``). Kit modes: ``pxdesign_opt.enable(mode)``,
-               then the in-process route (infer_loop.py: upstream's ``main()`` replayed with the seeding call parameterised) — upstream's
-               own ``InferenceRunner`` loads the checkpoint and the kit's ``install(model)`` runs at that point through the package's hook.
-               Under ``--det 1`` stock and the kit modes run the in-process route and differ in the mode flag alone; under ``--det 0``
-               they differ in the entry path as well (stock: the console script in a child process; kit modes: the replay), not in any
-               option — every shared option is passed explicitly on every mode, through upstream's own ``build_argv``.
-* ``check``  — the activation line for a mode without applying anything: kit bytes, GPU class and memory, the switches the mode
-               would export, and the stock pins REPORT (the installed upstream packages against the tree's copy — `stack.pins_report`,
-               one ``PINS …`` line); a kit mode whose activation would refuse on this box — an installed upstream that is not the
-               pinned stock included (`stack._stock_gate`; ``off`` is not gated) — says so (``would_refuse=…``) and exits 3, as
-               ``design`` would; ``--json`` prints the full report with the lever table.
-* ``warm``   — one design on a public input through ``design`` so the fast-LayerNorm extension is built (warm.py).
-
-Exit codes (report.py, the shared core's; a design job's code is the core's exit rule `opt_core.report.verdict` — `_conclude`): 0 ok |
-1 warm failed, or a design job whose outputs fall short of tasks x seeds x N_sample (named on the INCOMPLETE line) | 2 usage | 3 levers
-not active (reason printed: cannot engage, lever application incomplete, or the exit census names a planned lever that did not do its work;
-`check`: the mode would refuse on this box), or the stock child's environment proof failed | otherwise the run's own exit code. `opt_manifest.json` is written after the rule with the code the
-verb returns; a job whose every (task, seed) pair upstream skipped as already dumped prints NOTHING RAN and writes no manifest (outputs.py); a
-run that raises (an out-of-memory error, any error of its own) propagates as raised — its traceback is the record, no manifest, no run line.
+Usage:
+    python -m pxdesign_opt {design,check,warm} [--mode exact|fast|big|off] ...
 """
+
 from __future__ import annotations
 
 from . import core_gate
 
-core_gate()                                              # statement one here too: `python -m pxdesign_opt.cli` runs this module directly (its __main__ block); [pxdesign-opt] NOT ACTIVE: reason=…  -> exit 3
+core_gate()  # Check that opt_core is compatible before importing it, since this module can run as a script.
 
 import argparse  # noqa: E402
+import contextlib  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 from opt_core import report as _core_report  # noqa: E402
 
 from . import manifest, options, report  # noqa: E402
 from .modes import DEFAULT_MODE, MODES, check_mode  # noqa: E402
 
-from .report import EXIT_FAIL, EXIT_NOT_ACTIVE, EXIT_OK, EXIT_USAGE  # noqa: E402  — the shared core's codes (opt_core.report); 1 also = outputs short of tasks x seeds x N_sample, 3 also = the stock child's environment proof failed
+from .report import EXIT_FAIL, EXIT_NOT_ACTIVE, EXIT_OK, EXIT_USAGE  # noqa: E402
 
 PROG = "python -m pxdesign_opt"
 
 USAGE = f"""usage: {PROG} <command> [--mode exact|fast|big|off] ...
 
-commands
-  design  [--mode M] -i FILE -o DIR [--seeds S[,S…]] [--N_step 400] [--N_sample 5] [--dtype bf16] [--eta_type const]
-          [--eta_min 2.5] [--eta_max 2.5] [--num_workers 16] [--use_msa true] [--use_fast_ln true] [--load_checkpoint_dir DIR]
-          [--det 0|1] [<any further pxdesign infer argument>]
-                                          one design job at upstream's own options (upstream's names and defaults: -i/--input = the task
-                                          list, JSON or YAML; -o/--dump_dir; --seeds absent = upstream derives one seed from the clock, on
-                                          every mode; --tasks / --out_dir / --ckpt_dir are accepted spellings of -i / -o / --load_checkpoint_dir;
-                                          an argument this verb does not name passes to pxdesign infer unchanged): mode off = the stock caller
-                                          in a clean subprocess (upstream's console script under --det 0, the in-process upstream route under
-                                          --det 1); mode exact | fast | big = the levers installed after checkpoint load, in-process
-                                          route. On every mode
-                                          LAYERNORM_TYPE is set from --use_fast_ln before Protenix reads it (true, the default: fast_layernorm;
-                                          false: unset = the plain, non-fused LayerNorm) — the LayerNorm upstream's own flag names. Writes the upstream
-                                          dump layout <dump_dir>/<task>/seed_<s>/predictions/*.cif + opt_manifest.json (+ stock_env_proof.json
-                                          for off); one KERNELS evidence line on stderr on every route (the stack's versions and
-                                          switches, the model's LayerNorm kind: stamps.py)
-  check   [--mode M] [--json]             resolve and gate the mode on this box; applies nothing (rc 0 when activation would proceed)
-  warm    [--mode M] [--out_dir DIR] [--timeout S] [--N_sample 1]
-                                          one design on a public input through `design` (fast-LN extension build + first sampler call)
-the mode defaults to {DEFAULT_MODE}; PXDESIGN_OPT in the environment must agree with --mode when both are given.
-exit: 0 ok | 1 warm failed, or outputs short of tasks x seeds x N_sample (the INCOMPLETE line) | 2 usage | 3 levers not active (cannot engage, or a planned lever did not do its work: the NOT ACTIVE line; `check`: the mode would refuse here), or the stock child's environment proof failed
+Commands:
+  design                     Run one design job with the options and defaults of pxdesign infer.
+  check                      Check whether the mode can be enabled here, without applying it.
+  warm                       Run one design on a public input, which builds the fast LayerNorm
+                             extension and runs the sampler once.
+
+Options for all commands:
+  --mode M                   exact, fast, big or off. Default: PXDESIGN_OPT if set, else {DEFAULT_MODE}.
+                             If both --mode and PXDESIGN_OPT are set, they must agree.
+                             Mode off runs the original PXDesign code in a clean subprocess.
+                             Modes exact, fast and big run in-process, with the optimizations
+                             enabled after the checkpoint loads. After most edits in pxdesign/model
+                             or protenix/model, they warn and run without the optimizations.
+
+design options:
+  -i, --input FILE           Task list (JSON or YAML). Required. Alias: --tasks.
+  -o, --dump_dir DIR         Output directory. Required. Alias: --out_dir.
+  --load_checkpoint_dir DIR  Checkpoint directory. Alias: --ckpt_dir.
+  --seeds S[,S...]           Comma-separated seeds. Default: one seed derived from the clock.
+  --N_step 400, --N_sample 5, --dtype bf16, --eta_type const, --eta_min 2.5, --eta_max 2.5,
+  --num_workers 16, --use_msa true
+                             Options of pxdesign infer, shown with their defaults.
+  --use_fast_ln true         true sets LAYERNORM_TYPE=fast_layernorm and false unsets it (plain
+                             LayerNorm), before Protenix reads it, in every mode. Default: true.
+                             If its extension can't be built, modes other than off warn and use
+                             plain LayerNorm.
+  --det 0|1                  1 runs deterministically. In mode off, 0 runs the pxdesign console
+                             script and 1 runs in-process. Default: 0.
+  <other arguments>          Passed to pxdesign infer unchanged.
+
+  design writes <dump_dir>/<task>/seed_<s>/predictions/*.cif and opt_manifest.json (plus
+  stock_env_proof.json in mode off).
+
+check options:
+  --json                     Print the result as JSON.
+
+warm options:
+  --out_dir DIR              Output directory.
+  --timeout S                Timeout in seconds. Default: 1800.
+  --N_sample 1               Number of designs to sample. Default: 1.
+
+Exit codes:
+  0  Success, including a run that only lost a speed-up (see the WARNING line).
+  1  warm failed, or fewer designs than tasks x seeds x N_sample (see the INCOMPLETE line).
+  2  Usage error.
+  3  Optimizations not active: they could not be enabled, or their results may be wrong
+     (see the NOT ACTIVE line). For check, the mode cannot be enabled here.
+     Also returned when the environment check of the mode off subprocess fails.
 """
 
 
 def _mode_arg(ap):
-    ap.add_argument("--mode", default=None, help=f"{'|'.join(MODES)} (default {DEFAULT_MODE}, or PXDESIGN_OPT)")
+    ap.add_argument(
+        "--mode",
+        default=None,
+        help=f"Mode to run: {'|'.join(MODES)}. Default: PXDESIGN_OPT if set, else {DEFAULT_MODE}.",
+    )
 
 
 def _resolve_mode(args) -> str:
-    """--mode or PXDESIGN_OPT (they must agree), else the default; the name is the mode table's to accept (modes.check_mode: exactly
-    modes.MODES; any other name is refused by name with the table's one sentence) — a usage error otherwise."""
+    """Return the selected mode, exiting if --mode and PXDESIGN_OPT disagree."""
     env = (os.environ.get("PXDESIGN_OPT") or "").strip().lower() or None
     mode = (args.mode or "").strip().lower() or None
     if mode and env and mode != env:
-        print(f"{report.PREFIX} --mode {mode} disagrees with PXDESIGN_OPT={env}", file=sys.stderr)
+        print(
+            f"{report.PREFIX} --mode {mode} disagrees with PXDESIGN_OPT={env}. Set only one of them.", file=sys.stderr
+        )
         raise SystemExit(EXIT_USAGE)
     try:
         return check_mode(mode or env or DEFAULT_MODE)
@@ -95,31 +108,37 @@ def _resolve_mode(args) -> str:
 
 def build_parser():
     ap = argparse.ArgumentParser(prog=PROG, usage=USAGE, add_help=True)
-    sub = ap.add_subparsers(dest="command")
-    d = sub.add_parser("design"); _mode_arg(d)
-    d.add_argument("-i", "--input", "--tasks", dest="tasks", required=True, metavar="FILE")            # upstream's -i/--input (the task list); --tasks is an accepted spelling
-    d.add_argument("-o", "--dump_dir", "--out_dir", dest="out_dir", required=True, metavar="DIR")      # upstream's -o/--dump_dir; --out_dir is an accepted spelling
-    options.add_arguments(d)                                                    # upstream's knobs, their names and defaults, + --seeds
+    sub = ap.add_subparsers(dest="command", prog=PROG)
+    d = sub.add_parser("design")
+    _mode_arg(d)
+    d.add_argument("-i", "--input", "--tasks", dest="tasks", required=True, metavar="FILE")
+    d.add_argument("-o", "--dump_dir", "--out_dir", dest="out_dir", required=True, metavar="DIR")
+    options.add_arguments(d)
     d.add_argument("--det", type=int, choices=(0, 1), default=0)
-    d.add_argument("--load_checkpoint_dir", "--ckpt_dir", dest="ckpt_dir", default=None, metavar="DIR")   # upstream's name (default $PXDESIGN_CKPT_DIR, infer_loop.preflight); --ckpt_dir is an accepted spelling
-    d.set_defaults(extra=[])                                                    # any argument the verb does not name passes to pxdesign infer unchanged (main: parse_known_args; a `--` separator is accepted and dropped)
-    c = sub.add_parser("check"); _mode_arg(c); c.add_argument("--json", action="store_true")
-    w = sub.add_parser("warm"); _mode_arg(w); w.add_argument("--out_dir", default=None); w.add_argument("--timeout", type=float, default=1800)
-    w.add_argument("--N_sample", type=int, default=1); w.add_argument("--no-echo", action="store_true")
+    d.add_argument("--load_checkpoint_dir", "--ckpt_dir", dest="ckpt_dir", default=None, metavar="DIR")
+    d.set_defaults(extra=[])
+    c = sub.add_parser("check")
+    _mode_arg(c)
+    c.add_argument("--json", action="store_true")
+    w = sub.add_parser("warm")
+    _mode_arg(w)
+    w.add_argument("--out_dir", default=None)
+    w.add_argument("--timeout", type=float, default=1800)
+    w.add_argument("--N_sample", type=int, default=1)
+    w.add_argument("--no-echo", action="store_true")
     return ap
 
 
-# ------------------------------------------------------------------------------------------------------------------ design
-
 def _clean_env(pins: dict, det: int = 0, environ=None) -> dict:
-    """The stock subprocess environment: the caller's minus every forbidden-prefix variable and every package variable
-    (`opt_core.stock_proof.strip_env`), no kit directory on PYTHONPATH (`strip_pythonpath`), plus the recipe's variables under --det 1
-    (det.apply_env: the child proves they hold the recipe's values)."""
+    """Build the upstream subprocess environment, without kit variables or kit paths on PYTHONPATH."""
     from opt_core import stock_proof
     from . import det as _det, stack
+
     se = pins["stock_environment"]
     prefixes = list(se["must_be_absent_prefixes"]) + ["PXDESIGN_OPT"]
-    env, _dropped = stock_proof.strip_env(os.environ if environ is None else environ, prefixes, names=list(_det.RECIPE_ENV))
+    env, _dropped = stock_proof.strip_env(
+        os.environ if environ is None else environ, prefixes, names=list(_det.RECIPE_ENV)
+    )
     pp, _removed = stock_proof.strip_pythonpath(env.get("PYTHONPATH"), stack.kit_dirs())
     if pp:
         env["PYTHONPATH"] = pp
@@ -129,10 +148,14 @@ def _clean_env(pins: dict, det: int = 0, environ=None) -> dict:
     return env
 
 
-def stock_command(tree: str, tasks: str, out_dir: str, *, opts, det: int, ckpt_dir=None, extra=(), python: str = None) -> list:
-    """The stock caller's command line (the one place it is built): ``<python> -s -m pxdesign_opt.stock_infer --tree … --tasks … --out_dir …
-    --det … [--seeds …] [the caller's given knobs, verbatim] [--ckpt_dir …] [--extra …]``."""
-    cmd = [python or sys.executable, "-s", "-m", "pxdesign_opt.stock_infer", "--tree", tree, "--tasks", tasks, "--out_dir", out_dir, "--det", str(det)]
+def stock_command(
+    tree: str, tasks: str, out_dir: str, *, opts, det: int, ckpt_dir=None, extra=(), python: str = None
+) -> list:
+    """Build the command line that runs upstream in a clean subprocess for mode `off`."""
+    cmd = [
+        python or sys.executable, *["-s"] * sys.flags.no_user_site, "-m", "pxdesign_opt.stock_infer", "--tree", tree,
+        "--tasks", tasks, "--out_dir", out_dir, "--det", str(det),
+    ]
     cmd += options.given_argv(opts)
     if ckpt_dir:
         cmd += ["--ckpt_dir", ckpt_dir]
@@ -141,143 +164,312 @@ def stock_command(tree: str, tasks: str, out_dir: str, *, opts, det: int, ckpt_d
     return cmd
 
 
+def _complete_ckpt_dir(args, extra: list, weights: dict) -> None:
+    """Point `args.ckpt_dir` at a temporary folder of links, adding any checkpoints that PXDesign would download."""
+    from . import stamps
+
+    model = stamps.option_value(extra, "model_name") or weights["model_name"]
+    if "../" in model:  # This would lead out of the temporary folder.
+        return
+    missing = [f for f in (f"{model}.pt", *weights["required_in_dir"]["files"]) if not Path(args.ckpt_dir, f).is_file()]
+    official = os.environ.get(weights["root_env"])
+    if official and all(Path(official, f).is_file() for f in missing):
+        files = {f.name: f for f in Path(args.ckpt_dir).glob("*")} | {f: Path(official, f) for f in missing}
+        args.links = tempfile.TemporaryDirectory()  # Lasts as long as `args`.
+        args.ckpt_dir = args.links.name
+        for name, file in files.items():
+            Path(args.ckpt_dir, name).symlink_to(file.absolute())
+
+
+def _follow_upstreams_edits(args, extra: list, pins: dict) -> None:
+    """Apply option defaults edited in the user's PXDesign source."""
+    from . import stack
+
+    content = stack.pins_report(pins)["detail"].get("pxdesign", {}).get("content") or {}
+    edited = sorted(
+        {"configs/configs_infer.py", "runner/cli.py", *["runner/inference.py"] * args.det}.intersection(
+            content.get("differ", ())
+        )
+    )
+    for file in edited:
+        report.log(
+            f"WARNING: PXDesign's {file} is modified, but the design command may ignore some of your changes. To use "
+            "all of them, run 'pxdesign infer --load_checkpoint_dir $PXDESIGN_CKPT_DIR'."
+        )
+    if edited:
+        options.add_arguments(parser := argparse.ArgumentParser(exit_on_error=False))
+        parser.add_argument("--ckpt_dir")
+        typed_dir = args.ckpt_dir
+        for name, value in options.edited_defaults(pins, _clean_env(pins), extra).items():
+            if name == "model_name":  # The check of the weights reads this flag. A later one, if typed, wins.
+                extra[:0] = ["--model_name", value]
+            elif getattr(args, name) is None:
+                # Skip defaults that the design command doesn't accept.
+                with contextlib.suppress(argparse.ArgumentError):
+                    parser.parse_args([f"--{name}={value}"], args)
+                    report.log(f"Your copy of PXDesign sets the default --{name} to {value}")
+        if args.ckpt_dir != typed_dir:
+            _complete_ckpt_dir(args, extra, pins["weights"])
+
+
 def cmd_design(args) -> int:
-    from . import stack, outputs, infer_loop
+    from . import host, stack, stamps, outputs, infer_loop
+
     mode = _resolve_mode(args)
     pins = stack.read_pins()
     extra = list(getattr(args, "extra", None) or [])
-    out_dir = os.path.abspath(args.out_dir)
-    tasks = os.path.abspath(args.tasks)
+    out_dir, tasks = args.out_dir, os.path.normpath(args.tasks)
+    # Unlike upstream, follow symlinks before resolving `..` in the input path.
+    if (
+        mode in ("fast", "big")
+        and os.path.exists(args.tasks)
+        and os.path.realpath(tasks) != os.path.realpath(args.tasks)
+    ):
+        tasks = os.path.relpath(
+            os.path.join(os.path.realpath(os.path.dirname(args.tasks)), os.path.basename(args.tasks))
+        )
     t0 = time.perf_counter()
+    if mode == "off":
+        _follow_upstreams_edits(args, extra, pins)
+    args.N_sample = stamps.option_value(extra, "sample_diffusion.N_sample") or args.N_sample
     st = options.from_args(args, pins=pins)
     n_sample = int(st.values["N_sample"])
+    infer_loop.warn_of_failed_weights(args.ckpt_dir)
     if mode == "off":
-        cmd = stock_command(stack.tree_home(), tasks, out_dir, opts=st, det=args.det, ckpt_dir=args.ckpt_dir, extra=extra)
-        env = _clean_env(pins, det=args.det)                                         # the kit's variables stripped; everything else as the caller's environment has it
-        options.apply_layernorm_env(st, env)                                          # LAYERNORM_TYPE from --use_fast_ln: the rule the kit modes apply, on the stock child's environment (Protenix reads it at import)
+        cmd = stock_command(
+            stack.tree_home(), tasks, out_dir, opts=st, det=args.det, ckpt_dir=args.ckpt_dir, extra=extra
+        )
+        env = _clean_env(pins, det=args.det)
+        options.apply_layernorm_env(st, env)  # Protenix reads LAYERNORM_TYPE at import.
         rep = stack.activate("off")
-        existed = outputs.dumped_pairs(out_dir)                                       # before the run: the pairs upstream will skip as already dumped (its resume rule) — the one source of skipped_existing
-        report.log(f"stock caller: {' '.join(cmd)}")
-        rc = subprocess.call(cmd, env=env)
+        existed = outputs.dumped_pairs(out_dir)  # Outputs that already exist, which upstream skips.
+        if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+            report.log(f"stock caller: {' '.join(cmd)}")
+        from opt_core.process import sigterm_on_parent_exit
+
+        rc = subprocess.call(cmd, env=env, preexec_fn=sigterm_on_parent_exit())
         proof_path = os.path.join(out_dir, outputs.STOCK_PROOF_NAME)
         proof = None
         if os.path.isfile(proof_path):
             with open(proof_path, "r", encoding="utf-8") as fh:
                 proof = json.load(fh)
-        summ = outputs.summarize(out_dir, tasks, list(st.seeds) or ((proof or {}).get("run") or {}).get("seeds") or (proof or {}).get("seeds_run"), n_sample, existed=existed)   # the seeds given, else the one upstream derived (the proof's run record / the console script's seed banner), else unknown (scope dir)
-        timings = _timings(summ, time.perf_counter() - t0, (proof or {}).get("run", {}).get("load_s") if proof else None)
-        v = _conclude("off", rc, summ, [], timings, out_dir,
-                      notes=[f"{outputs.STOCK_PROOF_NAME} written by this invocation's stock child"] if proof else None)   # the child always writes its environment proof into -o: named when nothing else of this invocation is there
-        if not summ["nothing_ran"]:                                                   # a job upstream skipped whole leaves the earlier run's manifest as written (no claim over outputs this process did not produce)
-            manifest.write(out_dir, rep, mode="off", command="design", argv=sys.argv[1:], exit_code=v["exit_code"], options=st.as_dict(), outputs=summ, timings=timings,
-                           stock_proof={"path": proof_path, **{k: proof.get(k) for k in ("det", "route", "layernorm_class", "layernorm_kind", "layernorm_source", "layernorm_env", "deviations", "violations")}}
-                           if proof else {"path": proof_path, "missing": True}, stamps=(proof or {}).get("stamps"), extra={"incomplete": v["incomplete"]})
+        # Use the given seeds, else any that the subprocess recorded.
+        summ = outputs.summarize(
+            out_dir,
+            tasks,
+            list(st.seeds) or ((proof or {}).get("run") or {}).get("seeds") or (proof or {}).get("seeds_run"),
+            n_sample,
+            existed=existed,
+        )
+        timings = _timings(
+            summ, time.perf_counter() - t0, (proof or {}).get("run", {}).get("load_s") if proof else None
+        )
+        v = _conclude(
+            "off",
+            rc,
+            summ,
+            [],
+            timings,
+            out_dir,
+            notes=[f"{outputs.STOCK_PROOF_NAME} written by the mode off subprocess of this run"] if proof else None,
+        )
+        if not summ["nothing_ran"]:  # If upstream skipped the whole job, keep the earlier run's manifest.
+            manifest.write(
+                out_dir,
+                rep,
+                mode="off",
+                command="design",
+                argv=sys.argv[1:],
+                exit_code=v["exit_code"],
+                options=st.as_dict(),
+                outputs=summ,
+                timings=timings,
+                stock_proof={
+                    "path": proof_path,
+                    **{
+                        k: proof.get(k)
+                        for k in (
+                            "det", "route", "layernorm_class", "layernorm_kind", "layernorm_source", "layernorm_env",
+                            "deviations", "violations",
+                        )
+                    },
+                }
+                if proof
+                else {"path": proof_path, "missing": True},
+                stamps=(proof or {}).get("stamps"),
+                extra={"incomplete": v["incomplete"]},
+            )
         return v["exit_code"]
     try:
         stack.activate(mode, strict=True)
     except stack.ActivationError:
         return EXIT_NOT_ACTIVE
-    pre = infer_loop.preflight(pins, args.ckpt_dir, out_dir)                    # the deployment gate: the weights directory and the CCD cache hold the files upstream requires (never downloaded here)
-    options.apply_layernorm_env(st, os.environ)                                   # LAYERNORM_TYPE from --use_fast_ln before Protenix is imported (upstream sets it after the import; the same rule on every mode)
-    ckpt_dir = os.path.dirname(pre["checkpoint"])
+    # Check that the weights and CCD cache exist. Nothing is downloaded.
+    pre = infer_loop.preflight(pins, args.ckpt_dir, out_dir, stamps.option_value(extra, "model_name"))
+    options.apply_layernorm_env(st, os.environ)  # LAYERNORM_TYPE must be set before Protenix is imported.
+    build_start = time.perf_counter()
+    host.load_fast_layernorm()
+    build_s = time.perf_counter() - build_start
+    ckpt_dir = args.ckpt_dir or os.environ.get(infer_loop.CKPT_ENV)
     argv = infer_loop.upstream_argv(tasks, out_dir, ckpt_dir, st.argv(), st.seeds_arg(), extra)
-    existed = outputs.dumped_pairs(out_dir)                                       # before the run: the pairs upstream will skip as already dumped (its resume rule) — the one source of skipped_existing
+    existed = outputs.dumped_pairs(out_dir)
     rc, res, stamps_rec = EXIT_OK, None, None
     try:
-        res = infer_loop.run(argv, list(st.seeds), args.det, log=report.log)
+        with host.design_process():
+            res = infer_loop.run(argv, list(st.seeds), args.det, log=report.log)
         stamps_rec = infer_loop.split_stamps(res)
-    except stack.ActivationError as e:                                          # a lever of the mode's set could not run: the hook printed NOT ACTIVE (or it is printed here); nothing was sampled
+    except stack.ActivationError as e:
         if not (stack.status() or {}).get("refusal_logged"):
             report.log(f"NOT ACTIVE: {e}")
         rc = EXIT_NOT_ACTIVE
     except SystemExit as e:
+        if isinstance(e.code, str):
+            raise
         rc = int(e.code) if isinstance(e.code, int) else EXIT_FAIL
-    summ = outputs.summarize(out_dir, tasks, (res or {}).get("seeds") or list(st.seeds), n_sample, existed=existed)   # the seeds the route ran (given or derived); given ones when the run stopped before deriving
-    census = stack.exit_census(produced=summ["produced"])                       # the ONE exit census (stack.py): planned levers whose run-time evidence disagrees with the plan, the hook never reached, designs written while no sampling call went through the levers
-    timings = _timings(summ, time.perf_counter() - t0, (res or {}).get("load_s"))
+    # Fall back to the given seeds if the run stopped early.
+    summ = outputs.summarize(out_dir, tasks, (res or {}).get("seeds") or list(st.seeds), n_sample, existed=existed)
+    census = stack.exit_census(produced=summ["produced"])  # Check that the mode's optimizations took effect.
+    load_s = (res or {}).get("load_s")
+    timings = _timings(summ, time.perf_counter() - t0, None if load_s is None else load_s + build_s)
     v = _conclude(mode, rc, summ, census["problems"], timings, out_dir)
-    if not summ["nothing_ran"]:                                                   # a job upstream skipped whole leaves the earlier run's manifest as written (no mode claim over outputs this process did not produce)
-        manifest.write(out_dir, stack.status(), mode=mode, command="design", argv=sys.argv[1:], exit_code=v["exit_code"], options=st.as_dict(), outputs=summ, timings=timings, stamps=stamps_rec,
-                       extra={"preflight": pre, "upstream_argv": argv, "run": res, "det": int(args.det), "package_census": census["package_census"],
-                              "package_gate": census["problems"], "precision": census["precision"], "incomplete": v["incomplete"]})
+    if not summ["nothing_ran"]:
+        manifest.write(
+            out_dir,
+            stack.status(),
+            mode=mode,
+            command="design",
+            argv=sys.argv[1:],
+            exit_code=v["exit_code"],
+            options=st.as_dict(),
+            outputs=summ,
+            timings=timings,
+            stamps=stamps_rec,
+            extra={
+                "preflight": pre,
+                "upstream_argv": argv,
+                "run": res,
+                "det": int(args.det),
+                "package_census": census["package_census"],
+                "package_gate": census["problems"],
+                "precision": census["precision"],
+                "incomplete": v["incomplete"],
+            },
+        )
     return v["exit_code"]
 
 
 def _conclude(mode: str, rc: int, summ: dict, problems, timings: dict, out_dir: str, notes=None) -> dict:
-    """The design verb's exit rule and its lines — the shared core's rule (`opt_core.report.verdict`): the run's own non-zero code stands;
-    outputs short of tasks x seeds x N_sample turn a 0 into 1 (the INCOMPLETE line); a problem sentence of the exit census (`stack.exit_census`:
-    a planned lever that did not do its work, the hook never reached) turns a 0 into 3, refused by name. The census sentences print on every
-    outcome, headed NOT ACTIVE when they decide the code — never silent; then the run line: DONE / INCOMPLETE with `skipped_existing=`, or NOTHING
-    RAN when upstream skipped every (task, seed) pair of the job as already dumped (report.nothing_ran_line: no mode claim, no manifest; ``notes``
-    name what such an invocation still wrote into the directory). Returns the verdict record (`exit_code`, `incomplete`, …); `exit_code` is what
-    the verb returns and what `opt_manifest.json` records."""
+    """Decide the design command's exit code and log the result line."""
     incomplete = None if summ.get("complete") else f"designs {summ.get('n_designs')}/{summ.get('expected')}"
     v = _core_report.verdict(rc, {"partial": list(problems)}, allow_partial=False, incomplete=incomplete)
     if problems:
         sentences = "; ".join(str(p) for p in problems)
-        if rc == EXIT_OK and v["exit_code"] == EXIT_NOT_ACTIVE:                     # the census decides the code
-            report.log(f"NOT ACTIVE: lever run-time census: {sentences} — exit {EXIT_NOT_ACTIVE}")
-        else:                                                                       # recorded, not deciding: the run's own code or the INCOMPLETE count stands
-            report.log(f"lever run-time census (recorded; exit {v['exit_code']} decided by {'the INCOMPLETE count' if rc == EXIT_OK else 'the run'}): {sentences}")
-    report.log_done(dict(timings, mode=mode, n_designs=summ.get("n_designs"), n_tasks=summ.get("n_tasks"), n_seeds=summ.get("n_seeds"), out_dir=out_dir, scope=summ.get("scope"),
-                         expected=summ.get("expected"), skipped_existing=summ.get("skipped_existing"), n_pairs=summ.get("n_pairs"), nothing_ran=summ.get("nothing_ran"),
-                         complete=summ.get("complete"), nothing_ran_notes=list(notes or [])))
+        if rc == EXIT_OK and v["exit_code"] == EXIT_NOT_ACTIVE:
+            report.log(f"NOT ACTIVE: optimization runtime check failed: {sentences}. Exit code {EXIT_NOT_ACTIVE}")
+        else:
+            report.log(
+                f"optimization runtime issues (exit code {v['exit_code']} is set by "
+                f"{'the INCOMPLETE count' if rc == EXIT_OK else 'the run'}): {sentences}"
+            )
+    report.log_done(
+        dict(
+            timings,
+            mode=mode,
+            n_designs=summ.get("n_designs"),
+            n_tasks=summ.get("n_tasks"),
+            n_seeds=summ.get("n_seeds"),
+            out_dir=out_dir,
+            scope=summ.get("scope"),
+            expected=summ.get("expected"),
+            skipped_existing=summ.get("skipped_existing"),
+            n_pairs=summ.get("n_pairs"),
+            nothing_ran=summ.get("nothing_ran"),
+            complete=summ.get("complete"),
+            nothing_ran_notes=list(notes or []),
+        )
+    )
     return v
 
 
-TIMINGS_NOTE = ("s/design and s/task are the amortised per-design cost of the sampling phase alone: wall_s minus load_s, the one-time cost "
-                "(imports, CCD, checkpoint, fast-LN JIT when the cache is cold: run warm first), stated beside them; a route whose load "
-                "time is not separable (the console script in a child process) states no per-design figure")
+TIMINGS_NOTE = (
+    "s_per_design and s_per_task cover only the sampling phase (wall_s minus load_s). load_s is the one-time cost of "
+    "imports, CCD, checkpoint and, if it is not cached yet, the fast LayerNorm build (run warm first). No per-design "
+    "figure is given when load_s cannot be measured (the console script in a subprocess)"
+)
 
 
 def _timings(summ: dict, wall: float, load_s) -> dict:
-    """The run's speed statement: the steady-state per-design cost with the one-time cost named separately, or no per-design figure."""
+    """Return wall, load and sampling times."""
     n_designs, n_tasks = summ.get("n_designs") or 0, summ.get("n_tasks") or 0
     known = load_s is not None
     sampling = (wall - load_s) if known else None
     per_design = round(sampling / n_designs, 3) if (known and n_designs) else None
-    per_task = round(sampling / (n_tasks * max(1, summ.get("n_seeds") or 1)), 3) if (known and n_tasks and n_designs) else None
-    return {"wall_s": round(wall, 2), "load_s": (round(load_s, 2) if known else None), "sampling_s": (round(sampling, 2) if known else None),
-            "s_per_design": per_design, "s_per_task": per_task, "note": TIMINGS_NOTE}
+    per_task = (
+        round(sampling / (n_tasks * max(1, summ.get("n_seeds") or 1)), 3) if (known and n_tasks and n_designs) else None
+    )
+    return {
+        "wall_s": round(wall, 2),
+        "load_s": (round(load_s, 2) if known else None),
+        "sampling_s": (round(sampling, 2) if known else None),
+        "s_per_design": per_design,
+        "s_per_task": per_task,
+        "note": TIMINGS_NOTE,
+    }
 
-
-# ------------------------------------------------------------------------------------------------------------------- check
 
 def cmd_check(args) -> int:
     from . import stack
     from .modes import lever_table
+
     mode = _resolve_mode(args)
     rep = stack.activate(mode, dry_run=True)
-    pins_rep = stack.pins_report()                                                # the stock pins: reported by this verb, never gated (design runs whatever checkout upstream itself would run)
-    report.log(stack.pins_line(pins_rep))
+    pins_rep = stack.pins_report()
+    if (
+        rep.get("would_refuse")
+        or not pins_rep.get("pinned")
+        or (pins_rep.get("stack") or {}).get("differs")
+        or os.environ.get("MODEL_OPT_VERBOSE") == "1"
+    ):
+        report.log(stack.pins_line(pins_rep))
+    else:
+        report.log("Check finished.")
     if args.json:
         out = dict(rep, pins_check=pins_rep, lever_table=lever_table())
         print(json.dumps(out, indent=1, default=str))
-    return EXIT_NOT_ACTIVE if rep.get("would_refuse") else EXIT_OK                  # the mode would refuse on this box: the refusal's own code, as `design` would exit
+    return EXIT_NOT_ACTIVE if rep.get("would_refuse") else EXIT_OK
 
-
-# -------------------------------------------------------------------------------------------------------------------- warm
 
 def cmd_warm(args) -> int:
     from . import warm
+
     mode = _resolve_mode(args)
-    res = warm.run(mode, out_dir=args.out_dir, timeout=args.timeout, n_sample=args.N_sample, echo=not args.no_echo, keep=bool(args.out_dir))
-    print(warm.summary_line(res), file=sys.stderr)
+    res = warm.run(
+        mode,
+        out_dir=args.out_dir,
+        timeout=args.timeout,
+        n_sample=args.N_sample,
+        echo=not args.no_echo,
+        keep=bool(args.out_dir),
+    )
+    if res["status"] != "PASS" or res.get("reason") or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        print(warm.summary_line(res), file=sys.stderr)
+    else:
+        print(f"{report.PREFIX} Warm-up finished.", file=sys.stderr, flush=True)
     if res["status"] == "PASS":
         return EXIT_OK
-    return EXIT_NOT_ACTIVE if (res.get("exit_code") == EXIT_NOT_ACTIVE and not res.get("killed")) else EXIT_FAIL   # design's NOT ACTIVE is warm's: the verbs agree on the code
+    return EXIT_NOT_ACTIVE if (res.get("exit_code") == EXIT_NOT_ACTIVE and not res.get("killed")) else EXIT_FAIL
 
 
 def main(argv=None) -> int:
     ap = build_parser()
-    args, rest = ap.parse_known_args(argv)
+    args, rest = ap.parse_known_args([x for x in (sys.argv[1:] if argv is None else argv) if x != "--"])
     if not args.command:
         print(USAGE, file=sys.stderr)
         return EXIT_USAGE
     if rest and args.command != "design":
-        ap.error(f"unrecognized arguments: {' '.join(rest)}")                   # exit 2 in argparse's own words: only the design verb forwards what it does not name
+        ap.error(f"unrecognized arguments: {' '.join(rest)}")
     if args.command == "design":
-        args.extra = [x for x in rest if x != "--"]                              # further pxdesign infer arguments, in the caller's order (a `--` separator is dropped)
+        args.extra = rest  # Forward unrecognized arguments to `pxdesign infer`.
     return {"design": cmd_design, "check": cmd_check, "warm": cmd_warm}[args.command](args)
 
 

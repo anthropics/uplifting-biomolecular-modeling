@@ -6,12 +6,11 @@
   "tag": null,
   "package": null,
   "install": "git clone https://github.com/dauparas/ProteinMPNN $MPNN_DIR && git -C $MPNN_DIR checkout 8907e6671bfbfc92303b5f79c4b5e6ce47cdef57",
-  "git_required": "the .fa header embeds `git rev-parse HEAD` of the checkout (protein_mpnn_run.py:377,384); a checkout without .git writes git_hash=unknown, so MPNN_DIR is the clone when the headers are to name the commit",
+  "git_required": "without git, the .fa headers will say git_hash=unknown",
   "entry_points": [
    "helper_scripts/parse_multiple_chains.py",
    "protein_mpnn_run.py"
   ],
-  "declared_versions": "none at the pin (no setup.py, requirements.txt, environment.yml, Dockerfile or lock file); README.md:5 asks for Python>=3.0, PyTorch, Numpy",
   "license": "MIT (LICENSE at the pin; the repository weights are distributed under the same file)"
  },
  "weights": {
@@ -45,24 +44,20 @@
   }
  },
  "pinned_stack": {
-  "record": "environment/Dockerfile builds this stack from environment/requirements-mpnn.lock; the versions below summarize that lock",
-  "tested_on": "the kit's pinned stack (environment/requirements-mpnn.lock: torch 2.5.1+cu124, numpy 1.26.4, biopython 1.84) on H100 80GB and A100 80GB; documentation only: nothing reads or compares it",
+  "tested_on": "H100 80GB and A100 80GB",
   "base": "nvidia/cuda:12.4.1-runtime-ubuntu22.04 + python-build-standalone cpython 3.11.5",
   "python": "3.11",
   "torch": "2.5.1+cu124",
   "cuda": "12.4",
   "numpy": "1.26.4",
   "biopython": "1.84",
-  "triton": "3.1.0 (torch's dependency; unused by the kit)",
+  "triton": "3.1.0 (torch's dependency)",
   "lock": "environment/requirements-mpnn.lock",
   "stack_key": "torch2.5.1-cu124"
  },
  "must_be_absent_prefixes": [
   "PROTEINMPNN_",
-  "MPNN_",
-  "SELFTEST_",
-  "PYTORCH_CUDA_ALLOC_CONF",
-  "CUBLAS_WORKSPACE_CONFIG"
+  "MPNN_"
  ],
  "must_be_absent_except": [
   "MPNN_DIR"

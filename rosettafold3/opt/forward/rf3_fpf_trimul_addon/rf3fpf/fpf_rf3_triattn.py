@@ -1,42 +1,22 @@
-"""fpf_rf3_triattn — RoseTTAFold3's triangle-attention calls on the shared core's ONE provider (``opt_core.kernels.triattn``).
+"""Dispatch RoseTTAFold3's triangle attention to opt_core's kernels.
 
-Two seams, each a class-level re-binding switched from the FPF arm (``fpf_rf3_adapter.apply_arm``) and undone by it, no file or weight edit:
-
-* ``gflash[.<word>]`` — the fast tier's fused triangle attention (``fpf_rf3_adapter._tri_forward_v2``: LN+cast(+transpose)+to_b prologue, one
-  q|k|v|g GEMM, the attention core, the gate epilogue).  The attention core is the provider's row named by the sub-word: ``flash`` (the default:
-  the flash_triattn Triton kernel), ``k2b`` / ``k2`` (the K2B Triton kernels), ``cuda_sm90a`` (the sealed sm_90a extension: bf16, head_dim 32, cc 9.0 and a prebuilt for this interpreter's ABI — refused BY NAME
-  ``no_prebuilt:<stack key>`` otherwise and bound to the cell's fallback row, k2b), ``fast`` (the row the cell table names for this card).
-* ``xatt[.<word>]`` — the exact tier: the STOCK ``TriangleAttention`` statement untouched (its LayerNorm, projections, casts, rearranges, gate) with
-  its one ``cuet.triangle_attention`` call served by the provider's exact row: word ``exact`` (default) = the cell's exact row —
-  ``exact_headsplit`` where the core's table names it (per-head stock calls above its split size; the stock bytes below), else the stock op
-  itself BY NAME (``cueq``) — or a row word (``exact_headsplit`` | ``cueq``).  The seam is the module attribute ``rf3.model.layers.attention.cuet``: a proxy whose
-  ``triangle_attention`` is the routed call and whose every other name is the library's (the triangle multiplication beside it is untouched).
-
-Every selection is the provider's (``select`` / ``describe``): one ``[fpf_rf3 triattn] SELECT`` line per distinct (component, word, dtype, heads,
-head_dim, size bucket) names the row that serves, its cell and — when the asked row refused — the refusal word and the fallback row bound instead
-(never a silent substitute); ``census()`` carries the per-row call counts for the adapter's ``describe_v2()`` and the kit's LEVER line.  A row that
-raises anything but a refusal on a call is counted as an error once (printed) and that call is served by the fallback row (a prediction never dies of
-it; an out-of-memory propagates — it is the caller's to see).
+`gflash` selects the attention kernel for the fused layer used in `fast` mode. `xatt` keeps
+upstream's TriangleAttention and replaces only its `cuet.triangle_attention` call.
 """
+
 import os
 import sys
 
-COMPONENT_WORDS = {                                      # arm sub-words per component: <component>.<word>; the first is the default (no sub-word)
+COMPONENT_WORDS = {  # Allowed options for each component.
     "gflash": ("card", "flash", "k2b", "k2", "cuda_sm90a", "triattn_native", "fast"),
     "xatt": ("exact", "exact_headsplit", "cueq"),
 }
 DEFAULT_WORD = {c: w[0] for c, w in COMPONENT_WORDS.items()}
-TIER_DEFAULT = {"gflash": "fast"}                        # the word a bare component (no sub-word: the word "card") asks of the provider on EVERY device: the FAST
-                                                         # tier word -- the provider's cells name the row per card / dtype / head_dim / heads / size class
-                                                         # (opt_core's CUDA triangle-attention kernel on sm_90, the sm_90a kernel, K2B, the flash Triton kernel,
-                                                         # or the stock op BY NAME where the table names no kernel row); no per-card table in this kit
-FORM = "bias_only"                                       # RF3's call form at both sites: q/k/v + the pair bias (1,1,H,N,N), no mask (rf3/model/layers/attention.py
-                                                         # `cuet.triangle_attention(query, key, value, bias=bias_cueq, scale=self.scaling)`; the adapter's gflash
-                                                         # component hands the same operands) -- the provider's `form=` hint (its sub-512-token cells differ by form)
+TIER_DEFAULT = {"gflash": "fast"}
+FORM = "bias_only"  # RF3 passes q, k, v and a pair bias, with no mask.
 
 
 def card_word(comp, cc=None):
-    """The provider word a bare ``comp`` asks on any device: its tier word (``TIER_DEFAULT``)."""
     return TIER_DEFAULT.get(comp, COMPONENT_WORDS[comp][-1])
 
 
@@ -46,33 +26,33 @@ STATE = {
     "gflash": {"word": DEFAULT_WORD["gflash"], "on": False},
     "xatt": {"word": DEFAULT_WORD["xatt"], "on": False},
 }
-_SEL = {}                                                # (component, cc, dtype, D, H, S-bucket-free S, direction) -> entry (selection, refusal, counts)
-CENSUS = {"gflash": {}, "xatt": {}}                      # component -> {"<row>|<dtype>|D<d>|H<h>": calls}; plus "refused:<row>:<kind>-><fallback>", "error:<row>"
+_SEL = {}
+CENSUS = {"gflash": {}, "xatt": {}}
 ERRORS = {"n": 0, "first": None}
-_ORIG = {}                                               # "cuet": the library module rf3's attention.py imported; "stock": its triangle_attention
+_ORIG = {}
 
 
 class WordError(ValueError):
-    """An arm sub-word outside the component's vocabulary (``COMPONENT_WORDS``) — refused by name at ``apply_arm`` time."""
+    """Raised for an option that the component does not support."""
 
 
 def parse_component(token: str):
-    """'gflash' -> ('gflash', None); 'gflash.k2b' -> ('gflash', 'k2b'); 'xatt.exact_headsplit' -> ('xatt', 'exact_headsplit'); (None, None) for a
-    token that is not one of this module's components; WordError for a known component with an unknown (or empty) word."""
+    """Parse 'component[.option]' into (component, option), or (None, None) for other tokens."""
     base, dot, word = str(token).partition(".")
     if base not in COMPONENT_WORDS:
         return None, None
     if not dot:
         return base, None
     if word not in COMPONENT_WORDS[base]:
-        raise WordError(f"FPF arm component {token!r}: word {word!r} is not one of {COMPONENT_WORDS[base]} ({base}.<word>)")
+        raise WordError(
+            f"invalid value {word!r} in FPF optimization {token!r}, expected one of {COMPONENT_WORDS[base]} "
+            f"(format: {base}.<value>)"
+        )
     return base, word
 
 
 def strip_components(arm: str):
-    """Split an arm string into (the arm without this module's sub-words / xatt, {"gflash": <sub-word or None>, "xatt": <word or None when absent>}).
-    ``gflash.k2b`` is handed on as ``gflash`` (the adapter's own component: prologue / GEMM / epilogue unchanged); ``xatt[.w]`` is removed (this
-    module installs it; a bare ``xatt`` is the default word)."""
+    """Extract the `gflash` and `xatt` options from a config string and return (rest, options)."""
     body, at, tail = arm.partition("@")
     words = {"gflash": None, "xatt": None}
     keep = []
@@ -92,14 +72,14 @@ def strip_components(arm: str):
     return out + (at + tail if at else ""), words
 
 
-# ----------------------------------------------------------------------------------------------------------------- the provider
 def _T():
     from opt_core.kernels import triattn as T
+
     return T
 
 
 def _stock():
-    """The stock op (cuequivariance_torch.triangle_attention) of this process, or None when the library is absent."""
+    """Return upstream's cuequivariance triangle_attention, or None if unavailable."""
     if "stock" in _ORIG:
         return _ORIG["stock"]
     try:
@@ -109,6 +89,7 @@ def _stock():
         fn = getattr(real, "triangle_attention", None) if real is not None else None
         if fn is None:
             import cuequivariance_torch as cqt
+
             fn = cqt.triangle_attention
     except Exception:
         fn = None
@@ -117,15 +98,17 @@ def _stock():
 
 
 def _stack_key(cc, word, prefer=None):
-    """The cuda_sm90a ABI key of this process when the word could select that row on this card (what the face itself computes), else None."""
     if tuple(cc) != (9, 0):
         return None
-    if not (word.split("@")[0] == "cuda_sm90a" or (prefer and "cuda_sm90a" in prefer) or (word == "fast" and not prefer)):
+    if not (
+        word.split("@")[0] == "cuda_sm90a" or (prefer and "cuda_sm90a" in prefer) or (word == "fast" and not prefer)
+    ):
         return None
     try:
         from opt_core.kernels.triattn import cuda_sm90a as C
+
         return C.stack_key()
-    except Exception as e:                                # pragma: no cover - the module is pure python at import
+    except Exception as e:  # pragma: no cover
         return f"unimportable:{type(e).__name__}"
 
 
@@ -134,11 +117,11 @@ def _bucket(T, sel, S):
 
 
 def _select(comp, facts):
-    """The provider's selection for (component word, tensor facts), memoised; a refusing row is bound to its named fallback and the refusal kept."""
+    """Select and cache a component's kernel per input shape, falling back if the requested one is unsupported."""
     T = _T()
     cc, dtype, D, H, S, direction = facts
     word = STATE[comp]["word"]
-    if word == "card":                                    # a bare component: its tier word (TIER_DEFAULT)
+    if word == "card":
         word = card_word(comp, cc)
     key = (comp, word, tuple(cc), dtype, D, H, S, direction)
     ent = _SEL.get(key)
@@ -154,9 +137,11 @@ def _select(comp, facts):
         fb = r.fallback or "cueq"
         try:
             sel = T.select(cc, dtype, D, H, S, direction, word=fb, stack=stack, **hint)
-        except T.Refusal as r2:                           # the fallback itself refuses (never for the table's own fallbacks): the stock op by name
+        except T.Refusal as r2:
             refusal = r2
             sel = T.select(cc, dtype, D, H, S, direction, word="cueq")
+    if refusal:  # Drop the traceback so its frames don't keep tensors alive.
+        refusal.__traceback__ = refusal.__context__ = refusal.__cause__ = None
     ent = {"sel": sel, "refusal": refusal, "calls": 0, "key": key, "call_refusal": None}
     _SEL[key] = ent
     _say_select(comp, ent, S)
@@ -167,12 +152,12 @@ _FORM_KW = {}
 
 
 def _form_kw(T):
-    """``{"form": FORM}`` when the core's ``select`` takes the call-form hint, else ``{}``."""
     if "kw" not in _FORM_KW:
         try:
             import inspect
+
             _FORM_KW["kw"] = {"form": FORM} if "form" in inspect.signature(T.select).parameters else {}
-        except Exception:                                 # pragma: no cover
+        except Exception:  # pragma: no cover
             _FORM_KW["kw"] = {}
     return _FORM_KW["kw"]
 
@@ -183,12 +168,15 @@ def _say_select(comp, ent, S):
     cc, dtype, D, H = ent["key"][2], ent["key"][3], ent["key"][4], ent["key"][5]
     asked = STATE[comp]["word"]
     if asked == "card":
-        asked = f"card->{ent['key'][1]}"                 # the bare component's tier word (TIER_DEFAULT), then what the provider bound
-    line = (f"{PREFIX} SELECT component={comp} asked={asked} form={FORM} cc={cc[0]}.{cc[1]} dtype={dtype} H={H} D={D} n={S} "
-            f"{T.describe(sel)}")
+        asked = f"card->{ent['key'][1]}"
+    line = (
+        f"{PREFIX} SELECT component={comp} asked={asked} form={FORM} cc={cc[0]}.{cc[1]} dtype={dtype} H={H} "
+        f"D={D} n={S} {T.describe(sel)}"
+    )
     if r is not None:
-        line += f" REFUSED row={r.row} kind={r.kind} -> bound {sel.row} by name"
-    print(line, flush=True)
+        line += f" row={r.row} kind={r.kind} unavailable, falling back to {sel.row}"
+    if r is not None or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+        print(line, flush=True)
 
 
 def _count(comp, ent, dtype, D, H):
@@ -202,11 +190,12 @@ def _count(comp, ent, dtype, D, H):
 
 
 def serve(comp, q, k, v, bias, mask=None, scale=None):
-    """The component's triangle attention call through the provider (cuequivariance calling convention: q/k/v [B,N,H,S,D], bias [B,1,H,S,S]).
-    A row's run-time refusal binds the named fallback for this shape.  An error (anything but a refusal or an out-of-memory) is the caller's for
-    ``gflash`` (the adapter's own kernel-error path: retry contiguous, else stock for the call, counted) and, for ``xatt`` (the stock statement has
-    no handler), counted + printed once here and the call served by the fallback row."""
+    """Run a component's triangle attention through the selected kernel.
+
+    q, k, v: [B, N, H, S, D], bias: [B, 1, H, S, S].
+    """
     from opt_core.oom import is_oom
+
     T = _T()
     facts = T._tensor_facts(q, k)
     cc, dtype, D, H, S, direction = facts
@@ -216,13 +205,16 @@ def serve(comp, q, k, v, bias, mask=None, scale=None):
         sel = ent["sel"]
         try:
             out = T.triangle_attention(q, k, v, bias, mask, scale, word=sel.word, stock=stock, selection=sel)
-        except T.Refusal as r:                            # a run-time refusal of the row (strides / smem / load gate): bind the fallback for this shape, by name
+        except T.Refusal as r:
             _rebind(comp, ent, r, S)
             continue
         except Exception as e:
-            if is_oom(e):
+            from opt_core.lost import from_a_signal
+
+            if is_oom(e) or from_a_signal(e):
                 raise
-            if isinstance(e, (OSError, ImportError)) and ent["calls"] == 0:      # the row's run-time needs absent (Triton, or the prebuilt extension's shared objects): a named refusal
+            # Fall back if Triton or an extension is missing on the first call.
+            if isinstance(e, (OSError, ImportError)) and ent["calls"] == 0:
                 fb = T.rows().get(sel.row, {}).get("fallback") or "cueq"
                 _rebind(comp, ent, T.Refusal(f"runtime_absent:{type(e).__name__}", sel.row, fb, str(e)[:120]), S)
                 continue
@@ -232,14 +224,22 @@ def serve(comp, q, k, v, bias, mask=None, scale=None):
             CENSUS[comp][f"error:{sel.row}"] = CENSUS[comp].get(f"error:{sel.row}", 0) + 1
             if ERRORS["first"] is None:
                 ERRORS["first"] = f"{sel.row}: {type(e).__name__}: {str(e)[:200]}"
-                print(f"{PREFIX} ROW ERROR component={comp} row={sel.row} served by the stock op for this call: {e!r}"[:400], flush=True)
+                print(
+                    f"{PREFIX} ROW ERROR component={comp} row={sel.row} failed, using the original "
+                    f"cuequivariance op at this size: {e!r}"[:400],
+                    flush=True,
+                )
             fsel = T.select(cc, dtype, D, H, S, direction, word="cueq")
             out = T.triangle_attention(q, k, v, bias, mask, scale, word="cueq", stock=stock, selection=fsel)
+            ent["sel"] = fsel  # Only now, since a failed graph capture makes every kernel raise.
             ent["calls"] += 1
             return out
         _count(comp, ent, dtype, D, H)
         return out
-    raise RuntimeError(f"{PREFIX} {comp}: row {ent['sel'].row} refused repeatedly for one shape ({ent.get('call_refusal')})")   # pragma: no cover
+    raise RuntimeError(
+        f"{PREFIX} {comp}: kernel {ent['sel'].row} was rejected repeatedly for the same shape "
+        f"({ent.get('call_refusal')})"
+    )  # pragma: no cover
 
 
 def _rebind(comp, ent, refusal, S):
@@ -252,34 +252,36 @@ def _rebind(comp, ent, refusal, S):
         ent["sel"] = T.select(cc, dtype, D, H, S_, direction, word=fb)
     except T.Refusal:
         ent["sel"] = T.select(cc, dtype, D, H, S_, direction, word="cueq")
+    refusal.__traceback__ = refusal.__context__ = refusal.__cause__ = None
     ent["call_refusal"] = refusal
     _say_select(comp, ent, S)
 
 
-# ----------------------------------------------------------------------------------------------------------------- the gflash seam
 def gflash_kernel(q, k, v, bias=None, mask=None, scale=None):
-    """The attention core of the adapter's gflash component (flash_triangle_attention's signature): the provider's row for the ``gflash`` word."""
     return serve("gflash", q, k, v, bias, mask, scale)
 
 
 def set_gflash_word(word):
     word = word or DEFAULT_WORD["gflash"]
     if word not in COMPONENT_WORDS["gflash"]:
-        raise WordError(f"gflash word {word!r} is not one of {COMPONENT_WORDS['gflash']}")
+        raise WordError(f"invalid gflash value {word!r}, expected one of {COMPONENT_WORDS['gflash']}")
     STATE["gflash"]["word"] = word
     STATE["gflash"]["on"] = True
     return word
 
 
-# ----------------------------------------------------------------------------------------------------------------- the xatt seam
 def cueq_fallback_threshold(default=100):
-    """cuEquivariance's own small-sequence rule: ``cuequivariance_ops_torch.triangle_attention.CUEQ_TRIATTN_FALLBACK_THRESHOLD`` — at S <= it the
-    STOCK op takes the library's torch reference path (``_triangle_attention_torch``), not its CUDA kernel.
-    Read from the loaded module (the constant the kit's kernels census reports as the library's rule); ``default`` when the module or the constant is absent."""
+    """Return cuEquivariance's small-sequence fallback threshold, or `default` if unavailable.
+
+    The threshold is `cuequivariance_ops_torch.triangle_attention.CUEQ_TRIATTN_FALLBACK_THRESHOLD`.
+    At or below this sequence length, cuEquivariance runs its PyTorch reference path
+    (`_triangle_attention_torch`), not its CUDA kernel.
+    """
     m = sys.modules.get("cuequivariance_ops_torch.triangle_attention")
     if m is None:
         try:
             import importlib
+
             m = importlib.import_module("cuequivariance_ops_torch.triangle_attention")
         except Exception:
             m = None
@@ -288,20 +290,21 @@ def cueq_fallback_threshold(default=100):
 
 
 class CuetProxy(object):
-    """``rf3.model.layers.attention.cuet`` with ``triangle_attention`` served by the provider's exact row; every other attribute is the library's.
-    Calls at or below the library's own fallback threshold (``cueq_fallback_threshold()``: S <= CUEQ_TRIATTN_FALLBACK_THRESHOLD, where the stock op
-    is its torch reference path) go to the stock op BY NAME (census ``passthrough:S<=<t>``): the provider's rows stand in for the CUDA kernel, not that path."""
+    """Proxy for `cuet` that routes triangle_attention to the `exact` mode kernel.
+
+    Sequences at or below cuEquivariance's fallback threshold keep its torch reference path.
+    """
 
     def __init__(self, real):
         self._real = real
         self._thr = cueq_fallback_threshold()
 
     def triangle_attention(self, q, k, v, bias=None, mask=None, scale=None, **kw):
-        if kw:                                            # a keyword this seam does not know: the library's own call, counted (never met in rf3's statement)
+        if kw:
             CENSUS["xatt"]["passthrough:kwargs"] = CENSUS["xatt"].get("passthrough:kwargs", 0) + 1
             return self._real.triangle_attention(q, k, v, bias=bias, mask=mask, scale=scale, **kw)
         S = int(q.shape[-2]) if hasattr(q, "shape") and len(q.shape) >= 2 else None
-        if S is not None and S <= self._thr:                # the library's reference-path sizes: the stock op by name (bitwise with stock by construction)
+        if S is not None and S <= self._thr:
             key = "passthrough:S<=%d" % self._thr
             CENSUS["xatt"][key] = CENSUS["xatt"].get(key, 0) + 1
             return self._real.triangle_attention(q, k, v, bias=bias, mask=mask, scale=scale)
@@ -312,15 +315,18 @@ class CuetProxy(object):
 
 
 def enable_xatt(word=None):
-    """Install (word given or default) / keep the exact-tier seam: ``attention.cuet`` -> CuetProxy.  Returns the word.  Refuses by name (RuntimeError)
-    when rf3's attention module has no ``cuet`` (cuequivariance not in use: nothing to route)."""
+    """Replace `cuet` in RF3's attention module with a CuetProxy."""
     word = word or DEFAULT_WORD["xatt"]
     if word not in COMPONENT_WORDS["xatt"]:
-        raise WordError(f"xatt word {word!r} is not one of {COMPONENT_WORDS['xatt']}")
+        raise WordError(f"invalid xatt value {word!r}, expected one of {COMPONENT_WORDS['xatt']}")
     import rf3.model.layers.attention as A
+
     cuet = getattr(A, "cuet", None)
     if cuet is None:
-        raise RuntimeError("xatt: rf3.model.layers.attention has no `cuet` (cuequivariance_torch not imported by upstream): nothing to route")
+        raise RuntimeError(
+            "xatt: requires cuequivariance_torch, which RoseTTAFold3 did not import "
+            "(rf3.model.layers.attention has no `cuet`)"
+        )
     if not isinstance(cuet, CuetProxy):
         _ORIG["cuet"] = cuet
         _ORIG["stock"] = cuet.triangle_attention
@@ -342,14 +348,14 @@ def reset_census():
     for c in CENSUS:
         CENSUS[c] = {}
     _SEL.clear()
-    ERRORS["n"] = 0; ERRORS["first"] = None
+    ERRORS["n"] = 0
+    ERRORS["first"] = None
 
 
 def census(comp=None):
-    """{component: {"word", "on", "calls": {row|dtype|D|H: n, refused:...: n, error:...: n}, "served": n, "selections": [describe lines]}}."""
     T = None
     out = {}
-    for c in (COMPONENT_WORDS if comp is None else (comp,)):
+    for c in COMPONENT_WORDS if comp is None else (comp,):
         sels = []
         for key, ent in _SEL.items():
             if key[0] != c:
@@ -357,26 +363,33 @@ def census(comp=None):
             try:
                 T = T or _T()
                 d = T.describe(ent["sel"])
-            except Exception:                             # pragma: no cover
+            except Exception:  # pragma: no cover
                 d = f"row={ent['sel'].row}"
             r = ent["refusal"] or ent.get("call_refusal")
-            sels.append(f"H{key[5]}D{key[4]}n{key[6]}:{d}" + (f" REFUSED {r.row}:{r.kind}" if r is not None else ""))
+            sels.append(
+                f"H{key[5]}D{key[4]}n{key[6]}:{d}" + (f" falling back from {r.row} ({r.kind})" if r is not None else "")
+            )
         served = sum(v for k, v in CENSUS[c].items() if not k.startswith(("refused:", "error:", "passthrough:")))
         word = STATE[c]["word"]
-        if word == "card":                                # the bare component: name the row(s) this device's card row resolved to (one per process in practice)
+        if word == "card":
             asked = sorted({key[1] for key in _SEL if key[0] == c})
             word = "card->" + ("|".join(asked) if asked else "?")
-        out[c] = {"word": word, "on": bool(STATE[c]["on"]), "calls": dict(CENSUS[c]), "served": int(served), "selections": sels,
-                  "errors": sum(v for k, v in CENSUS[c].items() if k.startswith("error:"))}
+        out[c] = {
+            "word": word,
+            "on": bool(STATE[c]["on"]),
+            "calls": dict(CENSUS[c]),
+            "served": int(served),
+            "selections": sels,
+            "errors": sum(v for k, v in CENSUS[c].items() if k.startswith("error:")),
+        }
     return out if comp is None else out[comp]
 
 
 def census_line(comp):
-    """One line for the kit's exit census: ``[fpf_rf3 triattn] CENSUS component=<c> word=<w> served=<n> rows=<row|dtype|D|H:n,...> [refused=...] selections=<...>``."""
     c = census(comp)
     rows = ",".join(f"{k}:{v}" for k, v in sorted(c["calls"].items()) if not k.startswith(("refused:", "error:")))
-    ref = ",".join(f"{k[len('refused:'):]}:{v}" for k, v in sorted(c["calls"].items()) if k.startswith("refused:"))
-    err = ",".join(f"{k[len('error:'):]}:{v}" for k, v in sorted(c["calls"].items()) if k.startswith("error:"))
+    ref = ",".join(f"{k[len('refused:') :]}:{v}" for k, v in sorted(c["calls"].items()) if k.startswith("refused:"))
+    err = ",".join(f"{k[len('error:') :]}:{v}" for k, v in sorted(c["calls"].items()) if k.startswith("error:"))
     line = f"{PREFIX} CENSUS component={comp} word={c['word']} on={c['on']} served={c['served']} rows={rows or '-'}"
     if ref:
         line += f" refused={ref}"
@@ -389,7 +402,8 @@ def census_line(comp):
 def print_census():
     for comp in COMPONENT_WORDS:
         if STATE[comp]["on"] or CENSUS[comp]:
-            print(census_line(comp), file=sys.stderr, flush=True)
+            if census(comp)["errors"] or os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                print(census_line(comp), file=sys.stderr, flush=True)
 
 
 _ATEXIT = {"registered": False}
@@ -398,5 +412,6 @@ _ATEXIT = {"registered": False}
 def register_exit_census():
     if not _ATEXIT["registered"]:
         import atexit
+
         atexit.register(print_census)
         _ATEXIT["registered"] = True

@@ -1,9 +1,5 @@
-"""``opt_manifest.json`` — the kit's one file beside upstream's own outputs, written by the design verb on every mode (monitoring only:
-nothing in it is read back or judged): the activation report (or the stock proof's summary for mode off), the upstream options (values, the
-caller's given words, seeds), the command line, the exit code, the design counts in upstream's layout (outputs.py; no digests), the timings,
-the records under `stamps` (batch facts, the built model's LayerNorm class, the KERNELS line's fields as printed — stamps.py) and
-the stack — the box as found with the shared core's block (`opt_core.manifest.stack_block`: python, torch, cuda, triton, the
-GPU probe, the JIT-cache key, the core's version). Written atomically (`opt_core.manifest.write`)."""
+"""Write and read `opt_manifest.json`, which records a run's mode, options and versions."""
+
 from __future__ import annotations
 
 import os
@@ -17,8 +13,7 @@ from .outputs import MANIFEST_NAME
 
 FILENAME = MANIFEST_NAME
 SCHEMA = "pxdesign_opt.opt_manifest.v3"
-NOT_RECORDED = ("logged", "exit_judged", "exit_problems")       # the activation report's in-process latches (line de-duplication, the exit verdict's stand-down flag and its
-                                                                # scratch list) — not run evidence; the census sentences are recorded once, as `package_gate`
+NOT_RECORDED = ("logged", "exit_judged", "exit_problems")  # Activation report keys to omit from the manifest.
 
 
 def _torch_version():
@@ -27,19 +22,36 @@ def _torch_version():
 
 
 def stack_block(rep: dict | None) -> dict:
-    """The box as found: the core's stack block keyed by this kit's GPU probe and JIT-cache key (nothing imported for it)."""
+    """Return installed library versions and the JIT cache key for the manifest."""
     rep = rep or {}
     gpu = rep.get("gpu") or {}
-    key = os.environ.get("MODEL_OPT_STACK_KEY")                  # the key the JIT caches are keyed by (configs/h100.env), when set
+    key = os.environ.get("MODEL_OPT_STACK_KEY")
     if key is None and gpu.get("torch"):
         from .modes import jit_cache_key
-        key = jit_cache_key(gpu.get("torch"), gpu.get("cuda"), gpu.get("cc"), strict=False)   # display only (the box as found): a part the probe could not establish reads `unknown`
-    return _core_manifest.stack_block(gpu=gpu or None, torch_version=_torch_version() or gpu.get("torch"), cuda=gpu.get("cuda"), stack_key=key)
+
+        # For display only. GPU fields that could not be detected become `unknown`.
+        key = jit_cache_key(gpu.get("torch"), gpu.get("cuda"), gpu.get("cc"), strict=False)
+    return _core_manifest.stack_block(
+        gpu=gpu or None, torch_version=_torch_version() or gpu.get("torch"), cuda=gpu.get("cuda"), stack_key=key
+    )
 
 
-def build(report: dict | None, *, mode: str, command: str, argv=None, exit_code=None, options=None, outputs=None, timings=None,
-          stock_proof=None, stamps=None, extra=None) -> dict:
+def build(
+    report: dict | None,
+    *,
+    mode: str,
+    command: str,
+    argv=None,
+    exit_code=None,
+    options=None,
+    outputs=None,
+    timings=None,
+    stock_proof=None,
+    stamps=None,
+    extra=None,
+) -> dict:
     from . import __version__
+
     rep = {k: v for k, v in dict(report or {}).items() if k not in NOT_RECORDED}
     man = {
         "schema": SCHEMA,

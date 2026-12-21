@@ -1,38 +1,14 @@
-"""fpf.triatt_exact -- lever ``triatt_exact`` (EXACT class; the exact composition of the kit README rows of cc 9.0 and cc 8.0): the pair
-stacks' triangle attention bound to the shared core's triangle-attention provider ``opt_core.kernels.triattn`` BY THE TIER WORD ``exact`` ALONE.
-Every library call the engine makes at a bound site asks
+"""Patch triangle attention in the pair stacks to use opt_core's triattn kernel in mode `exact`.
 
-    T.triangle_attention(q, k, v, bias, mask, scale, word="exact", stock=<the site's own library callable>)
+Enabled by PTX_TRIATT_EXACT=1. Calls that don't fit the kernel's layout use the original callable.
 
-in the provider's convention (q / k / v [B,N,H,S,D], bias [B,1,H,S,S], mask [B,N,1,1,S] bool or None): the statement's [N,H,S,D] / [1,H,S,S] /
-[N,1,1,S] layout gains the leading axis on the way in (views), and the served tensor comes back exactly as the library returns it -- [1,N,H,S,D]
-for a 4-D statement call too (the engine indexes the leading axis itself).  No row preference, no kit floor, no kit cell table.  Under the word ``exact`` the provider serves its
-exact-class row ``triattn_exact`` -- the carried CUDA member, bit-identical to the library op on the cells its own table proves, compiled at
-first use -- only on a (cc | torch | library) stack its cell table vouches, and the stock op (row ``cueq`` = the site's own callable) BY NAME
-everywhere else; the member's per-call refusals inside the provider take the library op for that call and are counted by the member
-(``exact_member.counts()``).  A structural refusal the face raises by name (``T.Refusal``) takes the site's callable for that call, counted by
-kind here.  Either way the bytes are the library op's: the lever is bitwise the mode without it by construction.
-
-Sites (the names through which every trunk path reaches the library op; each wrapped once, ``_ptx_triatt_exact`` on the wrapper, the callable
-found there kept as that site's ``stock``):
-  tl    protenix.model.triangular.layers.cuequivariance_triangular_attn -- the stock Attention module's call (Pairformer / MSA-module /
-        confidence-head / template pair stacks on the stock path), the block statement's full, row-chunked and lean cores, fpf_pad8exact;
-  pad8  fpf_cueq_pad8exact._cue_tri -- the padded-buffer provider's own library handle (PTX_E_PAD8 rows), bound when that module is loaded.
-A call outside the convention (extra arguments, operand ranks that do not map, bias or mask axes that are not the convention's broadcast axes)
-goes to the site's callable unchanged by declared route (``passthrough``, counted by reason) -- never guessed at.
-
-Switch ``PTX_TRIATT_EXACT=1`` (modes.README_ROWS: the exact post exports of the cc-9.0 and cc-8.0 rows; absent / 0 = nothing touched; any other
-value raises by name).  Hook: ptx_trunk2_levers.apply_from_env imports this module after the block levers (so a loaded pad8 provider is bound
-too) and appends the marker :func:`apply` returns (protenix_opt.stack.MARKERS ``TRIATT_EXACT:on(``); a bind failure is written by the hook as
-``TRIATT_EXACT:unavailable(<exc>)`` (BAD: the kit refuses the mode by name).  opt_core older than ``FLOOR`` -- the first core whose
-kernels.triattn carries the row and its ``exact_member`` glue -- raises by name.  :func:`unapply` puts the found callables back.
-
-Evidence: :func:`report` is the trunk record's ``triatt_exact`` entry (protenix_opt.report reads it for the LEVER line): word, bind, sites,
-calls, provider (calls handed to the face), refused {kind: n}, passthrough {reason: n}, the member's counts and its own line
-(``triattn_exact: served n/m calls (refused: {...})``), the install-time selection per probe size (``select``: the row the word resolves to on
-this device's exact stack; nothing is served there), the exact stack key and the core version.  :func:`exit_line` is the one
-``[FPF] triatt_exact: ...`` stderr line printed at interpreter exit.
+In mode `exact`, opt_core runs its bundled CUDA kernel `triattn_exact` only on verified combinations
+of compute capability, PyTorch version and cuEquivariance version. Otherwise it falls back to the
+original callable (`cueq`). The kernel is bit-identical to the cuEquivariance op for the cases that
+its own table lists as proven. Calls that the kernel rejects fall back to that op and are counted in
+`exact_member.counts()`.
 """
+
 from __future__ import annotations
 
 import atexit
@@ -43,38 +19,43 @@ import re
 import sys
 from typing import Any, Callable, Dict, Optional, Tuple
 
-NAME = "triatt_exact"                          # registry lever (protenix_opt.registry) and the trunk record key
+NAME = "triatt_exact"
 SWITCH = "PTX_TRIATT_EXACT"
-WORD = "exact"                                 # the provider's tier word this lever binds; nothing else is ever asked
+WORD = "exact"
 FACE = "opt_core.kernels.triattn"
-MARK = "TRIATT_EXACT:"                         # protenix_opt.stack.MARKERS family: 'TRIATT_EXACT:on(' = installed
-FLOOR = (0, 5, 225, 0)                         # oldest opt_core whose kernels.triattn carries row triattn_exact and exact_member
-ROW = "triattn_exact"                          # the provider's exact-class kernel row (named on the marker where a probe size resolves to it)
-HEAD_DIM = 32                                  # the pair stacks' per-head width (trunk H8, template stack H2)
+MARK = "TRIATT_EXACT:"
+FLOOR = (0, 5, 225, 0)  # Oldest opt_core whose triattn provides triattn_exact.
+ROW = "triattn_exact"
+HEAD_DIM = 32  # Head dimension of triangle attention in the pair stacks.
 PROBE_HEADS = 8
-PROBE_SIZES = (256, 512, 1536)                 # token counts the install-time selection is stated at (marker / LEVER line select=)
+PROBE_SIZES = (256, 512, 1536)  # Token counts at which the kernel selection is reported.
 TL_MODULE, TL_NAME = "protenix.model.triangular.layers", "cuequivariance_triangular_attn"
 PAD8_MODULE, PAD8_NAME = "fpf_cueq_pad8exact", "_cue_tri"
 
 
 def _fresh() -> Dict[str, Any]:
-    return {"installed": False, "marker": None, "word": WORD, "bind": f"tier:{WORD}", "opt_core": None, "cc": None, "exact_stack": None,
-            "select": {}, "exact_rows": [], "describe": None, "sites": [], "site_calls": {}, "calls": 0, "provider": 0, "refused": {}, "passthrough": {}}
+    return {
+        "installed": False, "marker": None, "word": WORD, "bind": f"tier:{WORD}", "opt_core": None, "cc": None,
+        "exact_stack": None, "select": {}, "exact_rows": [], "describe": None, "sites": [], "site_calls": {},
+        "calls": 0, "provider": 0, "refused": {}, "passthrough": {},
+    }
 
 
 STATE: Dict[str, Any] = _fresh()
-_BOUND: Dict[str, Dict[str, Any]] = {}         # site -> {"owner": module, "attr": name, "orig": callable, "wrapper": callable}
+_BOUND: Dict[str, Dict[str, Any]] = {}
 _EXIT = {"registered": False}
 
 
-# ----------------------------------------------------------------------------------------------------------------- switch / core
 def enabled(environ=None) -> bool:
-    """PTX_TRIATT_EXACT: absent / 0 -> False; 1 -> True; anything else raises by name."""
+    """Return whether PTX_TRIATT_EXACT is 1, raising on values other than unset, 0 or 1."""
     v = (os.environ if environ is None else environ).get(SWITCH, "")
     if v in ("", "0"):
         return False
     if v != "1":
-        raise ValueError(f"{SWITCH}={v!r}: 1 (the pair stacks' triangle attention through {FACE} by the word {WORD}) or unset/0")
+        raise ValueError(
+            f"{SWITCH} must be 1 (run triangle attention in the pair stacks through {FACE} in {WORD} "
+            f"mode), 0 or unset, got {v!r}"
+        )
     return True
 
 
@@ -84,18 +65,22 @@ def _version_tuple(text) -> Tuple[int, ...]:
 
 def core_version() -> str:
     import opt_core
+
     return str(getattr(opt_core, "__version__", "0"))
 
 
 def _face():
-    """(T, EM): the provider module and its exact-member glue.  Raises RuntimeError by name below FLOOR or when the row is not carried."""
     v = core_version()
     if _version_tuple(v) < FLOOR:
-        raise RuntimeError(f"{NAME}: opt_core {v} is older than {'.'.join(str(x) for x in FLOOR)} (the first core whose kernels.triattn carries row {ROW})")
+        raise RuntimeError(
+            f"{NAME}: opt_core {v} is too old, version {'.'.join(str(x) for x in FLOOR)} or later is "
+            f"required for kernel {ROW}"
+        )
     from opt_core.kernels import triattn as T
     from opt_core.kernels.triattn import exact_member as EM
+
     if ROW not in tuple(getattr(T, "ROW_NAMES", ())):
-        raise RuntimeError(f"{NAME}: {FACE} of opt_core {v} carries no row {ROW}")
+        raise RuntimeError(f"{NAME}: kernel {ROW} not found in {FACE} (opt_core {v})")
     return T, EM
 
 
@@ -104,15 +89,15 @@ def _count(d: Dict[str, int], key: str, n: int = 1) -> None:
 
 
 def _kind(exc) -> str:
-    """One token for a face refusal: its kind up to the first ':' (no blanks, no parentheses)."""
     k = str(getattr(exc, "kind", None) or type(exc).__name__).split(":", 1)[0]
     return re.sub(r"[\s()]+", "_", k) or "refusal"
 
 
-# ----------------------------------------------------------------------------------------------------------------- layout
 def _five(q, k, v, bias, mask):
-    """One call in the provider's convention: ((q5, k5, v5, bias5, mask5), None), or (None, <passthrough reason>).  Leading axes are added
-    with unsqueeze (views, never copies); the output keeps the library's own rank ([B,N,H,S,D], B=1 for a 4-D statement call)."""
+    """Convert a call to triattn's 5-D layout, or return why it doesn't fit.
+
+    Returns ((q5, k5, v5, bias5, mask5), None) or (None, reason).
+    """
     dim = getattr(q, "dim", None)
     if dim is None or not hasattr(k, "dim") or not hasattr(v, "dim"):
         return None, "operands"
@@ -139,21 +124,22 @@ def _five(q, k, v, bias, mask):
     return (q5, k5, v5, b5, m5), None
 
 
-# ----------------------------------------------------------------------------------------------------------------- binding
 def _bind(site: str, owner, attr: str, keyword: bool, T) -> None:
-    """Wrap ``owner.<attr>`` once for ``site``; the callable found there is the site's ``stock`` (``keyword``: it takes mask= / scale= by
-    keyword -- the library's own signature; else the engine's positional (q, k, v, bias, mask, scale))."""
+    """Wrap owner.attr so calls go through triattn, keeping the original as fallback."""
     orig = getattr(owner, attr, None)
     if not callable(orig):
         raise RuntimeError(f"{NAME}: site {site}: {getattr(owner, '__name__', owner)}.{attr} is not a callable")
-    if getattr(orig, "_ptx_triatt_exact", False):              # bound already in this process: keep that binding
+    if getattr(orig, "_ptx_triatt_exact", False):
         return
     if keyword:
+
         def stock(Q, K, V, Bi, mask=None, scale=None, _o=orig):
             return _o(Q, K, V, Bi, mask=mask, scale=scale)
     else:
+
         def stock(Q, K, V, Bi, mask=None, scale=None, _o=orig):
             return _o(Q, K, V, Bi, mask, scale)
+
     Refusal = T.Refusal
     serve = T.triangle_attention
 
@@ -161,7 +147,7 @@ def _bind(site: str, owner, attr: str, keyword: bool, T) -> None:
     def bound(q, k, v, bias, mask=None, scale=None, *rest, **kw):
         STATE["calls"] += 1
         _count(STATE["site_calls"], site)
-        if rest or kw:                                            # not the six-operand convention: the site's callable, unchanged
+        if rest or kw:
             _count(STATE["passthrough"], "arguments")
             return orig(q, k, v, bias, mask, scale, *rest, **kw)
         five, why = _five(q, k, v, bias, mask)
@@ -172,10 +158,10 @@ def _bind(site: str, owner, attr: str, keyword: bool, T) -> None:
         STATE["provider"] += 1
         try:
             out = serve(q5, k5, v5, b5, m5, scale, word=WORD, stock=stock)
-        except Refusal as e:                                      # structural, by name, before anything ran: this call takes the site's callable
+        except Refusal as e:
             _count(STATE["refused"], _kind(e))
             out = stock(q5, k5, v5, b5, mask=m5, scale=scale)
-        return out                                                     # the library's own rank: [1,N,H,S,D] for a 4-D statement call, as the site returned before
+        return out  # For 4-D inputs the output is [1, N, H, S, D], like the original function.
 
     bound._ptx_triatt_exact = True
     bound._ptx_triatt_exact_site = site
@@ -194,8 +180,7 @@ def _unbind(site: str) -> bool:
 
 
 def _probe(T) -> None:
-    """The install-time selection stated on the marker / LEVER line: per probe size the row the word resolves to on this device's exact stack
-    (a refusal by name reads <fallback>[<kind>]).  No CUDA device in the process: nothing to key, the calls decide."""
+    """Record which kernel is selected at each probe size on this GPU."""
     torch = sys.modules.get("torch")
     try:
         has_cuda = bool(torch is not None and torch.cuda.is_available())
@@ -233,19 +218,27 @@ def _select_token(select: Dict[Any, str]) -> str:
 def _marker() -> str:
     if STATE["exact_rows"]:
         sizes = sorted(int(s) for s, r in STATE["select"].items() if r in STATE["exact_rows"])
-        note = (f"exact-class row {','.join(STATE['exact_rows'])} at S{'/S'.join(str(s) for s in sizes)} of the probe sizes on {STATE['exact_stack']} "
-                f"(bit-identical to the library op; a per-call refusal by name takes the library op)")
+        note = (
+            f"exact-class row {','.join(STATE['exact_rows'])} at S{'/S'.join(str(s) for s in sizes)} of the "
+            f"probe sizes on {STATE['exact_stack']} (bit-identical to the library op; a per-call refusal by "
+            "name takes the library op)"
+        )
     elif STATE["cc"] is None:
         note = "no cuda device in this process: the provider decides per call"
     else:
-        note = f"no cell vouches an exact-class row on {STATE['exact_stack']}: every call takes the library op BY NAME through the provider"
-    return (f"{MARK}on({FACE} {STATE['opt_core']} word={WORD} bind=tier:{WORD} sites={'+'.join(STATE['sites'])} cc={STATE['cc'] or 'none'} "
-            f"select={_select_token(STATE['select'])}; {note}; EXACT-BITWISE vs the library triangle_attention D={HEAD_DIM})")
+        note = (
+            f"no cell vouches an exact-class row on {STATE['exact_stack']}: every call takes the library op BY "
+            "NAME through the provider"
+        )
+    return (
+        f"{MARK}on({FACE} {STATE['opt_core']} word={WORD} bind=tier:{WORD} sites={'+'.join(STATE['sites'])} "
+        f"cc={STATE['cc'] or 'none'} select={_select_token(STATE['select'])}; {note}; EXACT-BITWISE vs the library "
+        f"triangle_attention D={HEAD_DIM})"
+    )
 
 
 def apply(environ=None) -> Optional[str]:
-    """Bind the sites when the switch is set and return the ``TRIATT_EXACT:on(...)`` marker (the same one on a later call); None with nothing
-    touched when the switch is absent / 0.  Raises by name when it cannot bind here (the hook names it on the marker; the kit refuses the mode)."""
+    """Patch triangle attention if PTX_TRIATT_EXACT=1 and return a status string, or None if unset or 0."""
     if not enabled(environ):
         return None
     if STATE["installed"]:
@@ -254,7 +247,8 @@ def apply(environ=None) -> Optional[str]:
     TL = importlib.import_module(TL_MODULE)
     sites = ["tl"]
     _bind("tl", TL, TL_NAME, keyword=False, T=T)
-    P8 = sys.modules.get(PAD8_MODULE)                             # the padded-buffer provider holds its own library handle: bound only when loaded
+    # The pad8 module keeps its own cuEquivariance reference. Patch it only if already imported.
+    P8 = sys.modules.get(PAD8_MODULE)
     if P8 is not None and callable(getattr(P8, PAD8_NAME, None)):
         try:
             _bind("pad8", P8, PAD8_NAME, keyword=True, T=T)
@@ -272,7 +266,7 @@ def apply(environ=None) -> Optional[str]:
 
 
 def unapply() -> bool:
-    """Put the found callables back at every bound site and forget the record (a fresh apply binds again).  True when a site was restored."""
+    """Restore the original callables and reset state. Return True if any was restored."""
     restored = False
     for site in list(_BOUND):
         restored = _unbind(site) or restored
@@ -281,20 +275,23 @@ def unapply() -> bool:
     return restored
 
 
-# ----------------------------------------------------------------------------------------------------------------- evidence
 def member_counts() -> Optional[Dict[str, Any]]:
-    """The exact member's own counts in this process ({served, calls, refused {word: n}, installed}) or None when the core lacks it."""
     try:
         from opt_core.kernels.triattn import exact_member as EM
+
         c = EM.counts()
     except Exception:  # noqa: BLE001
         return None
-    return {"served": int(c.get("served") or 0), "calls": int(c.get("calls") or 0), "refused": dict(c.get("refused") or {}),
-            "installed": bool(c.get("installed")), "line": EM.evidence_line()}
+    return {
+        "served": int(c.get("served") or 0),
+        "calls": int(c.get("calls") or 0),
+        "refused": dict(c.get("refused") or {}),
+        "installed": bool(c.get("installed")),
+        "line": EM.evidence_line(),
+    }
 
 
 def report() -> Dict[str, Any]:
-    """Plain data: the trunk record's ``triatt_exact`` entry and the source of protenix_opt.report's LEVER pairs."""
     out: Dict[str, Any] = {"unit": NAME}
     for k, v in STATE.items():
         out[k] = dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v)
@@ -310,16 +307,21 @@ def _pairs_token(d: Optional[Dict[str, int]]) -> str:
 
 
 def exit_line() -> str:
-    """``[FPF] triatt_exact: <the member's line> sites=.. calls=.. provider=.. refused=.. passthrough=.. select=.. exact_stack=.. opt_core=..``."""
+    """Return the summary line printed to stderr at exit."""
     r = report()
-    return (f"[FPF] {NAME}: {r.get('member_line') or ROW + ': no member record'} sites={'+'.join(r.get('sites') or []) or 'none'} "
-            f"calls={r.get('calls', 0)} provider={r.get('provider', 0)} refused={_pairs_token(r.get('refused'))} passthrough={_pairs_token(r.get('passthrough'))} "
-            f"select={_select_token(r.get('select') or {})} exact_stack={r.get('exact_stack') or 'none'} opt_core={r.get('opt_core')}")
+    return (
+        f"[FPF] {NAME}: {r.get('member_line') or ROW + ': no kernel statistics'} "
+        f"sites={'+'.join(r.get('sites') or []) or 'none'} calls={r.get('calls', 0)} provider={r.get('provider', 0)} "
+        f"refused={_pairs_token(r.get('refused'))} passthrough={_pairs_token(r.get('passthrough'))} "
+        f"select={_select_token(r.get('select') or {})} exact_stack={r.get('exact_stack') or 'none'} "
+        f"opt_core={r.get('opt_core')}"
+    )
 
 
 def _print_exit_line() -> None:
     if STATE.get("installed"):
         try:
-            print(exit_line(), file=sys.stderr, flush=True)
+            if os.environ.get("MODEL_OPT_VERBOSE") == "1":
+                print(exit_line(), file=sys.stderr, flush=True)
         except Exception:  # noqa: BLE001
             pass

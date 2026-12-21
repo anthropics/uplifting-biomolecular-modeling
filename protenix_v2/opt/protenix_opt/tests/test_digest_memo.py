@@ -1,10 +1,11 @@
-"""Tests of the kit-local weights digest memo (identical text in every kit except the import line)."""
+"""Tests for the cache of weight file checksums."""
+
 import json
 import os
 
 import pytest
 
-from protenix_opt import digest_memo as dm  # KIT: protenix_opt
+from protenix_opt import digest_memo as dm
 
 
 def _write(p, data):
@@ -47,7 +48,7 @@ def test_a_changed_stat_key_is_hashed_again(tmp_path):
 def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
     f = _write(tmp_path / "w.bin", b"x" * 100)
     memo = str(tmp_path / "memo")
-    dm.digest(f, memo, hasher=lambda p: "1" * 64)  # a stale entry
+    dm.digest(f, memo, hasher=lambda p: "1" * 64)
     calls = []
     h, c = dm.digest(f, memo, refresh=True, hasher=lambda p: calls.append(p) or dm.sha256_file(p))
     assert calls == [os.path.realpath(f)] and c is None and h == dm.sha256_file(f)
@@ -57,7 +58,7 @@ def test_refresh_hashes_afresh_and_rewrites_the_entry(tmp_path):
 
 def test_a_match_is_by_digest_not_by_stat(tmp_path):
     a = _write(tmp_path / "a.bin", b"x" * 100)
-    b = _write(tmp_path / "b.bin", b"z" * 100)  # same size, other bytes
+    b = _write(tmp_path / "b.bin", b"z" * 100)  # Same size, different bytes.
     memo = str(tmp_path / "memo")
     ha, _ = dm.digest(a, memo)
     hb, cb = dm.digest(b, memo)

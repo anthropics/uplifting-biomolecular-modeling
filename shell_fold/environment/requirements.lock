@@ -1,0 +1,9 @@
+# The OpenFold3 kit's pins of the packages that ShellFold needs and the ESMFold2 image lacks.
+absl-py==2.4.0
+awscrt==0.35.0
+click==8.4.2
+func_timeout==4.3.5
+lmdb==2.2.1
+memory-profiler==0.61.0
+ml_collections==1.1.0
+pdbeccdutils==1.0.3

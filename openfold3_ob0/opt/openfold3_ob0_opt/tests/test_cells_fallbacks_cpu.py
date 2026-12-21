@@ -1,7 +1,5 @@
-"""The cells' fallback accounting (no torch, no model): a refusal of the TRUNK pair width that is not a route by design is a degradation —
-counted under `degraded`, returned by `fallbacks()` for the kit's EXIT census (`fallbacks=<lever>:<reason>=<n>,...`), and the same predicate the
-strict switch raises on; the template stack's width, the token floor, chunked and training calls are routes by design (counted `fallback:<reason>`
-on the census, never in `fallbacks()`)."""
+"""Test fallback counting for the fused pair kernels without torch or a model."""
+
 import pytest
 
 from openfold3_ob0_opt.cells import pairfused, rollout
@@ -21,14 +19,15 @@ def fresh_counts():
 
 def test_routes_by_design_are_not_degradations():
     C = pairfused.TRUNK_C
-    assert not pairfused._is_degradation("c:64x64", 64)                 # the template pair stack's width: the line's route by design
-    assert not pairfused._is_degradation("n<256", C)                    # below the TriMul cell's token floor
+    assert not pairfused._is_degradation("c:64x64", 64)
+    assert not pairfused._is_degradation("n<256", C)
     assert not pairfused._is_degradation("chunk", C) and not pairfused._is_degradation("training", C)
-    assert not pairfused._is_degradation("stream:float32", C)           # an fp32 pair stream (confidence head under pairformer_dtype=float32; the fp32 line): by design
-    assert not pairfused._is_degradation("cell:cueq", C)                # the core's measured TriMul table names the stock op for the class (N<=100 bucket): the small-N route's provider-era word
+    assert not pairfused._is_degradation("stream:float32", C)
+    assert not pairfused._is_degradation("cell:cueq", C)
     assert not pairfused._is_degradation("cell:torch_math", C)
-    assert not pairfused._is_degradation("cell:e01:stock_block(256<keys<512)", C)   # a tri-attention engage cell: the engine's own block by cell
-    assert pairfused._is_degradation("dtype:float16", C)                # the trunk shape refused for any other reason is a degradation
+    assert not pairfused._is_degradation("cell:e01:stock_block(256<keys<512)", C)
+    # Other fallback reasons at the trunk width count as degradations.
+    assert pairfused._is_degradation("dtype:float16", C)
     assert pairfused._is_degradation("mask-shape", C)
 
 
@@ -50,7 +49,7 @@ def test_fallbacks_counts_degradations_only():
 def test_strict_raises_on_exactly_the_degradations():
     C = pairfused.TRUNK_C
     pairfused.STATE["strict"] = True
-    pairfused._strict_refusal("trimul_v4", "n<256", C, 100)             # a route by design: no raise
+    pairfused._strict_refusal("trimul_v4", "n<256", C, 100)  # An expected fallback, so strict mode does not raise.
     pairfused._strict_refusal("trimul_v4", "c:64x64", 64, 400)
     with pytest.raises(RuntimeError):
         pairfused._strict_refusal("trimul_v4", "mask-shape", C, 400)

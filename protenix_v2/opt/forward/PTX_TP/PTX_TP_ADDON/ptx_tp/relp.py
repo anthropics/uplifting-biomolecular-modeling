@@ -12,18 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""ptx_tp/relp.py -- row-block relative-position one-hot features (never an [N, N, 139] tensor beyond one
-row block).
+#
+# Modified by Anthropic PBC (first published 2026-09-17, last changed 2026-12-10): computes the
+# relative-position features in blocks of rows.
+"""Compute relative-position features in row blocks instead of a full [N, N, 139] tensor.
 
-relp_rows(feats, i0, i1, r_max, s_max) reproduces protenix 2.0.0
-embedders.RelativePositionEncoding.generate_relp (embedders.py 124-215) restricted to query rows
-i0:i1 (GLOBAL token indices): integer comparisons/clips + one_hot + .float() => per-element exact.
-
-get_relp_rows(input_feature_dict, i0, i1, r_max, s_max) resolves, in order:
-  1. input_feature_dict['relp'] has a .rows(i0, i1) method (a single-card LazyRelp or TPLazyRelp)       -> use it;
-  2. input_feature_dict['relp'] is a dense tensor [..., N, N, F]                                -> slice rows;
-  3. otherwise                                                                                    -> relp_rows().
+Follows protenix 2.0.0 embedders.RelativePositionEncoding.generate_relp (embedders.py 124-215).
+Outputs match upstream exactly.
 """
+
 from typing import Any, Dict
 
 import torch
@@ -33,8 +30,10 @@ _INDEX_KEYS = ("asym_id", "residue_index", "entity_id", "token_index", "sym_id")
 
 
 def relp_rows(feats: Dict[str, Any], i0: int, i1: int, r_max: int = 32, s_max: int = 2) -> torch.Tensor:
-    """relp[..., i0:i1, :, :] as float32 [.., i1-i0, N, 4*r_max + 2*s_max + 7] from the five [.., N] index
-    vectors -- the stock generate_relp statements with the query axis restricted to rows i0:i1."""
+    """Return relp rows i0:i1 as float32 [..., i1-i0, N, 4*r_max + 2*s_max + 7].
+
+    Uses upstream's generate_relp code with the query axis restricted to rows i0:i1.
+    """
     with torch.no_grad():
         asym_id, residue_index, entity_id, token_index, sym_id = (feats[k] for k in _INDEX_KEYS)
         ai, ri, ei, ti, si = (x[..., i0:i1, None] for x in (asym_id, residue_index, entity_id, token_index, sym_id))
@@ -58,19 +57,19 @@ def relp_rows(feats: Dict[str, Any], i0: int, i1: int, r_max: int = 32, s_max: i
     return relp
 
 
-def get_relp_rows(input_feature_dict: Dict[str, Any], i0: int, i1: int, r_max: int = 32, s_max: int = 2) -> torch.Tensor:
+def get_relp_rows(
+    input_feature_dict: Dict[str, Any], i0: int, i1: int, r_max: int = 32, s_max: int = 2
+) -> torch.Tensor:
     relp = input_feature_dict.get("relp", None) if isinstance(input_feature_dict, dict) else None
     if relp is not None and hasattr(relp, "rows") and callable(getattr(relp, "rows")):
-        return relp.rows(i0, i1)  # a LazyRelp (communication-free, global row indices)
+        return relp.rows(i0, i1)  # Lazy relp object, indexed by global token rows.
     if torch.is_tensor(relp) and relp.dim() >= 3:
         return relp[..., i0:i1, :, :]
     return relp_rows(input_feature_dict, i0, i1, r_max=r_max, s_max=s_max)
 
 
 class LazyRelpRows:
-    """Minimal stand-in for input_feature_dict['relp'] when neither a LazyRelp nor the dense tensor
-    is present: holds the five index vectors; .rows(i0, i1) -> relp row block.  Interface-compatible with
-    the single-card LazyRelp (.rows/.shape/.to)."""
+    """Lazy replacement for input_feature_dict['relp'] that builds row blocks on demand."""
 
     def __init__(self, feats: Dict[str, Any], r_max: int = 32, s_max: int = 2):
         self.feats = {k: feats[k] for k in _INDEX_KEYS}
