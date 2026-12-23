@@ -124,3 +124,6 @@ Our code is under the [Apache 2.0 license](LICENSE), except where [NOTICE](NOTIC
 Please cite the models that you use, along with:
 
 > Richard Shuai, Rohil Badkundri, Vincent Fan, Kilian Fatras, Lukas Jarosch and Amir Shanehsazzadeh. [Accelerating open-source biomolecular models with Claude](https://doi.org/10.64898/2026.11.29.770035). bioRxiv, 2026.
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L3 -->
